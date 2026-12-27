@@ -5683,6 +5683,60 @@ def test_readable_text():
     assert not offenders, "\n".join(offenders)
 
 
+def test_a_row_with_a_long_button_can_be_read():
+    """A button never takes the room of the text beside it, and never leaves its box."""
+    # Every row, in the chat and on the page "Needs you": how wide its text is, and what sticks out.
+    squeezed = """scope => [...document.querySelectorAll(scope + ' .waiting-row')].filter(row => row.offsetParent).flatMap(row => {
+        const box = row.getBoundingClientRect(), found = [];
+        const text = row.querySelector('strong').parentElement.getBoundingClientRect();
+        if (text.width < Math.min(200, box.width - 1)) found.push(`${Math.round(text.width)} px for "${row.textContent.slice(0, 40)}"`);
+        for (const n of row.querySelectorAll('*')) { const r = n.getBoundingClientRect();
+            if (r.width && (r.right > box.right + 1 || r.left < box.left - 1 || n.scrollWidth > n.clientWidth + 1 && n.matches('button')))
+                found.push(`${n.tagName} "${n.textContent.slice(0, 40)}" leaves its box`); }
+        return found; })"""
+    saved, problems = [dict(r) for r in runs], []
+    runs[6]["status"] = "ready_for_merge"
+    mine = lambda *about: dict(decision(*about), run_id="zephyr")
+    long = dict(decided=("Deleted notes are gone at once, there is no bin. " * 5)[:240], because="Others do.",
+                instead=("Keep deleted notes for thirty days, then remove them, and say so in Settings now")[:80])
+    assert len(long["decided"]) == 240 and len(long["instead"]) == 80
+    waiting_decisions[:] = [
+        mine(1, "assumption", long, "assumed"),
+        mine(2, "assumption", dict(long, instead="K" * 80), "assumed"),
+        mine(3, "assumption", dict(decided=long["decided"]), "assumed"),
+        mine(4, "question", dict(title=long["decided"], recommended="a", reversible=True,
+                                 options=[dict(id="a", label="A" * 60), dict(id="b", label="B")]), "assumed")]
+    with sync_playwright() as p:
+        browser = launch(p)
+        for width in (1360, 768, 320):
+            page = browser.new_page(viewport={"width": width, "height": 760})
+            page.set_default_timeout(5000)
+            keep_errors(page, problems)
+            page.route("**/*", respond)
+            page.goto(PRIVATE_LINK)
+            expect(page.locator("#run-decisions .waiting-row")).to_have_count(3)
+            if width == 1360:
+                page.click("#toggle-right-btn")
+                expect(page.locator("#right-pane")).to_be_visible()
+            page.locator("#run-decisions .waiting-row").nth(1).scroll_into_view_if_needed()
+            assert not page.evaluate(squeezed, "#run-decisions"), (width, page.evaluate(squeezed, "#run-decisions"))
+            # The buttons of an assumption stand below its text, wherever it is shown.
+            below = """n => n.querySelector('.waiting-acts').getBoundingClientRect().top >= n.querySelector('strong').getBoundingClientRect().bottom"""
+            assert page.locator('#run-decisions [data-decision="1"]').evaluate(below)
+            if not page.locator("#tab-waiting").is_visible():
+                page.click("#show-left-btn")
+            page.click("#tab-waiting")
+            expect(page.locator("#waiting-list .waiting-row").first).to_be_visible()
+            assert page.locator('#waiting-list [data-decision="1"]').evaluate(below)
+            assert not page.evaluate(squeezed, "#waiting-list"), (width, page.evaluate(squeezed, "#waiting-list"))
+            page.close()
+        browser.close()
+    waiting_decisions.clear()
+    runs[:] = saved
+    forget_requests()
+    assert not problems, problems
+
+
 def diff_lines(old, new, *rows):
     """The lines of a block as the server sends them, numbered from `old` and `new`."""
     out = []

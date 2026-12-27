@@ -61,7 +61,7 @@ Weights are 400, 500 and 600. Headings tighten slightly (`-.012em` to `-.024em`)
 
 ## Shape and size
 
-- **Three control heights:** `--ctl-sm` 28, `--ctl` 32, `--ctl-lg` 40. There is no fourth.
+- **Three control heights:** `--ctl-sm` 28, `--ctl` 32, `--ctl-lg` 40. There is no fourth. Only a button with the words of an agent grows: it wraps instead of leaving its box or squeezing the text beside it.
 - **Corners:** `--r0` tags, `--r1` controls and rows, `--r2` blocks, `--r3` cards and menus, `--r4` windows and the message box. A nested corner is the outer corner minus the padding.
 - Space inside a group is at least half the space around it. The usual steps are 4, 6, 8, 12, 16, 20, 24.
 
