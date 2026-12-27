@@ -545,6 +545,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "dingo-mask"
+version = "0.2.0"
+dependencies = [
+ "clap",
+ "globset",
+ "icu_normalizer",
+ "quick-xml",
+ "regex",
+ "ring",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "toml",
+ "windows-sys 0.101.0",
+ "zip",
+]
+
+[[package]]
 name = "displaydoc"
 version = "0.2.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"

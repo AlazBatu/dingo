@@ -1,0 +1,210 @@
+//! The command line of `dingo-mask`.
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use clap::{Args, Parser, Subcommand};
+use dingo_mask::{key_store, mask, unmask, Error, Existing, KeySource, Report, Rules, Vault};
+
+/// The work is done, but some files were refused.
+const SOME_REFUSED: u8 = 3;
+
+const STARTER_RULES: &str = include_str!("starter-rules.toml");
+
+/// Gives an agent a copy of office files without the real names and numbers, and turns its work
+/// back on this computer.
+#[derive(Parser)]
+#[command(version)]
+struct Cli {
+    /// The encrypted file with the real values [default: in your data folder]
+    #[arg(long, global = true, value_name = "FILE")]
+    vault: Option<PathBuf>,
+    /// A file with the key of the vault, 64 hex digits, instead of the system's key store
+    #[arg(long, global = true, value_name = "FILE")]
+    key_file: Option<PathBuf>,
+    /// What the columns of your files hold
+    #[arg(long, global = true, value_name = "FILE", default_value = dingo_mask::RULES_FILE)]
+    rules: PathBuf,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Make a vault, and a rules file to fill in
+    Init,
+    /// Write a masked copy of a folder
+    Mask(Folders),
+    /// Write a copy of a masked folder with the real values
+    Unmask(Folders),
+    /// Show what the vault holds, without values
+    Status,
+}
+
+#[derive(Args)]
+struct Folders {
+    folder: PathBuf,
+    to: PathBuf,
+    /// Write over files that are already in the target
+    #[arg(long)]
+    overwrite: bool,
+}
+
+impl Folders {
+    fn existing(&self) -> Existing {
+        if self.overwrite {
+            Existing::Overwrite
+        } else {
+            Existing::Refuse
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    match run(Cli::parse()) {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("dingo-mask: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(cli: Cli) -> dingo_mask::Result<ExitCode> {
+    let vault = cli.vault.or_else(default_vault);
+    let vault = vault.ok_or(Error::Folder("there is no home folder; name a --vault"))?;
+    let keys = cli.key_file.map_or(KeySource::System, KeySource::File);
+    match cli.command {
+        Command::Init => init(&vault, &keys, &cli.rules),
+        Command::Mask(folders) => {
+            let rules = Rules::read(&cli.rules)?;
+            let mut vault = Vault::open_to_write(&vault, &keys)?;
+            let existing = folders.existing();
+            let report = mask(&folders.folder, &folders.to, &rules, &mut vault, existing)?;
+            Ok(show_masked(&report))
+        }
+        Command::Unmask(folders) => {
+            let rules = Rules::read(&cli.rules)?;
+            let vault = Vault::open(&vault, &keys)?;
+            let existing = folders.existing();
+            let report = unmask(&folders.folder, &folders.to, &rules, &vault, existing)?;
+            Ok(show_unmasked(&report))
+        }
+        Command::Status => status(&vault, &keys),
+    }
+}
+
+fn default_vault() -> Option<PathBuf> {
+    let set = |name| std::env::var_os(name).filter(|value| !value.is_empty());
+    let data = if cfg!(windows) {
+        PathBuf::from(set("LOCALAPPDATA")?)
+    } else if let Some(data) = set("XDG_DATA_HOME") {
+        PathBuf::from(data)
+    } else {
+        Path::new(&set("HOME")?).join(".local/share")
+    };
+    Some(data.join("dingo-mask").join("vault"))
+}
+
+fn init(vault: &Path, keys: &KeySource, rules: &Path) -> dingo_mask::Result<ExitCode> {
+    Vault::create(vault, keys)?;
+    println!("Made a vault: {}", vault.display());
+    match keys {
+        KeySource::System => println!("Its key is in: {}", key_store::name()),
+        _ => println!("Its key stays in the file you gave."),
+    }
+    println!("Without the vault and its key, nothing can be turned back. Back up both, apart.");
+    let new = std::fs::File::options()
+        .write(true)
+        .create_new(true)
+        .open(rules);
+    match new {
+        Ok(mut file) => {
+            std::io::Write::write_all(&mut file, STARTER_RULES.as_bytes())?;
+            println!("Now say what your columns hold: {}", rules.display());
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            println!("Kept your rules: {}", rules.display());
+        }
+        Err(err) => return Err(err.into()),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn status(path: &Path, keys: &KeySource) -> dingo_mask::Result<ExitCode> {
+    let status = Vault::open(path, keys)?.status();
+    println!("Vault: {}", path.display());
+    println!("Values: {}", status.kinds.values().sum::<usize>());
+    for (kind, count) in &status.kinds {
+        println!("  {kind}: {count}");
+    }
+    if status.too_short > 0 {
+        println!(
+            "{} too short to be looked for in free text. They are only masked in their columns.",
+            status.too_short
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn show_masked(report: &Report) -> ExitCode {
+    println!("Masked files: {}", report.written);
+    for (kind, count) in &report.replaced {
+        println!("  {kind}: {count} replaced");
+    }
+    if report.other_spelling > 0 {
+        println!(
+            "{} of them come back in another spelling: one pseudonym stands for all capitals.",
+            report.other_spelling
+        );
+    }
+    if report.not_numbers > 0 {
+        println!(
+            "{} cells to multiply were no number. They were hidden.",
+            report.not_numbers
+        );
+    }
+    if !report.unruled.is_empty() {
+        println!("No rule for these. Their cells were hidden:");
+        for (file, place) in &report.unruled {
+            println!("  {file}: {place}");
+        }
+    }
+    if report.free_text > 0 {
+        println!(
+            "Read the {} text files before you share them: only names that the vault knows are \
+             found there.",
+            report.free_text
+        );
+    }
+    println!("Names of files and folders are only changed where they hold a known name.");
+    show_skipped(report)
+}
+
+fn show_unmasked(report: &Report) -> ExitCode {
+    println!("Files with real values: {}", report.written);
+    if !report.unknown.is_empty() {
+        println!("The vault does not know these. They stayed as they are:");
+        for pseudonym in &report.unknown {
+            println!("  {pseudonym}");
+        }
+    }
+    show_skipped(report)
+}
+
+fn show_skipped(report: &Report) -> ExitCode {
+    if !report.left_out.is_empty() {
+        println!("Left out (hidden files, links and the rules):");
+        for file in &report.left_out {
+            println!("  {file}");
+        }
+    }
+    if report.refused.is_empty() {
+        return ExitCode::SUCCESS;
+    }
+    println!("NOT copied:");
+    for (file, why) in &report.refused {
+        println!("  {file}: {why}");
+    }
+    ExitCode::from(SOME_REFUSED)
+}
