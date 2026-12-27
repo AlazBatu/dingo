@@ -3,8 +3,8 @@
 use std::ops::Range;
 
 use super::context::{
-    self, AFTER_A_PERSON, BEFORE_A_PERSON, DAYS, LEGAL, MONTHS, ROLES, STARTERS, STREET,
-    SURELY_LEGAL, TRADES,
+    self, AFTER_A_PERSON, BEFORE_A_PERSON, DAYS, LEGAL, MONTHS, ROLES, SHORT_FORMS,
+    SMALL_IN_HEADINGS, STARTERS, STREET, SURELY_LEGAL, TRADES,
 };
 use super::endings::Letters;
 use super::{words, Harmless, Reason};
@@ -45,6 +45,14 @@ impl Token<'_> {
 
     fn is_a_name(&self) -> bool {
         words::is_a_name(self.text, self.letters) && !self.is(STARTERS)
+    }
+
+    /// `Denize`: the ending is the last thing of a name.
+    fn is_a_name_with_an_ending(&self) -> bool {
+        self.known
+            && !self.is_a_name()
+            && !words::is_root(self.text)
+            && words::starts_with_a_name(self.text, self.letters)
     }
 
     fn is_place(&self) -> bool {
@@ -93,7 +101,7 @@ impl<'a> Line<'a> {
                 text,
                 small: fold::same_value_key(text),
                 capital: text.starts_with(char::is_uppercase),
-                starts_sentence: last.is_none_or(|last| can_start_sentence(last, gap)),
+                starts_sentence: starts_sentence(last, gap) && !is_quoted(line, &range),
                 has_ending: false,
                 known: words::is_known(text, letters),
                 letters,
@@ -104,8 +112,8 @@ impl<'a> Line<'a> {
         }
         let no_capitals = !tokens.iter().any(|token| token.capital);
         let small = |token: &Token| token.text.contains(char::is_lowercase);
-        let long = |token: &&Token| token.text.chars().count() > 3;
-        let heading = tokens.len() > 2 && tokens.iter().filter(long).all(|token| token.capital);
+        let in_heading = |token: &Token| token.capital || token.is(SMALL_IN_HEADINGS);
+        let heading = tokens.len() > 2 && tokens.iter().all(in_heading);
         Self {
             text: line,
             is_english: letters == Letters::English,
@@ -189,6 +197,7 @@ impl<'a> Line<'a> {
         };
         if !close
             || last.has_ending
+            || last.is_a_name_with_an_ending()
             || token.is(ROLES)
             || token.is(BEFORE_A_PERSON)
             || token.is(STREET)
@@ -282,7 +291,7 @@ impl<'a> Line<'a> {
             } else {
                 Reason::UnknownWord
             };
-            return (length > 2).then_some(reason);
+            return (length > 2 || self.is_capital(token)).then_some(reason);
         }
         if self.is_date(at) || token.is(ROLES) {
             return None;
@@ -298,11 +307,13 @@ impl<'a> Line<'a> {
             // `Bursa` says nothing, `Bursa Devlet Hastanesi` does.
             return before_capital.then_some(Reason::Capital);
         }
-        if token.capital && token.has_ending && !in_capitals {
+        if token.capital && token.has_ending && !token.is(SHORT_FORMS) {
             return Some(Reason::EndingAfterApostrophe);
         }
+        let says_nothing = token.starts_sentence || !self.capitals_count;
         if also_a_name && token.capital
-            || self.no_capitals && words::starts_with_a_name(token.text, token.letters)
+            || (self.no_capitals || token.capital && says_nothing)
+                && words::starts_with_a_name(token.text, token.letters)
             || !token.capital && words::is_common_first_name(token.text, token.letters)
         {
             return Some(
@@ -313,11 +324,25 @@ impl<'a> Line<'a> {
                 },
             );
         }
-        let says_so = self.is_capital(token) && !token.starts_sentence && !in_capitals;
-        // A name takes its endings after an apostrophe. `Kişilerin` is only written large.
-        let is_plain = length > 2 && (self.is_english || words::is_root(token.text));
         let after_capital = beside(at.checked_sub(1).map(|at| &self.tokens[at]), token.gap);
-        (says_so && (is_plain || before_capital || after_capital)).then_some(Reason::Capital)
+        let in_a_row = before_capital || after_capital;
+        if !self.is_capital(token)
+            || token.starts_sentence
+            || token.is(SHORT_FORMS)
+            || token.is(STARTERS) && !in_a_row
+        {
+            return None;
+        }
+        Some(if in_capitals && length < 5 {
+            Reason::ShortForm
+        } else if in_a_row || self.is_english || words::is_root(token.text) {
+            Reason::Capital
+        } else if words::starts_with_a_name(token.text, token.letters) {
+            Reason::AlsoAName
+        } else {
+            // A name takes its endings after an apostrophe, but not everybody writes it.
+            Reason::PerhapsAName
+        })
     }
 
     fn is_capital(&self, token: &Token) -> bool {
@@ -369,11 +394,30 @@ fn is_after_apostrophe(before: &str) -> bool {
         && signs.next().is_some_and(char::is_alphanumeric)
 }
 
-/// Whether a word after `gap` can have a capital only because of its place.
-fn can_start_sentence(last: &Token, gap: &str) -> bool {
+/// Whether a word after `gap` has its capital only because a sentence or a cell starts there. In
+/// doubt it does not, because then the word is asked about.
+fn starts_sentence(last: Option<&Token>, gap: &str) -> bool {
+    let Some(last) = last else {
+        // With letters, a pseudonym or an address stands before the word.
+        return !gap.contains(char::is_alphabetic);
+    };
     let is_short = last.is_letter() || last.is(BEFORE_A_PERSON) || last.is(LEGAL);
-    !(matches!(gap, "" | " " | ", " | "-" | "'" | "\u{2019}")
-        || is_short && matches!(gap, "." | ". "))
+    if is_short && matches!(gap, "." | ". ") {
+        return false;
+    }
+    let mut ended = false;
+    gap.chars().any(|c| {
+        let starts = ended && c.is_whitespace() || "|;\t\u{2022}".contains(c);
+        // Quotes and brackets can stand between the point and the space.
+        ended = ".!?…".contains(c) || ended && !c.is_alphanumeric();
+        starts
+    })
+}
+
+/// Whether quotes stand on both sides of the word: `"Kutu" siparişi iptal etti`.
+fn is_quoted(line: &str, range: &Range<usize>) -> bool {
+    line[..range.start].ends_with(['"', '\'', '“', '„', '‘', '«', '»'])
+        && line[range.end..].starts_with(['"', '\'', '”', '“', '’', '»', '«'])
 }
 
 /// Longer runs of letters are data.

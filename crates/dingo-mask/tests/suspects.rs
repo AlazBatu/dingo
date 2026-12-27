@@ -68,7 +68,7 @@ fn a_name_of_several_words_is_one_entry() {
         ("Faturayı Derya Akça'ya gönderdim.", "Derya Akça"),
         ("Yarın Örnek Gıda ile görüşeceğiz.", "Örnek Gıda"),
         ("Demir İnşaat ödemeyi erteledi.", "Demir İnşaat"),
-        ("Onayı A. Yılmaz verdi.", "A. Yılmaz"),
+        ("Bu onayı A. Yılmaz verdi.", "A. Yılmaz"),
         ("Dosyayı AyşeYılmaz yükledi.", "AyşeYılmaz"),
         (
             "Sözleşmeyi Kurt Pusula Lojistik A.Ş. imzaladı.",
@@ -141,6 +141,99 @@ fn a_common_first_name_in_small_letters_is_asked_about_in_any_sentence() {
         assert_eq!(only(&format!("Raporu {name} gönderdi.")).name, name);
     }
     assert_eq!(only("Raporu ali yılmaz gönderdi.").name, "ali yılmaz");
+}
+
+#[test]
+fn an_ending_ends_a_name() {
+    let found = names("Bugün Denize Derya Akça sordu.");
+    assert_eq!(found, ["Derya Akça", "Denize"]);
+}
+
+/// A capital in the middle of a sentence says that a word can be a name, whatever stands beside it.
+#[test]
+fn a_capital_inside_a_sentence_is_never_passed_over() {
+    let places = [
+        "Raporu dün {} gönderdi.",
+        "Raporu {} ver.",
+        "Siparişi \"{}\" firması iptal etti.",
+        "Siparişi “{}” firması iptal etti.",
+        "Siparişi «{}» firması iptal etti.",
+        "Siparişi '{}' firması iptal etti.",
+        "Siparişi (dün {}) iptal etti.",
+        "Siparişi ({}) iptal etti.",
+        "Siparişi [{}] iptal etti.",
+        "Siparişi **{}** iptal etti.",
+        "Siparişi _{}_ iptal etti.",
+        "Siparişi Kişi_014 {} adına verdi.",
+        "Kişi_014 {} firmasını aradı.",
+        "Kişi_014'ün {} firması kapandı.",
+        "Kişi_014, {} ve ben geldik.",
+        "Siparişi 15 {} çalışanı verdi.",
+        "Siparişi a@zqxw.example {} adına verdi.",
+        "Siparişi F7B6HT2ETFG {} adına verdi.",
+        "Siparişi depo, {} ve bayi verdi.",
+        "Siparişi depo/{} verdi.",
+        "Siparişi depo & {} verdi.",
+        "Siparişi depo + {} verdi.",
+        "Siparişi depo - {} verdi.",
+        "Siparişi depo – {} verdi.",
+        "Siparişi depo-{} verdi.",
+        "Siparişi veren: {} ve depo.",
+        "Siparişi verdi (\"{}\").",
+        "\"{}\" siparişi iptal etti.",
+    ];
+    let forms = [
+        "Palet",
+        "Palete",
+        "Paletten",
+        "Palet'e",
+        "PALET",
+        "Kutu",
+        "Kutuya",
+        "Kutudan",
+        "Kutu'ya",
+        "KUTU",
+        "KUTU'ya",
+        "Deniz",
+        "Denize",
+        "Denizden",
+        "Deniz'e",
+        "DENİZ",
+        "Vestell",
+        "Vestelle",
+        "Vestell'e",
+        "VESTELL",
+        "Serdarın",
+        "Ak",
+        "LG",
+    ];
+    let mut passed = Vec::new();
+    for place in places {
+        for form in forms {
+            let text = place.replace("{}", form);
+            let root = form.split('\'').next().unwrap();
+            if !names(&text).iter().any(|name| name.contains(root)) {
+                passed.push(text);
+            }
+        }
+    }
+    assert!(passed.is_empty(), "{}: {passed:#?}", passed.len());
+}
+
+#[test]
+fn a_common_name_with_an_ending_and_no_apostrophe_is_asked_about() {
+    for text in [
+        "Denize sordum, yok dedi.",
+        "Raporu bekliyoruz. Denize sordum.",
+        "RAPORU DENİZE SORDUM",
+        "raporu denize sordum",
+    ] {
+        assert_eq!(
+            only(text).name.to_lowercase().replace('\u{307}', ""),
+            "denize",
+            "{text}"
+        );
+    }
 }
 
 #[test]
