@@ -412,7 +412,7 @@ impl SqliteStore {
                 }
                 .into_iter();
                 let due = found.next();
-                if due.is_some()&&tx.query_row("SELECT EXISTS(SELECT 1 FROM routine_history h JOIN runs r ON h.run_id=r.id WHERE h.routine=? AND r.status IN ('queued','running','verifying','reviewing'))",[&job.id],|r|r.get::<_,bool>(0))?{continue}
+                if due.is_some()&&tx.query_row("SELECT EXISTS(SELECT 1 FROM routine_history h JOIN runs r ON h.run_id=r.id WHERE h.routine=? AND r.status IN ('queued','running','verifying','reviewing','waiting'))",[&job.id],|r|r.get::<_,bool>(0))?{continue}
                 if tx.execute("UPDATE routines SET checked=MAX(checked,?1),manual=0,revision=revision+1 WHERE id=?2 AND revision=?3",params![now,job.id,job.revision])?!=1{continue}
                 let Some(due) = due else {
                     tx.commit()?;

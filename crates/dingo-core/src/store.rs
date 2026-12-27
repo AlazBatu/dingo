@@ -243,7 +243,7 @@ CREATE INDEX IF NOT EXISTS idx_runtime_requests_run
     ON runtime_requests(run_id, created_at_ms DESC);
 "#;
 
-const RUN_SELECT_COLS: &str = "id, parent_run_id, role_name, project_root, prompt, provider, watchdog, status, merge_policy, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, session_id, compacted_context, created_at_ms, updated_at_ms, summary, error, worktree_path, branch_name, base_branch, name, routing_json, bot_id, bot_revision_id, project_id, trigger, context_used, ended_at_ms, exit_code, signal, last_error, stopped_by";
+const RUN_SELECT_COLS: &str = "id, parent_run_id, role_name, project_root, prompt, provider, watchdog, status, merge_policy, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, session_id, compacted_context, created_at_ms, updated_at_ms, summary, error, worktree_path, branch_name, base_branch, name, routing_json, bot_id, bot_revision_id, project_id, trigger, context_used, ended_at_ms, exit_code, signal, last_error, stopped_by, waits_until_ms";
 
 const MEMORY_SELECT_COLS: &str = "m.id, m.project_root, m.run_id, m.kind, m.title, m.body, m.tags_json, m.files_json, m.pinned, m.created_at_ms, m.updated_at_ms, m.bot_id, m.source";
 const CURATED_MEMORY: &str = "m.kind != 'handoff' AND m.source NOT IN ('auto_lesson','archived')";
@@ -364,6 +364,9 @@ pub struct RunRecord {
     /// Why the last turn broke off. `None` when it did not, or nobody recorded it.
     #[serde(default)]
     pub end: Option<ends::RunEnd>,
+    /// When Dingo lets the run go on by itself. Only while it is [`RunStatus::Waiting`].
+    #[serde(default)]
+    pub waits_until_ms: Option<i64>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
     pub summary: Option<String>,
@@ -986,7 +989,7 @@ impl SqliteStore {
                 r#"
                 SELECT id FROM runs
                 WHERE id <> ?2
-                  AND status IN ('queued', 'running', 'verifying', 'reviewing')
+                  AND status IN ('queued', 'running', 'verifying', 'reviewing', 'waiting')
                   AND (last_exec_dir = ?1 OR (last_exec_dir IS NULL AND parent_run_id = ?2))
                 LIMIT 1
                 "#,
@@ -2378,6 +2381,7 @@ impl SqliteStore {
             compacted_context,
             context_used: None,
             end: None,
+            waits_until_ms: None,
             created_at_ms: now,
             updated_at_ms: now,
             summary: Some(format!("Forked from {short_src}")),
@@ -2540,7 +2544,7 @@ impl SqliteStore {
         let conn = self.lock_conn()?;
         Ok(conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM runs WHERE parent_run_id = ?1
-                 AND status IN ('queued', 'running', 'verifying', 'reviewing'))",
+                 AND status IN ('queued', 'running', 'verifying', 'reviewing', 'waiting'))",
             [run_id],
             |row| row.get(0),
         )?)
@@ -3028,8 +3032,8 @@ fn insert_run_conn(conn: &Connection, record: &RunRecord) -> Result<(), StoreErr
             input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, session_id, compacted_context,
             created_at_ms, updated_at_ms, summary, error,
             worktree_path, branch_name, base_branch, name, routing_json, bot_id, bot_revision_id, project_id, trigger, context_used,
-            ended_at_ms, exit_code, signal, last_error, stopped_by
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34)
+            ended_at_ms, exit_code, signal, last_error, stopped_by, waits_until_ms
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35)
         "#,
         params![
             record.id,
@@ -3069,6 +3073,7 @@ fn insert_run_conn(conn: &Connection, record: &RunRecord) -> Result<(), StoreErr
             record.end.as_ref().and_then(|end| end.signal),
             record.end.as_ref().and_then(|end| end.last_error.as_deref()),
             record.end.as_ref().map(|end| end.stopped_by.as_str()),
+            record.waits_until_ms,
         ],
     )?;
     sync_run_fts(
@@ -4574,6 +4579,7 @@ fn map_run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
         trigger: row.get(27)?,
         context_used: row.get(28)?,
         end: ends::from_row(row, 29)?,
+        waits_until_ms: row.get(34)?,
         routing: row
             .get::<_, Option<String>>(23)?
             .map(|json| serde_json::from_str(&json))
@@ -4894,6 +4900,7 @@ pub(crate) mod tests {
             compacted_context: None,
             context_used: None,
             end: None,
+            waits_until_ms: None,
             created_at_ms,
             updated_at_ms: created_at_ms,
             summary: None,

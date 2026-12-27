@@ -75,6 +75,8 @@ pub enum RunStatus {
     Running,
     Verifying,
     Reviewing,
+    /// The turn broke off, and Dingo starts the next one by itself when its time comes.
+    Waiting,
     ReadyForMerge,
     Completed,
     Failed,
@@ -89,6 +91,7 @@ impl RunStatus {
             Self::Running => "running",
             Self::Verifying => "verifying",
             Self::Reviewing => "reviewing",
+            Self::Waiting => "waiting",
             Self::ReadyForMerge => "ready_for_merge",
             Self::Completed => "completed",
             Self::Failed => "failed",
@@ -103,8 +106,9 @@ impl RunStatus {
             (Self::Queued, Self::Running | Self::Failed | Self::Cancelled)
                 | (
                     Self::Running,
-                    Self::Verifying | Self::Failed | Self::Cancelled
+                    Self::Verifying | Self::Waiting | Self::Failed | Self::Cancelled
                 )
+                | (Self::Failed, Self::Waiting)
                 | (
                     Self::Verifying,
                     Self::Reviewing
@@ -121,6 +125,10 @@ impl RunStatus {
                         | Self::Running
                         | Self::Failed
                         | Self::Cancelled,
+                )
+                | (
+                    Self::Waiting,
+                    Self::Running | Self::Failed | Self::Cancelled,
                 )
                 | (
                     Self::ReadyForMerge,
@@ -175,6 +183,7 @@ impl FromStr for RunStatus {
             "running" => Ok(Self::Running),
             "verifying" => Ok(Self::Verifying),
             "reviewing" => Ok(Self::Reviewing),
+            "waiting" => Ok(Self::Waiting),
             "ready_for_merge" => Ok(Self::ReadyForMerge),
             "completed" => Ok(Self::Completed),
             "failed" => Ok(Self::Failed),
@@ -3171,6 +3180,7 @@ pub fn create_queued_run(
         compacted_context: None,
         context_used: None,
         end: None,
+        waits_until_ms: None,
         created_at_ms,
         updated_at_ms: created_at_ms,
         summary: None,
@@ -3219,6 +3229,7 @@ pub fn execute_queued_run_with_routing(
         profile.limit(&mut policy);
     }
     let run_id = initial.id.clone();
+    store.note_turn(&run_id, options.approval_handler.is_some())?;
     let read_only = is_read_only_role(&options.role_name)
         || policy.mode == crate::permissions::PermissionMode::ReadOnly;
     let is_direct_mode = read_only || is_direct_role(&options.role_name);
@@ -3781,6 +3792,14 @@ pub fn continue_run(
             from: e.from,
             to: e.to,
         })?;
+    // Only a message of the user lets a stopped run go on. It can be stopped while it starts.
+    if run.status == RunStatus::Cancelled && options.follow_up_prompt.trim().is_empty() {
+        return Err(EngineError::InvalidTransition {
+            from: run.status,
+            to: RunStatus::Running,
+        });
+    }
+    store.note_turn(&run.id, options.approval_handler.is_some())?;
 
     let mut policy = options.permission_policy.clone();
     if let Some(profile) = store.begin_bot_turn(&mut run, false)? {
@@ -3979,6 +3998,9 @@ pub fn continue_run(
             .to_owned();
     }
     let user_follow_up = user_follow_up.as_str();
+    if !user_follow_up.is_empty() {
+        store.forget_resumes(&run.id)?;
+    }
     let notice_text = pending_notices
         .iter()
         .map(|message| message.body.trim())
@@ -4399,6 +4421,7 @@ mod tests {
                     compacted_context: None,
                     context_used: None,
                     end: None,
+                    waits_until_ms: None,
                     created_at_ms: now_ms(),
                     updated_at_ms: now_ms(),
                     summary: None,
@@ -4445,6 +4468,9 @@ mod tests {
         assert!(RunStatus::Failed.is_terminal());
         assert!(RunStatus::Cancelled.is_terminal());
         assert!(!RunStatus::Running.is_terminal());
+        assert!(!RunStatus::Waiting.is_terminal());
+        assert!(RunStatus::Waiting.can_transition_to(RunStatus::Cancelled));
+        assert!(!RunStatus::Completed.can_transition_to(RunStatus::Waiting));
     }
 
     #[test]
@@ -6597,6 +6623,7 @@ mod tests {
             compacted_context: None,
             context_used: None,
             end: None,
+            waits_until_ms: None,
             created_at_ms: now,
             updated_at_ms: now,
             summary: None,
@@ -7286,6 +7313,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
                 compacted_context: None,
                 context_used: None,
                 end: None,
+                waits_until_ms: None,
                 created_at_ms: now_ms(),
                 updated_at_ms: now_ms(),
                 summary: None,
@@ -7727,6 +7755,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
             compacted_context: None,
             context_used: None,
             end: None,
+            waits_until_ms: None,
             created_at_ms: now,
             updated_at_ms: now,
             summary: None,
@@ -7986,6 +8015,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
                 compacted_context: None,
                 context_used: None,
                 end: None,
+                waits_until_ms: None,
                 created_at_ms: now_ms(),
                 updated_at_ms: now_ms(),
                 summary: None,
