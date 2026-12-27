@@ -72,6 +72,12 @@ impl Part {
     }
 }
 
+/// The label of the values that an unclear name can be.
+pub fn clear(label: &str) -> &str {
+    let clear = label.strip_prefix(UNCLEAR);
+    clear.filter(|label| !label.is_empty()).unwrap_or(label)
+}
+
 /// The folded label without what makes it a part or unclear. Labels that share it never have the
 /// same number.
 pub fn family(label: &str) -> &str {

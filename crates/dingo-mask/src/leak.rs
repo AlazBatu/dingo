@@ -375,7 +375,7 @@ impl Value {
                 return seen;
             }
         }
-        if self.form.shape != Shape::Whole {
+        if !self.form.shape.is_all() {
             match alias::read(self.form, whole, range) {
                 Reading::Hide => seen.leaks = 1,
                 Reading::Near | Reading::Count => seen.alone = 1,

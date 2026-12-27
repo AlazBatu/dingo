@@ -9,7 +9,7 @@ use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN};
 use ring::hmac;
 use serde::{Deserialize, Serialize};
 
-use crate::detect::Finder;
+use crate::detect::{Finder, Who};
 use crate::key::{random_bytes, to_hex, Key, KeySource};
 use crate::leak::{Care, Search};
 use crate::number::Factor;
@@ -57,6 +57,9 @@ struct Entry {
     /// searched for like the first one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     also: Vec<String>,
+    /// Short forms of it that a table has in a cell of their own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    cells: Vec<String>,
     /// The spellings of its first name, its last name and its short form.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     first: Vec<String>,
@@ -87,6 +90,13 @@ impl Entry {
     }
 
     fn add_to(&self, finder: &mut Finder, at: u32) {
+        let label = pseudonym::clear(&self.label);
+        for cell in &self.cells {
+            finder.add_cell(cell, label, at, self.unclear);
+        }
+        if self.unclear {
+            return;
+        }
         for spelling in std::iter::once(&self.value).chain(&self.also) {
             finder.add(spelling, &self.label, at);
         }
@@ -354,6 +364,55 @@ impl Vault {
         at
     }
 
+    /// Keeps a short form that stands in a table, which is `who`.
+    pub(crate) fn learn_short(&mut self, value: &str, label: &str, who: Who) {
+        let at = match who {
+            Who::Known(at, _) => at,
+            Who::Unclear(part) => self.place_unclear(value, part, label),
+            Who::New => return,
+        };
+        let cells = &mut self.contents.entries[at as usize].cells;
+        if !cells.iter().any(|cell| cell == value) {
+            cells.push(value.to_owned());
+            self.changed = true;
+        }
+    }
+
+    /// Takes all short forms out, with the labels of their values.
+    pub(crate) fn take_cells(&mut self) -> Vec<(String, String)> {
+        let mut all = Vec::new();
+        for entry in &mut self.contents.entries {
+            let label = pseudonym::clear(&entry.label).to_owned();
+            let cells = std::mem::take(&mut entry.cells).into_iter();
+            all.extend(cells.map(|cell| (cell, label.clone())));
+        }
+        self.changed |= !all.is_empty();
+        all
+    }
+
+    /// Gives everybody in cells such as `Can Öz / Ece Su` a place of their own, so that they are
+    /// found alone.
+    pub(crate) fn learn_several(&mut self) {
+        let mut found = Vec::new();
+        for entry in self.contents.entries.iter().filter(|entry| !entry.unclear) {
+            for value in std::iter::once(&entry.value).chain(&entry.also) {
+                for name in alias::several(value, &entry.label) {
+                    found.push((name.to_owned(), entry.label.clone(), entry.named));
+                }
+            }
+        }
+        for (name, label, named) in found {
+            self.learn(&name, &label, named, Form::Unknown);
+        }
+    }
+
+    /// The places of a cell and of everybody in it.
+    pub(crate) fn everybody(&self, value: &str, label: &str) -> Vec<u32> {
+        let names = alias::several(value, label).into_iter();
+        let all = std::iter::once(value).chain(names);
+        all.filter_map(|name| self.known(name, label)).collect()
+    }
+
     /// The place of a value that has a spelling like `value`.
     pub(crate) fn known(&self, value: &str, label: &str) -> Option<u32> {
         let find = |value: &str| self.by_value.get(&value_key(value, label)).copied();
@@ -379,6 +438,7 @@ impl Vault {
             value: value.to_owned(),
             spellings: Vec::new(),
             also: Vec::new(),
+            cells: Vec::new(),
             first: Vec::new(),
             last: Vec::new(),
             short: Vec::new(),
@@ -477,16 +537,15 @@ impl Vault {
         finder
     }
 
-    pub(crate) fn add_to(&self, finder: &mut Finder, at: u32) {
-        self.contents.entries[at as usize].add_to(finder, at);
-    }
-
     /// The last check of a copy, for the same values and for those that are only counted.
     pub(crate) fn search(&self, shown: &HashSet<String>) -> Search {
         let values = self.cared_for(shown);
         Search::new(values.flat_map(|(_, entry, care)| {
-            let spellings = std::iter::once(&entry.value).chain(&entry.also);
-            spellings.map(move |value| (&**value, &*entry.label, care))
+            let own = std::iter::once(&entry.value).chain(&entry.also);
+            let own = own.filter(|_| !entry.unclear);
+            let own = own.map(move |value| (&**value, &*entry.label, care));
+            // Without a label they have no other forms.
+            own.chain(entry.cells.iter().map(move |cell| (&**cell, "", care)))
         }))
     }
 
@@ -495,7 +554,9 @@ impl Vault {
         shown: &'a HashSet<String>,
     ) -> impl Iterator<Item = (u32, &'a Entry, Care)> {
         let entries = self.contents.entries.iter().zip(0..);
-        let entries = entries.filter(|(entry, at)| !entry.unclear && !self.joined.contains(at));
+        let entries = entries.filter(|(entry, at)| {
+            !(entry.unclear && entry.cells.is_empty()) && !self.joined.contains(at)
+        });
         entries.filter_map(|(entry, at)| {
             if entry.named {
                 return Some((at, entry, Care::Hide));
@@ -596,6 +657,7 @@ mod tests {
             value: value.to_owned(),
             spellings: Vec::new(),
             also: Vec::new(),
+            cells: Vec::new(),
             first: Vec::new(),
             last: Vec::new(),
             short: Vec::new(),

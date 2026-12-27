@@ -6,6 +6,8 @@ use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::LazyLock;
 
+use regex::Regex;
+
 use crate::apart::{self, Touch};
 use crate::fold;
 use crate::pseudonym::{self, Part, PERSON};
@@ -17,12 +19,16 @@ pub enum Shape {
     Whole,
     /// `Ayşe Yılmaz` of `Dr. Ayşe Yılmaz` and of `YILMAZ, Ayşe`.
     Plain,
+    /// A short form that stands in a table, and so is searched for like a whole value.
+    Cell,
     /// `Yılmaz Ayşe` and `YILMAZ, Ayşe`.
     Reversed,
     /// `Örnek Gıda` of `Örnek Gıda San. ve Tic. A.Ş.`
     Core,
     /// `Ayşe Yılmaz` of `Ayşe Nur Yılmaz`.
     Shortened,
+    /// `Yılmaz Ayşe` of `Ayşe Nur Yılmaz`.
+    ShortenedReversed,
     /// `A. Yılmaz` and `Yılmaz A.`
     Initials,
     First,
@@ -32,13 +38,23 @@ pub enum Shape {
 impl Shape {
     /// Whether letters of another word can touch it. The other forms need a word of their own.
     pub fn can_be_inside(self) -> bool {
-        matches!(self, Self::Whole | Self::Core)
+        self.is_all() || self == Self::Core
+    }
+
+    /// Whether all of the value is there in its order, so that signs, new lines and other letters
+    /// around it do not count.
+    pub fn is_all(self) -> bool {
+        matches!(self, Self::Whole | Self::Plain | Self::Cell)
     }
 
     pub fn part(self) -> Part {
         match self {
             Self::Whole | Self::Plain | Self::Reversed => Part::Whole,
-            Self::Core | Self::Shortened | Self::Initials => Part::Short,
+            Self::Cell
+            | Self::Core
+            | Self::Shortened
+            | Self::ShortenedReversed
+            | Self::Initials => Part::Short,
             Self::First => Part::First,
             Self::Last => Part::Last,
         }
@@ -239,12 +255,183 @@ pub fn company(value: &str) -> Option<(&str, Legal)> {
     })
 }
 
-/// Signs after which a cell goes on with something else than the name.
-const OTHERS: [char; 3] = ['(', '/', '['];
+/// What stands between the names in a cell with several.
+static BETWEEN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"[()\[\]/;|+&]|\s(?:ve|[-\x{2013}\x{2014}])\s").expect("the pattern is constant")
+});
 
-/// The words of a person's name with the last name at the end and without titles.
+/// Words of jobs and departments, folded, which stand beside a name: `Can Öz (Satış Müdürü)`.
+const JOBS: [&str; 64] = [
+    "alma",
+    "analist",
+    "arge",
+    "asistan",
+    "baskan",
+    "bilgi",
+    "birim",
+    "bolge",
+    "bolum",
+    "bordro",
+    "ceo",
+    "cfo",
+    "danisman",
+    "departman",
+    "depo",
+    "destek",
+    "direktor",
+    "eski",
+    "finans",
+    "genel",
+    "hukuk",
+    "idari",
+    "ihracat",
+    "ik",
+    "iliski",
+    "insan",
+    "islem",
+    "is",
+    "isler",
+    "it",
+    "ithalat",
+    "kalite",
+    "kaynak",
+    "kidemli",
+    "koordinator",
+    "kurucu",
+    "lojistik",
+    "merkez",
+    "mudur",
+    "muhasebe",
+    "muhendis",
+    "musteri",
+    "ofis",
+    "operator",
+    "ortak",
+    "pazarlama",
+    "personel",
+    "planlama",
+    "proje",
+    "saha",
+    "satin",
+    "satis",
+    "sef",
+    "sekreter",
+    "servis",
+    "sorumlu",
+    "stajyer",
+    "sube",
+    "teknik",
+    "temsilci",
+    "uretim",
+    "uzman",
+    "yardimci",
+    "yonetici",
+];
+
+/// Whether every word is one of a job, a department or a place.
+fn is_job(part: &str) -> bool {
+    let endings = [
+        "", "i", "u", "si", "su", "lar", "ler", "lari", "leri", "ligi", "lugu",
+    ];
+    let is = |word: &str| {
+        let mut rests = JOBS.iter().filter_map(|job| word.strip_prefix(job));
+        rests.any(|rest| endings.contains(&rest)) || PLACES.contains(word)
+    };
+    fold::words(part).iter().all(|word| is(&word.folded))
+}
+
+fn is_capitals(text: &str) -> bool {
+    text.chars().filter(|c| c.is_alphabetic()).count() > 1 && !text.contains(char::is_lowercase)
+}
+
+/// The parts of a cell that a sign or an `ve` holds apart. A comma or a new line does it only
+/// where no last name stands before it, as in `YILMAZ, Ayşe`.
+fn parts(value: &str) -> Vec<&str> {
+    if !has_several_parts(value) {
+        return vec![value];
+    }
+    let mut parts = Vec::new();
+    for part in BETWEEN.split(value) {
+        let lines: Vec<_> = part
+            .split([',', '\n'])
+            .filter(|line| is_text(line))
+            .collect();
+        let is_long = |line: &&&str| name_words(line).len() > 1;
+        let is_split = lines.first().as_ref().is_some_and(is_long)
+            && !(lines.len() == 2 && is_capitals(lines[0]) && !is_capitals(lines[1]));
+        if is_split {
+            parts.extend(lines);
+        } else if is_text(part) {
+            parts.push(part);
+        }
+    }
+    parts
+}
+
+/// Whether one of the signs is there at all. Most cells have none.
+fn has_several_parts(value: &str) -> bool {
+    value.contains([',', '\n', '(', ')', '[', ']', '/', ';', '|', '+', '&'])
+        || value
+            .split_whitespace()
+            .any(|word| matches!(word, "ve" | "-" | "\u{2013}" | "\u{2014}"))
+}
+
+fn is_text(part: &str) -> bool {
+    part.contains(char::is_alphanumeric)
+}
+
+/// The people or companies in a cell that names more than one, or nothing. Each of them is a value
+/// of its own.
+pub fn several<'a>(value: &'a str, label: &str) -> Vec<&'a str> {
+    if !has_several_parts(value) {
+        return Vec::new();
+    }
+    let names: Vec<_> = if label == PERSON {
+        // `Elif Karataş 0532 123 45 67`
+        let name = |part: &'a str| part.split(|c: char| c.is_numeric()).next();
+        let names = parts(value).into_iter().filter_map(name);
+        names
+            .filter(|part| name_words(part).len() > 1 && !is_job(part))
+            .collect()
+    } else {
+        let is_company = |part: &&str| company(part).is_some_and(|(_, legal)| legal != Legal::Open);
+        let signs = BETWEEN
+            .split(value)
+            .flat_map(|part| part.split([',', '\n']));
+        let all: Vec<_> = signs.filter(|part| is_text(part)).collect();
+        if all.iter().all(is_company) {
+            all
+        } else if label == crate::pseudonym::COMPANY {
+            // Without an ending only a strong sign tells that a new name starts.
+            let is_name = |part: &&str| fold::words(part).len() > 1 && !is_job(part);
+            let parts = value.split(['/', ';', '|', '\n']);
+            parts
+                .filter(|part| is_company(part) || is_name(part))
+                .collect()
+        } else {
+            Vec::new()
+        }
+    };
+    let names: Vec<_> = names.into_iter().map(str::trim).collect();
+    if names.len() > 1 {
+        names
+    } else {
+        Vec::new()
+    }
+}
+
+/// The words of a person's name with the last name at the end and without titles. A department or
+/// a job beside the name is left out.
 fn person(value: &str) -> Vec<&str> {
-    let value = value.split(OTHERS).next().unwrap_or(value);
+    let parts = parts(value);
+    let is_name = |part: &&&str| name_words(part).len() > 1 && !is_job(part);
+    match parts.iter().find(is_name).filter(|_| parts.len() > 1) {
+        Some(name) => name_words(name),
+        None => name_words(value),
+    }
+}
+
+fn name_words(value: &str) -> Vec<&str> {
     let mut words: Vec<&str> = Vec::new();
     let mut comma_after = None;
     let mut last = 0;
@@ -256,18 +443,21 @@ fn person(value: &str) -> Vec<&str> {
         }
         if words.len() == 1 && value[last..word.range.start].contains(',') {
             comma_after = Some(1);
+        } else if comma_after.is_none() && is_capitals(&value[..last]) {
+            // `YILMAZ KAYA, Ayşe`
+            let has_comma = value[last..word.range.start].contains(',');
+            comma_after = has_comma.then_some(words.len());
         }
         last = word.range.end;
         words.push(&value[word.range]);
     }
-    let is_capitals = |word: &str| word.chars().count() > 1 && !word.contains(char::is_lowercase);
     let capitals_first = words.len() > 1
         && is_capitals(words[0])
         && words[1..]
             .iter()
             .all(|word| word.contains(char::is_lowercase));
-    if comma_after.is_some() || capitals_first {
-        words.rotate_left(1);
+    if let Some(count) = comma_after.or(capitals_first.then_some(1)) {
+        words.rotate_left(count);
     }
     words
 }
@@ -278,8 +468,8 @@ pub fn identity_key(value: &str, label: &str) -> String {
     if label == PERSON {
         let words = person(value);
         // `Can Öz / Ece Su` is more than `Can Öz`, and `(Depo)` can tell two people apart.
-        let has_more = |c: char| c.is_numeric() || OTHERS.contains(&c);
-        let is_name = words.len() > 1 && !value.contains(has_more);
+        let has_more = value.contains(|c: char| c.is_numeric()) || parts(value).len() > 1;
+        let is_name = words.len() > 1 && !has_more;
         return fold::identity_key(&if is_name {
             words.join(" ")
         } else {
@@ -294,6 +484,9 @@ pub fn identity_key(value: &str, label: &str) -> String {
 
 /// Whether a cell holds a short form, so that it can be a value that is known in full.
 pub fn is_short(value: &str, label: &str) -> bool {
+    if !several(value, label).is_empty() {
+        return false;
+    }
     if label != PERSON {
         return label == crate::pseudonym::COMPANY && company(value).is_none();
     }
@@ -305,6 +498,9 @@ pub fn is_short(value: &str, label: &str) -> bool {
 /// Every other way to write the value, as folded letters.
 pub fn forms(value: &str, label: &str) -> Vec<(String, Form)> {
     let mut forms: Vec<(String, Form)> = Vec::new();
+    if !several(value, label).is_empty() {
+        return forms;
+    }
     let mut add = |shape: Shape, words: &[&str]| {
         let letters: String = words.iter().map(|word| fold::loose(word)).collect();
         let is_new = !forms.iter().any(|(known, _)| *known == letters);
@@ -349,7 +545,7 @@ pub fn forms(value: &str, label: &str) -> Vec<(String, Form)> {
     if firsts.len() > 1 {
         for first in firsts.iter().filter(|first| initial(first) != **first) {
             add(Shape::Shortened, &[first, last]);
-            add(Shape::Shortened, &[last, first]);
+            add(Shape::ShortenedReversed, &[last, first]);
         }
         add(
             Shape::Initials,
@@ -369,6 +565,12 @@ pub fn forms(value: &str, label: &str) -> Vec<(String, Form)> {
         add(Shape::First, &[first]);
     }
     add(Shape::Last, &[last]);
+    let plain = forms.iter().find(|(_, form)| form.shape == Shape::Plain);
+    if let Some((letters, form)) = plain.cloned() {
+        let form = Form { soft: true, ..form };
+        let soft = before_vowel(&letters, &fold::loose(last)).into_iter();
+        forms.extend(soft.map(|letters| (letters, form)));
+    }
     forms
 }
 
@@ -464,11 +666,12 @@ fn is_word(text: &str) -> bool {
 
 /// Whether `text` is one of the words above as it is before a vowel.
 fn is_changed(text: &str) -> bool {
-    let word = fold::loose(text);
-    DOUBLING.iter().any(|(_, double)| *double == word)
-        || DROPPING
-            .iter()
-            .any(|known| drop_vowel(known).as_ref() == Some(&word))
+    static CHANGED: LazyLock<HashSet<String>> = LazyLock::new(|| {
+        let dropped = DROPPING.iter().filter_map(|word| drop_vowel(word));
+        let doubled = DOUBLING.iter().map(|(_, double)| (*double).to_owned());
+        dropped.chain(doubled).collect()
+    });
+    CHANGED.contains(&fold::loose(text))
 }
 
 /// `destek` for `desteğ`, which stands before a vowel.
@@ -492,13 +695,11 @@ pub fn is_ordinary(form: Form, text: &str, range: Range<usize>) -> bool {
         let is_name = |c: char| c.is_uppercase() || !c.is_alphabetic() && c.is_alphanumeric();
         return part.contains(char::is_whitespace) && !part.contains(is_name);
     }
-    let pieces: Vec<_> = part.split_whitespace().collect();
-    if pieces.is_empty() || !pieces.iter().all(|piece| is_word(piece)) {
-        return false;
-    }
     let is_small = !part.contains(char::is_uppercase);
+    let is_one = !part.contains(char::is_whitespace);
     let other_letters = form.accents && part.is_ascii();
-    is_small || pieces.len() == 1 && (other_letters || is_date(text, &range))
+    (is_small || is_one && (other_letters || is_date(text, &range)))
+        && part.split_whitespace().all(is_word)
 }
 
 fn is_date(text: &str, range: &Range<usize>) -> bool {
@@ -581,7 +782,7 @@ fn starts_sentence(text: &str, at: usize) -> bool {
     })
 }
 
-/// What the letters of `form` at `range` are. [`Shape::Whole`] has a rule of its own.
+/// What the letters of `form` at `range` are. Forms with [`Shape::is_all`] have a rule of their own.
 pub fn read(form: Form, text: &str, range: Range<usize>) -> Reading {
     let starts = apart::touch(text, range.start) == Touch::Apart;
     let ends = apart::ends_word(text, range.end);
@@ -603,24 +804,38 @@ pub fn read(form: Form, text: &str, range: Range<usize>) -> Reading {
     if !starts || !ends {
         return Reading::No;
     }
-    // A name does not go from one sentence or line into the next.
+    // A name does not go from one sentence into the next. A line can end inside it, but not before
+    // a first name without a comma: there the next name starts.
+    let is_reversed = matches!(form.shape, Shape::Reversed | Shape::ShortenedReversed)
+        && !text[first.end..].starts_with(',');
     let between = |signs: &str, most: usize| {
         pieces.windows(2).all(|pair| {
             let sign = &text[pair[0].end..pair[1].start];
+            let line = if is_reversed {
+                None
+            } else {
+                sign.split_once('\n')
+            };
+            let sign = match line {
+                Some((before, after)) => format!("{}{}", before.trim_end(), after.trim_start()),
+                None => sign.to_owned(),
+            };
             sign.chars().count() <= most && sign.chars().all(|c| signs.contains(c))
         })
     };
     let sentence_ends = || {
         pieces.windows(2).any(|pair| {
             let is_initial = text[pair[0].clone()].chars().count() == 1;
-            !is_initial && text[pair[0].end..pair[1].start].starts_with(". ")
+            !is_initial
+                && text[pair[0].end..pair[1].start].starts_with(['.'])
+                && text[pair[0].end + 1..].starts_with(char::is_whitespace)
         })
     };
     let other_letters = form.accents && text[range.clone()].is_ascii();
     // Without an apostrophe `Denizli` is a word of its own, and so is `alıcı`.
     let is_free = apart::touch(text, range.end) == Touch::Apart;
     match form.shape {
-        Shape::Whole => Reading::Hide,
+        Shape::Whole | Shape::Plain | Shape::Cell => Reading::Hide,
         Shape::Core if !form.ordinary => Reading::Hide,
         Shape::Core if is_glued => {
             let word = &text[first.clone()];
@@ -641,7 +856,7 @@ pub fn read(form: Form, text: &str, range: Range<usize>) -> Reading {
         }
         Shape::Core if capital => Reading::Hide,
         Shape::Core => Reading::Count,
-        Shape::Plain | Shape::Reversed | Shape::Shortened => {
+        Shape::Reversed | Shape::Shortened | Shape::ShortenedReversed => {
             if is_glued {
                 return if letters >= 8 {
                     Reading::Hide
@@ -649,10 +864,7 @@ pub fn read(form: Form, text: &str, range: Range<usize>) -> Reading {
                     Reading::No
                 };
             }
-            let comma = text[first.end..].starts_with(',');
-            let goes_on = form.shape == Shape::Reversed
-                && !comma
-                && is_of_another(Shape::First, text, &range);
+            let goes_on = is_reversed && is_of_another(Shape::First, text, &range);
             if !between(" \u{a0},._-/", 3) || sentence_ends() || goes_on {
                 Reading::No
             } else if form.ordinary && !capital {

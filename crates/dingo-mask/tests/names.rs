@@ -602,7 +602,8 @@ fn ordinary_turkish_stays_as_it_is() {
 fn the_last_check_agrees_with_the_search_whatever_stands_around_a_form() {
     let desk = Desk::new(RULES);
     let table = "Yetkili;Müşteri\nAyşe Nur Yılmaz;Örnek Gıda San. ve Tic. A.Ş.\n\
-                 Can Kaya;Güven Ltd. Şti.\nDeniz Can;Yeni Hayat A.Ş.\nEce Su;Arkas A.Ş.\n";
+                 Can Kaya;Güven Ltd. Şti.\nDeniz Can;Yeni Hayat A.Ş.\nEce Su;Arkas A.Ş.\n\
+                 Dr. Selin Aksoy;\nBora Öz / Elif Karataş;Tuna A.Ş. / Kaya Yapı Ltd. Şti.\n";
     desk.write("real/a.csv", table);
     let forms = [
         "Örnek Gıda",
@@ -636,6 +637,10 @@ fn the_last_check_agrees_with_the_search_whatever_stands_around_a_form() {
         "Sn. Can",
         "E. Su",
         "Nur",
+        "Selin\nAksoy",
+        "selin aksoy",
+        "Elif Karataş",
+        "Kaya Yapı",
     ];
     let sides = [
         "",
@@ -845,9 +850,11 @@ fn a_name_that_a_table_has_only_with_a_title_is_found_without_it() {
     let (desk, masked, _) = masked(table, text);
     let names: Vec<_> = pseudonyms(&masked).into_iter().map(who).collect();
     let rows = rows(&desk);
-    let wanted = [&rows[0], &rows[1], &rows[1], &rows[2], &rows[3]].map(|row| digits(row));
+    let wanted = [&rows[0], &rows[1], &rows[1], &rows[2]].map(|row| digits(row));
     let found: Vec<_> = names.iter().map(|name| digits(name)).collect();
-    assert_eq!(found, wanted, "{masked}");
+    assert_eq!(found[..4], wanted, "{masked}");
+    // One of two people in a cell is not the cell.
+    assert_ne!(found[4], digits(&rows[3]), "{masked}");
 }
 
 /// Two people whose names differ in more than their spelling stay two.
@@ -865,4 +872,156 @@ fn a_department_or_a_second_person_in_a_cell_is_not_dropped() {
         names.iter().all(|name| name.starts_with("BelirsizKişi_")),
         "{masked}"
     );
+}
+
+/// `Deniz` is the first name of one, the last name of another and the short name of a company.
+#[test]
+fn a_word_that_is_a_name_of_several_kinds_belongs_to_nobody() {
+    let table = "Yetkili;Müşteri\nDeniz Kaya;Güven Ltd. Şti.\nOkan Deniz;\nGüven Taş;Tuna A.Ş.\n";
+    for (text, wanted) in [
+        (
+            "Deniz Kaya ve Okan Deniz geldi. Sonra Deniz gitti.",
+            "Belirsiz",
+        ),
+        (
+            "Bugün Deniz gitti. Deniz Kaya ve Okan Deniz geldi.",
+            "Belirsiz",
+        ),
+        ("Deniz Kaya geldi. Sonra Deniz gitti.", "KişiAd_"),
+        ("Okan Deniz geldi. Sonra Deniz gitti.", "KişiSoyad_"),
+        ("Bugün Deniz Hanım aradı.", "Belirsiz"),
+        ("Bugün Güven aradı.", "Belirsiz"),
+        ("Güven Taş geldi. Sonra Güven gitti.", "KişiAd_"),
+        ("Güven Ltd. Şti. aradı. Sonra Güven ödedi.", "FirmaKısa_"),
+        (
+            "Güven Ltd. Şti. ve Güven Taş geldi. Sonra Güven gitti.",
+            "Belirsiz",
+        ),
+        ("Bugün Tuna ödedi.", "FirmaKısa_"),
+    ] {
+        let (_, masked, _) = masked(table, text);
+        // The single name is the only one that is not a whole value.
+        let names = pseudonyms(&masked);
+        let single = names
+            .iter()
+            .find(|name| !name.starts_with("Kişi_") && !name.starts_with("Firma_"));
+        assert!(
+            single.is_some_and(|name| name.starts_with(wanted)),
+            "{text}: {masked}"
+        );
+    }
+}
+
+#[test]
+fn everybody_in_a_cell_is_found_in_text() {
+    let table = "Yetkili;Müşteri\nCan Öz / Elif Karataş;Arkas A.Ş. / Tuna Yapı Ltd. Şti.\n\
+                 \"ŞAHİN, Ece; Dr. Emre Polat\";\nSatış Müdürü - Merve Avcı;\n\
+                 \"Ali Tunç, Veli Koçak\";\nSelin Uçar (Hale Uzman) & Okan Er;\n\
+                 Banu Ak (İnsan Kaynakları);\n\"YILMAZ KAYA, Ayşe Nur\";\n";
+    let people = [
+        "Can Öz",
+        "Elif Karataş",
+        "Ece Şahin",
+        "Emre Polat",
+        "Merve Avcı",
+        "Ali Tunç",
+        "Veli Koçak",
+        "Selin Uçar",
+        "Hale Uzman",
+        "Okan Er",
+        "Banu Ak",
+        "Ayşe Nur Yılmaz Kaya",
+        "Arkas A.Ş.",
+        "Tuna Yapı",
+        "E. Karataş",
+        "V. Koçak",
+    ];
+    let lines = people.map(|name| format!("Bugün {name} geldi."));
+    let text =
+        lines.join("\n\n") + "\n\nsatış müdürü ve insan kaynakları toplandı, Satış Müdürü yok.";
+    let desk = Desk::new(RULES);
+    desk.write("real/a.csv", table);
+    desk.write("real/b.txt", &text);
+    for run in ["with the table", "without it"] {
+        desk.mask();
+        let masked = desk.text("masked/b.txt");
+        let (names, words) = masked.rsplit_once("\n\n").unwrap();
+        let mut seen = std::collections::BTreeSet::new();
+        for (line, name) in names.split("\n\n").zip(people) {
+            let found = pseudonyms(line);
+            assert_eq!(found.len(), 1, "{name} {run}: {line}");
+            assert_eq!(line, format!("Bugün {} geldi.", found[0]), "{name} {run}");
+            assert!(!found[0].starts_with("Belirsiz"), "{name} {run}: {line}");
+            seen.insert(digits(found[0]).to_owned());
+        }
+        assert_eq!(seen.len(), people.len() - 2, "{names}");
+        assert_eq!(words, text.rsplit_once("\n\n").unwrap().1, "{run}");
+        desk.unmask();
+        assert_eq!(desk.text("back/b.txt"), text);
+        let _ = std::fs::remove_file(desk.path("real/a.csv"));
+    }
+}
+
+#[test]
+fn a_name_that_goes_on_in_the_next_line_is_hidden() {
+    let table = "Yetkili\nDr. Selin Aksoy\n\"KARATAŞ, Elif\"\nAyşe Nur Yılmaz\n";
+    for name in [
+        "Selin\nAksoy",
+        "Elif\r\nKarataş",
+        "Elif\n  Karataş",
+        "Elif **Karataş**",
+        "Elif | Karataş",
+        "xElif Karataşx",
+        "SELİNAKSOY",
+        "S.\nAksoy",
+        "Ayşe\nYılmaz",
+        "KARATAŞ,\nElif",
+    ] {
+        let (_, masked, _) = masked(table, &format!("Bugün {name} geldi."));
+        assert_eq!(pseudonyms(&masked).len(), 1, "{name}: {masked}");
+        let left = masked.replace(pseudonyms(&masked)[0], "").to_lowercase();
+        for part in ["selin", "aksoy", "elif", "karata", "ayşe", "yılmaz"] {
+            assert!(!left.contains(part), "{name}: {masked}");
+        }
+    }
+    // One name ends a line and another one starts the next.
+    let (_, masked, _) = masked(table, "Onu gören Yılmaz\nAyşe değil.");
+    assert_eq!(pseudonyms(&masked), [""; 0], "{masked}");
+}
+
+#[test]
+fn a_short_form_in_a_table_is_found_like_a_whole_name_and_is_asked_anew() {
+    let desk = Desk::new(RULES);
+    let first = "Yetkili;Müşteri\nElif Karataş;Kaya Yapı A.Ş.\nE. Karataş;Kaya Yapı\n";
+    desk.write("real/a.csv", first);
+    let text = "xKaya\nYapıx geldi.\n\nxE.  Karataşx gitti.\n\nBugün E. Karataş aradı.";
+    desk.write("real/b.txt", text);
+    desk.mask();
+    let table = desk.text("masked/a.csv");
+    let rows: Vec<_> = table.lines().map(pseudonyms).collect();
+    let masked = desk.text("masked/b.txt");
+    let names = pseudonyms(&masked);
+    assert_eq!(names.len(), 3, "{masked}");
+    let wanted = [digits(rows[1][1]), digits(rows[1][0]), digits(rows[1][0])];
+    assert_eq!(
+        names.iter().map(|name| digits(name)).collect::<Vec<_>>(),
+        wanted,
+        "{masked}"
+    );
+    assert_back(&desk);
+
+    // Somebody else with the same short form comes later, and the first table is gone.
+    desk.write(
+        "real/a.csv",
+        "Yetkili;Müşteri\nEmre Karataş;Kaya Yapı Ltd. Şti.\n",
+    );
+    desk.mask();
+    let masked = desk.text("masked/b.txt");
+    let names = pseudonyms(&masked);
+    assert_eq!(names.len(), 3, "{masked}");
+    assert!(
+        names.iter().all(|name| name.starts_with("Belirsiz")),
+        "{masked}"
+    );
+    assert_back(&desk);
 }
