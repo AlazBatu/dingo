@@ -255,7 +255,7 @@ impl NotInCopy {
 
     pub fn for_its_lead(&self) -> String {
         format!(
-            "The subagent works in a copy made from commit {}. It does not have these changes in `{}`: {}. Tell it what it has to know about them, or finish what builds on them yourself.",
+            "The subagent works in a copy made from commit {}. It does not have these changes in `{}`: {}. Tell it what it has to know about them.",
             self.commit,
             self.folder.display(),
             some_of(&self.files)

@@ -4669,7 +4669,7 @@ pub fn tool_schemas() -> Vec<Value> {
         }),
         json!({
             "name": "spawn_subagent",
-            "description": "Spawn a child coding subagent, for a part of large work that is independent of the rest. Do small work yourself. Shares the session's single worktree branch by default so multiple subagents collaborate before one final merge; pass `isolated: true` only for competing experiments.",
+            "description": "Spawn a child subagent. Shares the session's single worktree branch by default so multiple subagents collaborate before one final merge; pass `isolated: true` for independent parts that run at the same time and for competing experiments.",
             "input_schema": {
                 "type": "object",
                 "properties": {
