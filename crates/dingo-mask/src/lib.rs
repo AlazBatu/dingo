@@ -6,6 +6,7 @@
 //! the [`Report`], never copied. No error, report or `Debug` output contains a real value: files
 //! are named the way the masked copy names them.
 
+mod apart;
 mod csv;
 mod detect;
 mod files;
@@ -13,6 +14,7 @@ mod fold;
 mod folder;
 mod key;
 pub mod key_store;
+mod leak;
 mod number;
 mod pseudonym;
 mod rules;
@@ -20,7 +22,7 @@ mod turn;
 mod vault;
 mod xlsx;
 
-pub use folder::{mask, unmask, Existing, Report, RULES_FILE};
+pub use folder::{mask, unmask, Existing, Left, Report, RULES_FILE};
 pub use key::{Key, KeySource};
 pub use rules::Rules;
 pub use vault::{Status, Vault};

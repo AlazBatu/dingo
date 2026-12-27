@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 use std::ops::Range;
 
+use crate::number::{self, Style};
 use crate::rules::{Rule, Table};
 use crate::turn::{column_letters, header, Cell, Refusal, Turn};
 
@@ -68,6 +69,20 @@ pub(crate) fn turn(
     }
     turned.push_str(&text[end..]);
     Ok(turned)
+}
+
+/// The text of every cell.
+pub(crate) fn cells(text: &str, rules: &Table<'_>) -> Result<Vec<String>, Refusal> {
+    let (delimiter, start) = delimiter(text, rules);
+    let records = records(text, start, delimiter)?;
+    let fields = records.iter().flatten();
+    Ok(fields.map(|field| field.value(text)).collect())
+}
+
+/// Whether a cell is a number and nothing else, which its rule left or changed.
+pub(crate) fn is_number(cell: &str) -> bool {
+    let is = |style| number::is_number(cell.trim(), style);
+    is(Style::Dot) || is(Style::Comma)
 }
 
 /// The delimiter, and where the table starts. A wrong guess hides everything, because then no
