@@ -242,7 +242,7 @@ Your own settings live in `~/.dingo` and need no approval. A repository's file o
 - **What `allow` means.** With `mode = "ask"` in a file you wrote or approved, the tools in its `allow` list run without a prompt. If something else raised the mode to `ask`, they keep the `auto` checks, so `git push` still asks.
 
 - **Scripts are not covered.** Approving `./scripts/check.sh` approves that command, not the file. The file can change later, and in a worktree run the copy that runs is one the agent can edit. The same goes for files outside the listed folders that a vendor CLI's settings start or load.
-- **Agents cannot approve or revoke by accident.** `dingo trust approve` and `dingo trust revoke` are refused inside a Dingo run. The check reads the `DINGO_RUN_ID` environment variable, so it does not stop an agent that deliberately unsets it or writes `trust.json` itself. To limit where an agent's shell can write, set `sandbox = "workspace_write"` in `~/.dingo/config.toml` (macOS and Linux).
+- **Agents cannot approve or revoke.** `dingo trust approve` and `dingo trust revoke` are refused inside a Dingo run. Dingo looks at `DINGO_RUN_ID` and at the programs above the command, so unsetting the variable does not help. One gap remains: a process that detached itself, so that the one that started it has ended, no longer shows where it came from. To limit where an agent's shell can write, set `sandbox = "workspace_write"` in `~/.dingo/config.toml` (macOS and Linux).
 
 ### What agents may do
 
