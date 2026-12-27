@@ -8353,7 +8353,7 @@
       } };
     }
     /* Shows one message of the chat, wherever it is. `end` is the `keepEnd` of the chat. */
-    function showUnit(list, seq, end) {
+    function showUnit(list, seq, end, quiet) {
       var target = null, there;
       list.want = null;
       list.all.forEach(function (u) {
@@ -8366,7 +8366,7 @@
       if (target) {
         if (target.querySelector('.clamped')) target.querySelector('.more-btn').click();
         target.tabIndex = -1;
-        target.focus({ preventScroll: true });
+        if (!quiet) target.focus({ preventScroll: true });
         /* What is around it is built where it stands now, and then it has its place. */
         for (var n = 0; n < 3; n++) { target.scrollIntoView({ block: 'center' }); fillChat(list); }
         end.stay(target);
@@ -9651,7 +9651,7 @@
         var c = main && changes[cur.id];
         if (!c || c.seq !== seq) return false;
         var edits = c.kind === 'edit';
-        units.push({ key: 'change' + seq, seq: edits ? c.node.dataset.seq : null, stays: true, sig: '', build: function () { return c.node; } });
+        units.push({ key: 'change' + seq, seq: edits ? (seq < 0 ? 'prompt' : seq) : null, stays: true, sig: '', build: function () { return c.node; } });
         return edits;
       }
       if (hasPrompt && filter !== 'tools' && filter !== 'errors' && !changeUnit(-1)) {
@@ -14352,14 +14352,14 @@
         drawChange(c);
       }).catch(function () { /* Without an answer nothing is offered, and the files stay. */ });
     }
-    function openChange(c) {
+    function openChange(c, quiet) {
       changes[c.runId] = c;
       if (!c.node) buildChange(c);
       drawChange(c);
       drawTimeline();
       chatEnd.keep(c.node);
       if (c.input) growInput(c.input);
-      (c.input || c.go).focus({ preventScroll: true });
+      if (!quiet) (c.input || c.go).focus({ preventScroll: true });
     }
     function buildChange(c) {
       var editing = c.kind === 'edit';
@@ -14466,7 +14466,10 @@
         chatEnd.go();
         sendOff(item.id, document.getElementById('timeline'), chatEnd, from);
       }
-      document.getElementById('main-input').focus({ preventScroll: true });
+      var main = document.getElementById('main-input'), draft = main.value;
+      main.focus({ preventScroll: true });
+      /* A refusal can come while they type or use a dialog. A space on Undo would send it again. */
+      function busy() { return !c.input || document.activeElement !== main || main.value !== draft; }
       apiPost('/api/runs/' + encodeURIComponent(c.runId) + '/take-back', ask).then(function (r) {
         if (leaving[c.runId]) leaving[c.runId].done = true;
         if (item) {
@@ -14482,9 +14485,9 @@
         c.error = e.message;
         if (c.runId === state.selectedId && state.activeTab === 'chat') {
           /* The chat went to its end with the message, which can be far from where it was written. */
-          openChange(c);
+          openChange(c, true);
           c.show = true;
-          return showRefused();
+          return showRefused(busy);
         }
         /* They look at something else. What they wrote waits where it stood. */
         changes[c.runId] = c;
@@ -14500,12 +14503,13 @@
         showChanged(c.runId);
       });
     }
-    function showRefused() {
-      var c = changes[state.selectedId];
+    function showRefused(busy) {
+      var c = changes[state.selectedId], quiet = false;
       if (!c || !c.show) return;
       c.show = false;
-      showMessage(c.seq < 0 ? 'prompt' : c.seq).then(function () {
-        if (changes[state.selectedId] === c && c.node.isConnected) openChange(c);
+      /* Asked once, just before the message is shown: older messages may have to load first. */
+      showMessage(c.seq < 0 ? 'prompt' : c.seq, function () { return quiet = !!busy && busy(); }).then(function () {
+        if (changes[state.selectedId] === c && c.node.isConnected) openChange(c, quiet);
       });
     }
     /* The page has heard what became of the messages that went, so the events say it from now on. Old
@@ -15437,14 +15441,14 @@
       });
       return all;
     }
-    async function showMessage(seq) {
+    async function showMessage(seq, isQuiet) {
       var runId = state.selectedId, first;
       while (state.eventsTruncated && !state.olderFailed && state.selectedId === runId && (seq === 'prompt' || seq < state.events[0].seq)) {
         first = state.events[0];
         await loadOlderEvents();
         if (state.events[0] === first && !olderLoading) break;
       }
-      if (state.selectedId === runId) showUnit(document.getElementById('timeline'), seq, chatEnd);
+      if (state.selectedId === runId) showUnit(document.getElementById('timeline'), seq, chatEnd, !!isQuiet && isQuiet());
     }
     /* The transcript uses stable event numbers even as new messages arrive. */
     function findMessage() {

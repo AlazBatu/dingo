@@ -6337,6 +6337,49 @@ def test_edit_and_undo_in_the_chat():
         expect(field).to_be_in_viewport(ratio=1)
         page.keyboard.press("Escape")
         expect(box).to_have_count(0)
+
+        # Refused while they do something else: it comes into view, and the keys still go where they went.
+        main = get("#main-input")
+        for far in (True, False):
+            message = users.filter(has_text=question) if far else users.last
+            for kind in ("edit", "undo"):
+                for doing in ("typing", "dialog", "nothing"):
+                    get("#chat-scroll").hover()
+                    for _ in range(12):
+                        page.mouse.wheel(0, -1500 if far else 1500)
+                        page.wait_for_timeout(60)
+                    main.fill("")
+                    message.hover()
+                    message.locator(f".{kind}-text").click()
+                    if kind == "edit":
+                        field.fill("Sent once")
+                    box.get_by_role("button", name="Send" if kind == "edit" else "Undo", exact=True).click()
+                    page.wait_for_timeout(500)
+                    count = len(asked)
+                    if doing == "typing":
+                        page.keyboard.type("Next")
+                    elif doing == "dialog":
+                        page.keyboard.press("Meta+f" if page.evaluate("navigator.platform").startswith("Mac") else "Control+f")
+                        expect(page.get_by_role("searchbox", name="Search this conversation")).to_be_focused()
+                    answers.pop().fulfill(status=409, json=dict(error="Not now"))
+                    expect(box.get_by_role("alert")).to_be_in_viewport(ratio=1)
+                    page.wait_for_timeout(200)
+                    page.keyboard.type(" and on")
+                    where = (far, kind, doing)
+                    assert len(asked) == count, where
+                    if doing == "typing":
+                        expect(main).to_have_value("Next and on")
+                    elif doing == "dialog":
+                        expect(page.get_by_role("searchbox", name="Search this conversation")).to_have_value(" and on")
+                        page.keyboard.press("Escape")
+                        expect(get("#modal-box")).to_be_hidden()
+                    elif kind == "edit":
+                        expect(field).to_have_value("Sent once and on")
+                    else:
+                        expect(main).to_have_value(" and on")
+                    box.get_by_role("button", name="Cancel").click()
+                    expect(box).to_have_count(0)
+        main.fill("Unrelated draft")
         del log[short:]
         page.reload()
         expect(users).to_have_count(len(said))
