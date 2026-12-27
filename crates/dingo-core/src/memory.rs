@@ -132,7 +132,7 @@ pub(crate) fn format_scoped_index(
             pin,
             tags,
             clip_str(&entry.title, 100),
-            crate::clock::format_timestamp_with_relative(entry.updated_at_ms)
+            crate::clock::iso8601_at(entry.updated_at_ms)
         );
     }
 

@@ -270,6 +270,13 @@ impl NativeAgent {
 }
 
 impl CliAdapter for NativeAgent {
+    /// The conversation is a file, and only old results of tools are ever cut from it.
+    fn keeps_context(&self, session_id: &str, _live: bool) -> bool {
+        let folder = self.sessions.clone().or_else(|| api_sessions_dir(None));
+        let provider = self.provider.id.name();
+        folder.is_some_and(|dir| load_api_session_history(&dir, session_id, provider).is_some())
+    }
+
     fn kind(&self) -> ProviderId {
         self.provider.id
     }

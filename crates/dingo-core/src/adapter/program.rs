@@ -526,6 +526,16 @@ impl CliAdapter for ProgramAgent {
         self.provider.id
     }
 
+    fn keeps_context(&self, _session_id: &str, live: bool) -> bool {
+        match &self.program.speaks {
+            Protocol::ClaudeCode => true,
+            // `codex exec` does not tell when it shortens the conversation.
+            Protocol::CodexAppServer => live,
+            // Of the others nobody knows whether they tell.
+            Protocol::Acp(_) => self.provider.id == ProviderId::OPENCODE,
+        }
+    }
+
     fn preflight_notices(&self) -> Vec<String> {
         let model = self.model_override.as_deref();
         let opencode = model.filter(|_| self.provider.id == ProviderId::OPENCODE);

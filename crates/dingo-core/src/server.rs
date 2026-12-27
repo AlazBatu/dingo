@@ -5099,6 +5099,7 @@ fn execute_delete(
     let _ = fs::remove_dir_all(data_dir.join("attachments").join(&run.id));
     // Spilled tool output is keyed by run id too; the run is gone, so sweep it.
     let _ = crate::output_spill::gc_run_spills(data_dir, &run.id);
+    crate::turn_context::Heard::forget(data_dir, &run.id);
 
     if let Ok(mut b) = broker.lock() {
         b.broadcast(&ServerMessage::Deleted {
