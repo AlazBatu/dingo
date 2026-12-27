@@ -31,6 +31,7 @@ fn codex_starts_with_minimal_daemon_path() {
 set -eu
 test "$1" = "$HOME/.nvm/versions/node/v22.23.3/bin/codex"
 test "${PATH%%:*}" = "$DINGO_DATA_DIR/shims"
+case "$*" in *' -c approvals_reviewer="user" exec '*) ;; *' exec '*) exit 3 ;; esac
 printf '%s\n' '{"type":"thread.started","thread_id":"nvm-test"}'
 "#,
         );

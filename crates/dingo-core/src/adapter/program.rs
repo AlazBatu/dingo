@@ -355,7 +355,7 @@ impl ProgramAgent {
         }
         // Nobody can answer a question here, so Codex refuses what it would ask about. The
         // settings of the user may name a model to answer instead.
-        cmd.args(["-c", "approvals_watchdog=\"user\""])
+        cmd.args(["-c", "approvals_reviewer=\"user\""])
             .args(["exec", "--json"]);
         // This older setting would replace the profile from above.
         if !crate::sandbox::needs_database_guard() {
