@@ -279,3 +279,55 @@ fn a_cli_that_only_reads_may_build_in_its_worktree_and_change_nothing_else() {
     std::os::unix::fs::symlink(&project.repo, &target).unwrap();
     assert!(!may_write(&target) && !may_write(&project.repo));
 }
+
+/// Every sandbox, the one of Codex too, opens what [`BuildDirs::allow_in`] names.
+#[cfg(unix)]
+#[test]
+fn what_an_agent_can_write_never_decides_what_the_sandbox_opens() {
+    use dingo_core::build_dirs::BuildDirs;
+    use std::os::unix::fs::symlink;
+
+    let opened = |project: &Project, worktree: &Path| {
+        let mut writable = Vec::new();
+        BuildDirs::of(&project.repo, worktree).allow_in(&mut writable);
+        // The one of the worktree itself is always open.
+        assert_eq!(writable.remove(0), worktree.join("target"));
+        writable
+    };
+    for setting in [
+        "target-dir = \".\"",
+        "target-dir = \"code\"",
+        "target-dir = \"link/inside\"",
+        "build-dir = \"link/inside\"",
+        "build-dir = \"{workspace-root}\"",
+    ] {
+        let project = Project::new();
+        let one = project.worktree("one").worktree_path;
+        let victim = project.folder.join("victim");
+        fs::create_dir_all(victim.join("inside")).unwrap();
+        symlink(&victim, one.join("link")).unwrap();
+        write(
+            &one.join(".cargo/config.toml"),
+            &format!("[build]\n{setting}\n"),
+        );
+        assert_eq!(opened(&project, &one), [] as [PathBuf; 0], "{setting}");
+    }
+
+    let project = Project::new();
+    let target = project.folder.join("big-disk");
+    std::env::set_var("CARGO_TARGET_DIR", &target);
+    let one = project.worktree("one").worktree_path;
+    let own = target.join("dingo-worktrees/one");
+    assert_eq!(opened(&project, &one), [own]);
+    let victim = project.folder.join("victim");
+    write(&victim.join("one/file"), "");
+    fs::remove_dir_all(target.join("dingo-worktrees")).ok();
+    fs::create_dir_all(&target).unwrap();
+    symlink(&victim, target.join("dingo-worktrees")).unwrap();
+    assert_eq!(opened(&project, &one), [] as [PathBuf; 0]);
+    let branch = Some("dingo/one");
+    let removed =
+        cleanup_unshared_worktree_checked(&project.repo, Some(&one), branch, None, false, true);
+    assert_eq!(removed, Ok(true));
+    assert!(victim.join("one/file").exists());
+}

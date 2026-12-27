@@ -36,13 +36,30 @@ const SETTINGS: [Setting; 2] = [
     },
 ];
 
-/// The folders that `cargo` builds a worktree in. Empty for the project folder itself, where the
+/// What Dingo does about the builds of a worktree. Nothing for the project folder itself, where the
 /// user's own settings hold.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct BuildDirs {
     /// Variables that keep `cargo` out of a folder which other checkouts use.
     variables: Vec<(&'static str, PathBuf)>,
-    folders: Vec<PathBuf>,
+    own: Vec<OwnFolder>,
+}
+
+/// A folder that is only for the builds of one worktree. Its name comes from Dingo or the user, and
+/// never from a file in the worktree: an agent can write those, and a sandbox opens this folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OwnFolder {
+    /// The worktree, or the folder that the user chose for all builds.
+    base: PathBuf,
+    folder: PathBuf,
+}
+
+impl OwnFolder {
+    /// Whether a link below `base` leads elsewhere. An agent can have put one there.
+    fn is_led_away(&self) -> bool {
+        let mut below = self.folder.ancestors().take_while(|dir| *dir != self.base);
+        below.any(Path::is_symlink)
+    }
 }
 
 impl BuildDirs {
@@ -55,18 +72,32 @@ impl BuildDirs {
 
     fn of_worktree(worktree: &Path) -> Self {
         let mut dirs = Self::default();
+        if worktree.join("Cargo.toml").is_file() {
+            dirs.own.push(OwnFolder {
+                base: worktree.to_owned(),
+                folder: worktree.join(TARGET),
+            });
+        }
         for setting in &SETTINGS {
             let Some(chosen) = Chosen::find(setting, worktree) else {
                 continue;
             };
-            let folder = chosen.folder_for(worktree);
-            if folder != chosen.folder {
-                dirs.variables.push((setting.variables[0], folder.clone()));
+            if chosen.folder.starts_with(worktree) {
+                continue;
             }
-            dirs.folders.push(folder);
-        }
-        if dirs.folders.is_empty() && worktree.join("Cargo.toml").is_file() {
-            dirs.folders.push(worktree.join(TARGET));
+            // A repository does not decide where on this computer an agent may write.
+            if chosen.by_repository {
+                let folder = worktree.join(TARGET);
+                dirs.variables.push((setting.variables[0], folder));
+                continue;
+            }
+            let name = worktree.file_name().unwrap_or_default();
+            let folder = chosen.folder.join(WORKTREES).join(name);
+            dirs.variables.push((setting.variables[0], folder.clone()));
+            dirs.own.push(OwnFolder {
+                base: chosen.folder,
+                folder,
+            });
         }
         dirs
     }
@@ -75,16 +106,15 @@ impl BuildDirs {
         cmd.envs(self.variables.iter().map(|(name, folder)| (name, folder)));
     }
 
-    /// Lets a sandboxed command write to these folders. One that is a link is left out: an agent can
-    /// have put it there, and it would open whatever it leads to.
+    /// Lets a sandboxed command write to the folders of its own.
     pub fn allow_in(&self, writable: &mut Vec<PathBuf>) {
-        for folder in &self.folders {
+        for own in self.own.iter().filter(|own| !own.is_led_away()) {
             if cfg!(target_os = "linux") {
                 // Landlock grants only what exists.
-                let _ = fs::create_dir_all(folder);
+                let _ = fs::create_dir_all(&own.folder);
             }
-            if !folder.is_symlink() && !writable.contains(folder) {
-                writable.push(folder.clone());
+            if !writable.contains(&own.folder) {
+                writable.push(own.folder.clone());
             }
         }
     }
@@ -126,19 +156,6 @@ impl Chosen {
             by_repository,
         }
     }
-
-    /// The same folder when it is in the worktree, and otherwise one that is only for it.
-    fn folder_for(&self, worktree: &Path) -> PathBuf {
-        if self.folder.starts_with(worktree) {
-            self.folder.clone()
-        } else if self.by_repository {
-            // A repository does not decide where on this computer an agent may write.
-            worktree.join(TARGET)
-        } else {
-            let name = worktree.file_name().unwrap_or_default();
-            self.folder.join(WORKTREES).join(name)
-        }
-    }
 }
 
 fn cargo_home() -> PathBuf {
@@ -168,15 +185,15 @@ pub(crate) fn prepare(worktree: &Path) {
 
 /// Deletes what was built for `worktree` outside of it.
 pub(crate) fn remove(worktree: &Path) {
-    let outside = |folder: &PathBuf| !folder.starts_with(worktree);
     let dirs = BuildDirs::of_worktree(worktree);
-    for folder in dirs.folders.into_iter().filter(outside) {
-        match fs::remove_dir_all(&folder) {
+    let outside = dirs.own.iter().filter(|own| own.base != worktree);
+    for own in outside.filter(|own| !own.is_led_away()) {
+        match fs::remove_dir_all(&own.folder) {
             Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
-                eprintln!("dingo: could not delete {}: {err}", folder.display());
+                eprintln!("dingo: could not delete {}: {err}", own.folder.display());
             }
             // The one around it goes with the last worktree.
-            _ => drop(folder.parent().map(fs::remove_dir)),
+            _ => drop(own.folder.parent().map(fs::remove_dir)),
         }
     }
 }
