@@ -1,11 +1,12 @@
 //! Csv files. Everything that is not replaced stays as it was, byte for byte.
 
-use std::collections::BTreeSet;
 use std::ops::Range;
 
 use crate::number::{self, Style};
+use crate::product;
 use crate::rules::{Rule, Table};
 use crate::turn::{column_letters, header, Cell, Refusal, Turn};
+use crate::xlsx::Notes;
 
 struct Field {
     range: Range<usize>,
@@ -23,12 +24,12 @@ impl Field {
     }
 }
 
-/// Turns the file. `unruled` gets the columns that no rule names.
+/// Turns the file.
 pub(crate) fn turn(
     turn: &mut dyn Turn,
     text: &str,
     rules: &Table<'_>,
-    unruled: &mut BTreeSet<String>,
+    notes: &mut Notes,
 ) -> Result<String, Refusal> {
     let (delimiter, start) = delimiter(text, rules);
     let records = records(text, start, delimiter)?;
@@ -40,21 +41,33 @@ pub(crate) fn turn(
     let mut turned = String::with_capacity(text.len());
     let mut end = 0;
     for (at, record) in records.iter().enumerate() {
-        for (column, field) in record.iter().enumerate() {
-            let value = field.value(text);
-            let rule = headers.get(column).copied().flatten();
+        let values: Vec<_> = record.iter().map(|field| field.value(text)).collect();
+        let rule = |column: usize| headers.get(column).copied().flatten();
+        if at > header_at {
+            let cells = values.iter().enumerate();
+            turn.row(&mut cells.filter_map(|(at, value)| Some((rule(at)?, &**value))));
+        }
+        for (column, (field, value)) in record.iter().zip(&values).enumerate() {
+            let rule = rule(column);
             let new = if at == header_at {
-                header(turn, rule.is_some(), &value)
+                header(turn, rule.is_some(), value)
             } else {
                 let rule = rule.filter(|_| at > header_at);
-                turn.cell(rule, Cell::Plain(&value, rules.style()))
+                turn.cell(rule, Cell::Plain(value, rules.style()))
                     .map(|cell| cell.into_string())
             };
             if !value.trim().is_empty() {
                 if at < header_at {
-                    unruled.insert("the rows above the header".to_owned());
+                    notes.unruled.insert("the rows above the header".to_owned());
                 } else if rule.is_none() {
-                    unruled.insert(format!("column {}", column_letters(column as u32)));
+                    let place = format!("column {}", column_letters(column as u32));
+                    notes.unruled.insert(place);
+                } else if at == header_at
+                    && rule == Some(&Rule::Multiply)
+                    && product::is_counted(&turn.real(value))
+                {
+                    let place = format!("column {}", column_letters(column as u32));
+                    notes.counted.insert(place);
                 }
             }
             let Some(new) = new else { continue };

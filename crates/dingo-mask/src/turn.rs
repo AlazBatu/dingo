@@ -3,11 +3,12 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use crate::detect::{self, Finder, Span};
+use crate::alias;
+use crate::detect::{self, Finder, Near, Span, Who};
 use crate::fold;
 use crate::leak::Search;
 use crate::number::{self, Style};
-use crate::pseudonym::{Found, NUMBER, VALUE};
+use crate::pseudonym::{Found, Part, NUMBER, VALUE};
 use crate::rules::Rule;
 use crate::vault::{Form, Vault};
 
@@ -56,6 +57,8 @@ pub(crate) trait Turn {
     fn whole(&mut self, label: &'static str, text: &str) -> Option<String>;
     /// Free text.
     fn free(&mut self, text: &str) -> Option<String>;
+    /// Tells what a row holds before its cells are turned.
+    fn row(&mut self, _cells: &mut dyn Iterator<Item = (&Rule, &str)>) {}
     /// Notes that the user wrote this name into the rules, which shows it to the agent.
     fn show(&mut self, _name: &str) {}
     /// Whether the key of the vault is in `text`.
@@ -86,9 +89,11 @@ pub(crate) fn column_letters(column: u32) -> String {
 
 #[derive(Debug, Default, Clone)]
 pub(crate) struct Counts {
+    /// Names that several values share.
+    pub unclear: u64,
     /// Replaced values by the label of their pseudonym.
     pub replaced: BTreeMap<String, u64>,
-    /// Values that come back in the first spelling the vault saw.
+    /// Values in another spelling than their first, such as `Kişi_014v2`.
     pub other_spelling: u64,
     /// Cells of a `multiply` column that were hidden because they are no number.
     pub not_numbers: u64,
@@ -107,6 +112,14 @@ pub(crate) struct Masker<'a> {
     /// Names of columns and sheets that the rules name.
     shown: HashSet<String>,
     finder: Finder,
+    /// People and companies in columns, by their key, in the order of the files.
+    named: Vec<(String, String, Form)>,
+    named_at: HashMap<(String, String), usize>,
+    /// Which of them each file has.
+    in_file: Vec<HashSet<usize>>,
+    /// Short forms in columns that are a value which is known in full.
+    short: HashMap<(String, String), Who>,
+    near: Near,
     #[cfg(test)]
     blind: bool,
     pub counts: Counts,
@@ -121,21 +134,100 @@ impl<'a> Masker<'a> {
             patterns: Vec::new(),
             shown: HashSet::new(),
             finder: Finder::default(),
+            named: Vec::new(),
+            named_at: HashMap::new(),
+            in_file: Vec::new(),
+            short: HashMap::new(),
+            near: Near::default(),
             #[cfg(test)]
             blind: false,
             counts: Counts::default(),
         }
     }
 
+    /// Starts the file with this number, first to learn from it and then to turn it.
+    pub fn start_file(&mut self, number: usize) {
+        self.near = Near::default();
+        if self.learning {
+            self.in_file.resize_with(number + 1, HashSet::new);
+            return;
+        }
+        for at in self.in_file.get(number).into_iter().flatten() {
+            let (value, label, _) = &self.named[*at];
+            let short = self.short.get(&named_key(value, label));
+            self.near.file.extend(match short {
+                Some(Who::Known(at, _)) => vec![*at],
+                Some(_) => Vec::new(),
+                None => self.vault.everybody(value, label),
+            });
+        }
+    }
+
+    fn learn_named(&mut self, value: &str, label: &str, form: Form) {
+        // Every spelling with other letters has to be searched for.
+        let key = (value.to_owned(), label.to_owned());
+        let next = self.named.len();
+        let at = *self.named_at.entry(key).or_insert(next);
+        if at == next {
+            self.named.push((value.to_owned(), label.to_owned(), form));
+        }
+        let known = &mut self.named[at].2;
+        *known = known.and(form);
+        if let Some(file) = self.in_file.last_mut() {
+            file.insert(at);
+        }
+    }
+
     /// Gives every value its pseudonym, and the search that looks through the finished copies.
     pub fn finish_learning(&mut self) -> Search {
+        let named = std::mem::take(&mut self.named);
+        let is_short = |vault: &Vault, value: &str, label: &str| {
+            alias::is_short(value, label) && vault.known(value, label).is_none()
+        };
+        // Names in full come first: `Örnek Gıda` in one table is `Örnek Gıda A.Ş.` in another.
+        let mut short = Vec::new();
+        for (value, label, form) in &named {
+            if is_short(self.vault, value, label) {
+                short.push((value, label, *form));
+            } else {
+                self.vault.learn(value, label, true, *form);
+            }
+        }
         for (value, label) in std::mem::take(&mut self.patterns) {
-            self.vault.pseudonym(&value, &label, true, Form::Unknown);
+            self.vault.place(&value, &label, true, Form::Unknown);
         }
         for (value, label, form) in std::mem::take(&mut self.unnamed).into_values() {
-            self.vault.pseudonym(&value, label, false, form);
+            self.vault.learn(&value, label, false, form);
         }
+        self.vault.learn_several();
+        // Whose the short forms are is asked anew each time: somebody else can have come since.
+        let cells = self.vault.take_cells();
+        let cells = cells
+            .iter()
+            .map(|(cell, label)| (cell, label, Form::Unknown));
+        short.extend(cells);
         self.finder = self.vault.finder(&self.shown);
+        let is_final = short.is_empty();
+        let (mut known, mut unknown) = (Vec::new(), Vec::new());
+        for (value, label, form) in short {
+            match &self.finder.find(value, &Near::default())[..] {
+                [one] if one.range == (0..value.len()) && one.who != Who::New => {
+                    self.short.insert(named_key(value, label), one.who);
+                    known.push((value, label, one.who));
+                }
+                _ => unknown.push((value, label, form)),
+            }
+        }
+        for (value, label, form) in unknown {
+            self.vault.learn(value, label, true, form);
+        }
+        for (value, label, who) in known {
+            self.vault.learn_short(value, label, who);
+        }
+        if !is_final {
+            self.finder = self.vault.finder(&self.shown);
+        }
+        self.named = named;
         self.learning = false;
         self.counts = Counts::default();
         self.vault.search(&self.shown)
@@ -158,7 +250,7 @@ impl<'a> Masker<'a> {
         }
         let value = text.trim();
         if !value.is_empty() {
-            let known = self.unnamed.entry(fold::same_value_key(value));
+            let known = self.unnamed.entry(fold::identity_key(value));
             let entry = known.or_insert_with(|| (value.to_owned(), label, form));
             entry.2 = entry.2.and(form);
         }
@@ -171,19 +263,43 @@ impl<'a> Masker<'a> {
         if value.is_empty() {
             return None;
         }
-        let (pseudonym, other_spelling) = self.vault.pseudonym(value, label, named, form);
         if self.learning {
+            self.learn_named(value, label, form);
             return None;
         }
+        if named && !self.short.is_empty() {
+            if let Some(who) = self.short.get(&named_key(value, label)) {
+                return Some(self.replace_with(*who, text, label));
+            }
+        }
+        let at = self.vault.place(value, label, named, form);
+        Some(self.replace_with(Who::Known(at, Part::Whole), text, label))
+    }
+
+    /// The pseudonym of `text`, which is `who`.
+    fn replace_with(&mut self, who: Who, text: &str, label: &str) -> String {
+        let value = text.trim();
+        let (at, part) = match who {
+            Who::Known(at, part) => (at, part),
+            Who::New => {
+                let at = self.vault.place(value, label, true, Form::Unknown);
+                (at, Part::Whole)
+            }
+            Who::Unclear(part) => {
+                self.counts.unclear += 1;
+                (self.vault.place_unclear(value, part, label), Part::Whole)
+            }
+        };
+        let (pseudonym, other_spelling) = self.vault.pseudonym(at, part, value);
         let shown = pseudonym.split('_').next().unwrap_or(label);
         *self.counts.replaced.entry(shown.to_owned()).or_default() += 1;
         self.counts.other_spelling += u64::from(other_spelling);
         let start = text.len() - text.trim_start().len();
-        Some(format!(
+        format!(
             "{}{pseudonym}{}",
             &text[..start],
             &text[start + value.len()..]
-        ))
+        )
     }
 
     fn spans(&self, text: &str) -> Vec<Span> {
@@ -194,11 +310,12 @@ impl<'a> Masker<'a> {
         let as_value = |found: Found| Span {
             range: found.range,
             label: VALUE.to_owned(),
+            who: Who::New,
         };
         let labels = self.vault.labels();
         // Text that only looks like a pseudonym would be turned into another value later.
         let lookalikes = labels.find(text).into_iter().map(as_value).collect();
-        let mut spans = detect::join(detect::all(&self.finder, text), lookalikes);
+        let mut spans = detect::join(detect::all(&self.finder, text, &self.near), lookalikes);
         // `26Kişi_014` is none, but it becomes one when a value that ends with the 26 is replaced.
         let mut glued = labels.find_glued(text);
         let mut hidden_to = 0;
@@ -293,13 +410,31 @@ impl Turn for Masker<'_> {
         }
         let mut turned = String::new();
         let mut end = 0;
-        for span in self.spans(text) {
+        let spans = self.spans(text);
+        for span in &spans {
+            if let Who::Known(at, Part::Whole) = span.who {
+                self.near.file.insert(at);
+            }
+        }
+        for span in spans {
             turned.push_str(&text[end..span.range.start]);
             let part = &text[span.range.clone()];
-            turned.push_str(&self.replace(part, &span.label, true, Form::Unknown)?);
+            turned.push_str(&self.replace_with(span.who, part, &span.label));
             end = span.range.end;
         }
         (end > 0).then(|| turned + &text[end..])
+    }
+
+    fn row(&mut self, cells: &mut dyn Iterator<Item = (&Rule, &str)>) {
+        if self.learning {
+            return;
+        }
+        self.near.row.clear();
+        for (rule, value) in cells {
+            if let Rule::Kind(label) = rule {
+                self.near.row.extend(self.vault.everybody(value, label));
+            }
+        }
     }
 
     fn show(&mut self, name: &str) {
@@ -311,6 +446,11 @@ impl Turn for Masker<'_> {
     fn has_key_in(&self, text: &str) -> bool {
         self.vault.has_key_in(text)
     }
+}
+
+/// People and companies have the same key only when their label is the same.
+fn named_key(value: &str, label: &str) -> (String, String) {
+    (alias::identity_key(value, label), label.to_owned())
 }
 
 /// Turns pseudonyms back.

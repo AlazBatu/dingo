@@ -222,6 +222,35 @@ mod tests {
         }
     }
 
+    /// Why the help says that `multiply` does not hide. Whoever sees five masked salaries tries every
+    /// amount in cents that the first one can be. Only the real factor and its fractions make all
+    /// five whole cents, and the largest one is it. If this fails one day, the help can be changed.
+    #[test]
+    fn five_salaries_give_the_factor_away() {
+        let real = ["31500.00", "42750.00", "58250.00", "33417.37", "47906.81"];
+        for factor in factors() {
+            let seen = real.map(|number| -> f64 {
+                let hidden = factor.hide(number, Style::Dot).unwrap();
+                hidden.replace('.', "").parse().unwrap()
+            });
+            // A product has four digits more than its number, so this is the factor times 10^4.
+            let (lowest, highest) = (25_000.0, 250_000.0);
+            let fits = |cents: f64| {
+                seen[1..].iter().all(|other| {
+                    let number = (other * cents / seen[0]).round();
+                    (other - number * seen[0] / cents).abs() < 1.5 + 1.5 * number / cents
+                })
+            };
+            let mut cents = (seen[0] / highest).floor();
+            while !fits(cents) {
+                cents += 1.0;
+                assert!(cents < seen[0] / lowest + 1.0, "not found");
+            }
+            let found = seen.map(|number| format!("{:.2}", number * cents / seen[0] / 100.0));
+            assert_eq!(found, real);
+        }
+    }
+
     #[test]
     fn excels_powers_of_ten_are_numbers_too() {
         for factor in factors() {
