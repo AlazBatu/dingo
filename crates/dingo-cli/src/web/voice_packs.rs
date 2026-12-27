@@ -856,7 +856,7 @@ pub(super) fn save_custom_words_api(body: &str) -> (u16, String) {
     )
 }
 
-fn detected_system_language() -> String {
+pub(super) fn detected_system_language() -> String {
     for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
         if let Ok(val) = std::env::var(key) {
             let base = val

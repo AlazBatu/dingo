@@ -8,6 +8,7 @@
 mod access;
 mod browser;
 mod dictation;
+mod dictation_live;
 mod handover;
 mod meetings;
 mod rooms;
@@ -699,6 +700,10 @@ fn handle_connection(
             let body = serde_json::json!({ "quiet": quiet }).to_string();
             respond_json(&mut stream, 200, &body);
         }
+        ("POST", Route::DictationLive) => {
+            let body = dictation_live::piece(&request.query, &request.body_bytes);
+            respond_json(&mut stream, 200, &body);
+        }
         ("POST", Route::Dictation) => {
             let (status, body) = dictation::transcribe(&request.body_bytes);
             respond_json(&mut stream, status, &body);
@@ -1351,6 +1356,7 @@ enum Route {
     MicScript,
     Dictation,
     DictationQuiet,
+    DictationLive,
     Tts,
     VoicePacks,
     VoicePackInstall,
@@ -1495,6 +1501,7 @@ static ROUTES: &[(&str, RouteBuilder)] = &[
     }),
     ("/api/dictation", |_| Some(Route::Dictation)),
     ("/api/dictation/quiet", |_| Some(Route::DictationQuiet)),
+    ("/api/dictation/live", |_| Some(Route::DictationLive)),
     ("/api/tts", |_| Some(Route::Tts)),
     ("/api/voice-packs", |_| Some(Route::VoicePacks)),
     ("/api/voice-packs/install", |_| {
