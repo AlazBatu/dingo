@@ -395,13 +395,5 @@ fn no_known_name_stays_whatever_touches_it() {
     for value in LONG {
         assert!(!bare(&said).contains(&bare(value)), "{value}: {said}");
     }
-    desk.unmask();
-    for ((place, real), (_, back)) in everything(&desk, "real")
-        .into_iter()
-        .zip(everything(&desk, "back"))
-    {
-        // One pseudonym stands for all capitals of a value, which the program says.
-        let small = |text: &str| text.replace('I', "ı").replace('İ', "i").to_lowercase();
-        assert_eq!(small(&back), small(&real), "{place}");
-    }
+    assert_back(&desk);
 }

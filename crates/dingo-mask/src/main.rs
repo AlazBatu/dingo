@@ -154,7 +154,7 @@ fn show_masked(report: &Report) -> ExitCode {
     }
     if report.other_spelling > 0 {
         println!(
-            "Values that come back in another spelling, as one pseudonym stands for all capitals: {}",
+            "Names in another spelling: {}. Kişi_014v2 is the same as Kişi_014, written another way.",
             report.other_spelling
         );
     }

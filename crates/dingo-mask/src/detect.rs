@@ -7,17 +7,22 @@ use regex::Regex;
 
 use crate::apart::{self, Touch};
 use crate::fold;
-use crate::pseudonym::{EMAIL, IBAN, PHONE, TCKN};
+use crate::pseudonym::{self, EMAIL, IBAN, PHONE, TCKN};
 
 /// A part of a text that must not stay.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Span {
     pub range: Range<usize>,
     pub label: String,
+    /// The place in the vault of the value that it is a spelling of.
+    pub known: Option<u32>,
 }
 
 struct Known {
     label: String,
+    /// The place in the vault, unless it is a number: 450.00 and 45.000 have the same digits.
+    at: Option<u32>,
+    key: String,
     /// What stands before the first letter and after the last, such as the last point of `A.Ş.`
     before: String,
     after: String,
@@ -46,7 +51,7 @@ impl Default for Finder {
 
 impl Finder {
     /// Whether the value can be searched for. A short one would be found everywhere.
-    pub fn add(&mut self, value: &str, label: &str) -> bool {
+    pub fn add(&mut self, value: &str, label: &str, at: u32) -> bool {
         let words = fold::words(value);
         let letters: String = words.iter().map(|word| word.folded.as_str()).collect();
         let (Some(first), Some(last)) = (words.first(), words.last()) else {
@@ -59,6 +64,8 @@ impl Finder {
         let mut add = |letters: &str, soft: bool| {
             let known = Known {
                 label: label.to_owned(),
+                at: (!number).then_some(at),
+                key: fold::identity_key(value),
                 before: value[..first.range.start].to_owned(),
                 after: value[last.range.end..].to_owned(),
                 long: apart::is_long(letters),
@@ -111,8 +118,12 @@ impl Finder {
                 spans.push(span);
             }
         }
-        for (span, more) in spans.iter_mut().zip(touching) {
-            span.range.end += more;
+        for at in 0..spans.len() {
+            let next = spans
+                .get(at + 1)
+                .map_or(text.len(), |next| next.range.start);
+            let end = spans[at].range.end;
+            spans[at].range.end = (end + touching[at]).min(next.max(end));
         }
         join(spans, Vec::new())
     }
@@ -141,6 +152,7 @@ impl Finder {
             }
             one_number &= at == last_end || apart::joins_digits(&text[last_end..at]);
             last_end = at + c.len_utf8();
+            let mut same_letters = false;
             for known in &self.0[node].known {
                 if known.number && !known.long && !one_number {
                     continue;
@@ -151,9 +163,18 @@ impl Finder {
                 if found.as_ref().is_none_or(|(span, _)| span.range.end <= end) {
                     let before = text[..start].ends_with(&known.before);
                     let before = if before { known.before.len() } else { 0 };
-                    let range = start - before..end;
-                    let label = known.label.clone();
-                    found = Some((Span { range, label }, more));
+                    let span = Span {
+                        range: start - before..end,
+                        label: known.label.clone(),
+                        known: known.at,
+                    };
+                    // `Can Er` and `Caner` have the same letters.
+                    let is_spelled = || fold::identity_key(&text[span.range.clone()]) == known.key;
+                    if same_letters && !is_spelled() {
+                        continue;
+                    }
+                    same_letters = true;
+                    found = Some((span, more));
                 }
             }
         }
@@ -238,6 +259,7 @@ pub fn patterns(text: &str) -> Vec<Span> {
         spans.push(Span {
             range,
             label: label.to_owned(),
+            known: None,
         });
     };
     for found in EMAILS.find_iter(text) {
@@ -404,17 +426,29 @@ pub fn all(finder: &Finder, text: &str) -> Vec<Span> {
 }
 
 /// Grows each span over the letters and digits that touch it, so that its pseudonym stands alone:
-/// in `TelTelefon_162` or `Firma_0075` nobody finds it again.
-pub fn stand_alone(text: &str, mut spans: Vec<Span>) -> Vec<Span> {
-    for Span { range, .. } in &mut spans {
-        let before = text[..range.start].trim_end_matches(fold::in_word);
-        range.start = before.len();
-        let after = &text[range.end..];
-        if after.starts_with(|c: char| c.is_ascii_digit()) {
-            range.end = text.len() - after.trim_start_matches(fold::in_word).len();
+/// in `TelTelefon_162` or `Firma_0075` nobody finds it again. Only another pseudonym can touch it.
+pub fn stand_alone(text: &str, spans: Vec<Span>) -> Vec<Span> {
+    let mut grown: Vec<Span> = Vec::new();
+    let mut spans = join(spans, Vec::new()).into_iter().peekable();
+    while let Some(mut span) = spans.next() {
+        let last_end = grown.last().map_or(0, |last| last.range.end);
+        if span.range.end <= last_end {
+            merge(&mut grown, span);
+            continue;
         }
+        let from = last_end.min(span.range.start);
+        let before = text[from..span.range.start].trim_end_matches(fold::in_word);
+        span.range.start = from + before.len();
+        let after = &text[span.range.end..];
+        let is_next = spans
+            .peek()
+            .is_some_and(|next| next.range.start == span.range.end);
+        if pseudonym::goes_on(after) && !is_next {
+            span.range.end = text.len() - after.trim_start_matches(fold::in_word).len();
+        }
+        merge(&mut grown, span);
     }
-    join(spans, Vec::new())
+    grown
 }
 
 pub fn join(known: Vec<Span>, patterns: Vec<Span>) -> Vec<Span> {
@@ -423,17 +457,27 @@ pub fn join(known: Vec<Span>, patterns: Vec<Span>) -> Vec<Span> {
     spans.sort_by_key(|span| span.range.start);
     let mut joined: Vec<Span> = Vec::new();
     for span in spans {
-        match joined.last_mut() {
-            Some(last) if span.range.start < last.range.end => {
-                if span.range.len() > last.range.len() {
-                    last.label = span.label;
-                }
-                last.range.end = last.range.end.max(span.range.end);
-            }
-            _ => joined.push(span),
-        }
+        merge(&mut joined, span);
     }
     joined
+}
+
+/// Adds a span that does not start before the last one. Where they share text, the longer one says
+/// what it is, but two known values in one place are neither of them.
+fn merge(spans: &mut Vec<Span>, span: Span) {
+    let shares = |last: &&mut Span| span.range.start < last.range.end;
+    let Some(last) = spans.last_mut().filter(shares) else {
+        return spans.push(span);
+    };
+    let two = span.known.is_some() && last.known.is_some() && span.known != last.known;
+    if span.range.len() > last.range.len() {
+        last.label = span.label;
+        last.known = span.known;
+    }
+    if two {
+        last.known = None;
+    }
+    last.range.end = last.range.end.max(span.range.end);
 }
 
 #[cfg(test)]
@@ -443,7 +487,7 @@ mod tests {
     fn known(values: &[&str]) -> Finder {
         let mut finder = Finder::default();
         for value in values {
-            assert!(finder.add(value, "Firma"), "{value}");
+            assert!(finder.add(value, "Firma", 0), "{value}");
         }
         finder
     }
@@ -500,10 +544,10 @@ mod tests {
     #[test]
     fn short_values_are_not_searched() {
         let mut finder = Finder::default();
-        assert!(!finder.add("Su", "Firma"));
-        assert!(!finder.add("1250", "Sayı"));
-        assert!(!finder.add("--", "Değer"));
-        assert!(finder.add("45000", "Sayı"));
+        assert!(!finder.add("Su", "Firma", 0));
+        assert!(!finder.add("1250", "Sayı", 1));
+        assert!(!finder.add("--", "Değer", 2));
+        assert!(finder.add("45000", "Sayı", 3));
         assert_eq!(found(&finder, "Su 1250 145000 45000 TL"), ["45000"]);
     }
 

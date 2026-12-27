@@ -53,7 +53,7 @@ pub struct Report {
     pub left: Vec<Left>,
     /// Replaced values by kind.
     pub replaced: BTreeMap<String, u64>,
-    /// Values that come back in another spelling, because one pseudonym stands for all of them.
+    /// Values in another spelling than their first, such as `Kişi_014v2`.
     pub other_spelling: u64,
     /// Cells of a `multiply` column that were hidden because they are no number.
     pub not_numbers: u64,
