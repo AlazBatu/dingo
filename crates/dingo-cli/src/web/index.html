@@ -3361,7 +3361,8 @@
        Nothing else in this file scrolls a chat after it draws.
        ------------------------------------------------------------------- */
     function keepEnd(scroller, left) {
-      var atEnd = true, top = 0, held = null;
+      var atEnd = true, top = 0, held = null, size = '', touched = 0;
+      function sizeNow() { return scroller.scrollHeight + ':' + scroller.clientHeight; }
       function gap() { return scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight; }
       function setAtEnd(on) {
         if (on === atEnd) return;
@@ -3379,11 +3380,13 @@
         }
       }
       function settle() {
-        if (!scroller.clientHeight) return;
+        /* A chat that opens again starts where the browser likes, until the next lines put it right. */
+        if (!scroller.clientHeight) { size = ''; return; }
         if (scroller.scrollHeight <= scroller.clientHeight) setAtEnd(true);
         if (atEnd) scroller.scrollTop = scroller.scrollHeight;
         else if (held && held.node.isConnected) scroller.scrollTop += held.node.getBoundingClientRect().top - held.at;
         top = scroller.scrollTop;
+        size = sizeNow();
       }
       function stay() {
         top = scroller.scrollTop;
@@ -3392,6 +3395,8 @@
       }
       scroller.addEventListener('scroll', function () {
         if (!scroller.clientHeight) return;
+        /* A chat that lost a line moves by itself. The observer sees to that before the next paint. */
+        if (size !== sizeNow() && Date.now() - touched > 200) return;
         var was = top;
         top = scroller.scrollTop;
         /* New text under the end is no scrolling: only the way up lets go of it. */
@@ -3399,6 +3404,9 @@
         else if (top < was) setAtEnd(false);
         hold();
       }, { passive: true });
+      ['wheel', 'keydown'].forEach(function (kind) {
+        scroller.addEventListener(kind, function () { touched = Date.now(); }, { passive: true });
+      });
       /* What somebody opens by hand unfolds below the pointer instead of pushing it away. */
       scroller.addEventListener('click', function (e) {
         var head = e.target.closest('summary, [aria-expanded="false"]');
