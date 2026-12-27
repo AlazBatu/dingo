@@ -3438,6 +3438,37 @@ fn every_screen_draws_in_every_size() {
 }
 
 #[test]
+fn what_agents_decided_can_be_read_and_corrected() {
+    let (mut state, mut writer, _reader) = window(Vec::new());
+    assert_eq!(
+        parse_input_action("/decided", None, Path::new("/repo"), ProviderId::CLAUDE),
+        InputAction::OpenPage(PageKind::Decided)
+    );
+    state.open_page(PageKind::Index);
+    let shown = screen(&mut state, 100, 30);
+    assert!(
+        shown.contains("Decided without asking you   What agents"),
+        "{shown}"
+    );
+    state.open_page(PageKind::Decided);
+    let answer = serde_json::json!({"decisions":[
+        {"id":1,"kind":"question","body":{"title":"Which days?"}},
+        {"id":2,"kind":"assumption","created_ms":1,"owner":{"name":"Vega"},
+         "body":{"decided":"Reports use A4","instead":"Use Letter","by":"Hunter"}}
+    ]});
+    state.apply_loaded(Loaded::Rows(PageKind::Decided, Ok(decided_rows(&answer))));
+    let shown = screen(&mut state, 100, 30);
+    assert!(
+        shown.contains("Reports use A4") && shown.contains("Hunter, "),
+        "{shown}"
+    );
+    assert!(!shown.contains("Which days?"), "{shown}");
+    press(&mut state, &mut writer, KeyCode::Char('c'));
+    let shown = screen(&mut state, 100, 30);
+    assert!(shown.contains("Use Letter"), "{shown}");
+}
+
+#[test]
 fn a_refused_form_keeps_what_was_written() {
     let (mut state, mut writer, _reader) = window(Vec::new());
     state.open_page(PageKind::Memory);
