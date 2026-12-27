@@ -14960,6 +14960,7 @@
             prompt_template: String(step.prompt_template || ''),
             depends_on: Array.isArray(step.depends_on) ? step.depends_on.map(String) : [],
             provider: step.provider ? String(step.provider) : null,
+            model: step.model ? String(step.model) : null,
             no_review: step.no_review !== false,
             isolated: !!step.isolated
           };
@@ -14984,6 +14985,7 @@
             prompt_template: String(step.prompt_template || ''),
             depends_on: deps,
             provider: step.provider ? String(step.provider) : null,
+            model: step.model ? String(step.model) : null,
             no_review: !!step.no_review,
             isolated: !!step.isolated
           };
@@ -16049,7 +16051,10 @@
                 providerSel.appendChild(extra);
               }
               providerSel.value = step.provider || '';
-              providerSel.addEventListener('change', function () { step.provider = providerSel.value || null; });
+              providerSel.addEventListener('change', function () {
+                step.provider = providerSel.value || null;
+                step.model = null;
+              });
               fProvider.appendChild(providerSel);
               grid.appendChild(fProvider);
 

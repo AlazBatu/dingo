@@ -33,7 +33,7 @@ fn request(socket: &mut TcpStream) -> String {
 
 /// A server that gives these answers one after the other, and returns what it was asked. An
 /// answer that begins with `data:` is a stream.
-fn server(answers: Vec<(u16, String)>) -> (String, JoinHandle<Vec<String>>) {
+pub(crate) fn server(answers: Vec<(u16, String)>) -> (String, JoinHandle<Vec<String>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
     let asked = std::thread::spawn(move || {

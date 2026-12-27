@@ -347,7 +347,7 @@ template = dict(name="sample", description="Plan then build", steps=[
     dict(id="plan", role="scout", prompt_template="Plan {task}", depends_on=[],
          provider=None, no_review=True, isolated=False),
     dict(id="build", role="hunter", prompt_template="Use {dep.plan}", depends_on=["plan"],
-         provider="codex", no_review=False, isolated=True),
+         provider="codex", model="gpt-6.3-astra", no_review=False, isolated=True),
 ])
 workflow = dict(source="built-in", revision="initial", spec=template, versions=[])
 skills_state = dict(
@@ -1423,6 +1423,7 @@ def check_workflow(page):
     assert steps[0]["role"] == "watchdog"
     assert steps[1]["depends_on"] == ["prepare"] and steps[1]["isolated"]
     assert steps[1]["provider"] == "codex" and not steps[1]["no_review"]
+    assert steps[1]["model"] == "gpt-6.3-astra", "the editor must not drop what it does not show"
     assert steps[2]["depends_on"] == ["prepare", "build"]
     assert steps[2]["role"] == "alpha"
     expect(page.get_by_label("Step 3 role")).to_have_value("Alpha")
