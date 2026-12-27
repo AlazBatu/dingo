@@ -7,6 +7,7 @@ use std::process::Command;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
+use dingo_core::tools::{enter_run_context, execute_tool, ToolRunContext};
 use dingo_core::workspace::{
     cleanup_unshared_worktree_checked, create_worktree, detect_git_repo, merge_worktree_branch,
     run_verification_commands_with_options_in_project, WorktreeHandle,
@@ -165,6 +166,20 @@ fn entries(folder: &Path) -> Vec<String> {
         .collect()
 }
 
+fn run_of(project: &Project, read_only: bool) -> ToolRunContext {
+    ToolRunContext {
+        run_id: "run".into(),
+        data_dir: project.folder.join("data"),
+        project_root: project.repo.clone(),
+        read_only,
+        max_tool_calls: 10,
+        cancel_flag: None,
+        permission_policy: Default::default(),
+        approval_handler: None,
+        actor: dingo_core::actor::ActorContext::user(),
+    }
+}
+
 #[test]
 fn every_worktree_runs_its_own_code() {
     let project = Project::new();
@@ -248,21 +263,9 @@ fn a_repository_cannot_lead_the_builds_out_of_a_worktree() {
 #[cfg(target_os = "macos")]
 #[test]
 fn a_cli_that_only_reads_may_build_in_its_worktree_and_change_nothing_else() {
-    use dingo_core::tools::{enter_run_context, ToolRunContext};
-
     let project = Project::new();
     let one = project.worktree("one").worktree_path;
-    let _run = enter_run_context(ToolRunContext {
-        run_id: "reads".into(),
-        data_dir: project.folder.join("data"),
-        project_root: project.repo.clone(),
-        read_only: true,
-        max_tool_calls: 4,
-        cancel_flag: None,
-        permission_policy: Default::default(),
-        approval_handler: None,
-        actor: dingo_core::actor::ActorContext::user(),
-    });
+    let _run = enter_run_context(run_of(&project, true));
     let may_write = |folder: &Path| {
         let mut cli = Command::new("claude");
         cli.current_dir(&one);
@@ -330,4 +333,45 @@ fn what_an_agent_can_write_never_decides_what_the_sandbox_opens() {
         cleanup_unshared_worktree_checked(&project.repo, Some(&one), branch, None, false, true);
     assert_eq!(removed, Ok(true));
     assert!(victim.join("one/file").exists());
+}
+
+#[test]
+fn diagnostics_do_not_call_broken_code_fine_after_another_worktree_was_checked() {
+    let project = Project::new();
+    std::env::set_var("CARGO_TARGET_DIR", project.folder.join("big-disk"));
+    let (one, two) = (project.worktree("one"), project.worktree("two"));
+    let broken = "pub fn origin() -> &'static str { 1 }\n";
+    write(&two.worktree_path.join("code/src/lib.rs"), broken);
+    let _run = enter_run_context(run_of(&project, false));
+    let check = |handle: &WorktreeHandle| {
+        let input = serde_json::json!({});
+        execute_tool(&handle.worktree_path, "diagnostics", &input).output
+    };
+    let fine = check(&one);
+    assert!(fine.contains("exit_code: 0"), "{fine}");
+    let wrong = check(&two);
+    assert!(wrong.contains("mismatched types"), "{wrong}");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_mcp_server_builds_in_the_folder_of_its_worktree() {
+    use dingo_core::mcp::{McpServerConfig, McpSessionPool};
+
+    let project = Project::new();
+    let target = project.folder.join("big-disk");
+    std::env::set_var("CARGO_TARGET_DIR", &target);
+    let one = project.worktree("one").worktree_path;
+    let server: McpServerConfig = serde_json::from_value(serde_json::json!({
+        "command": "sh",
+        "args": ["-c", "printf %s \"$CARGO_TARGET_DIR\" > seen"],
+    }))
+    .unwrap();
+    let servers = [("s".to_owned(), server)].into();
+    let mut pool = McpSessionPool::with_configs(&project.repo, &one, servers)
+        .with_timeout(Duration::from_secs(5));
+    // It is no real server, and ends at once.
+    assert!(pool.list_tools(Some("s")).is_err());
+    let seen = fs::read_to_string(one.join("seen")).unwrap();
+    assert_eq!(Path::new(&seen), target.join("dingo-worktrees/one"));
 }
