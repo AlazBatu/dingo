@@ -3590,7 +3590,7 @@ def check_decided_news(page):
     """A decision nobody has seen gives the menu a quiet sign beside the number, until it was on screen."""
     news, number = page.locator("#decided-news"), page.locator("#count-waiting")
     group = page.locator(".waiting-group").filter(has=page.locator('[data-decision="2"]'))
-    expect(group.locator("h2")).to_contain_text("Decided without asking you")
+    expect(group.locator("h2")).to_contain_text("Assumptions")
     group.scroll_into_view_if_needed()
     expect(news).to_be_hidden()
     page.click("#tab-skills")
@@ -3599,7 +3599,7 @@ def check_decided_news(page):
     waiting_decisions.append(decision(5, "assumption", found, "assumed"))
     refresh(page)
     expect(news).to_be_visible()
-    expect(news).to_have_text("New: decided without asking you")
+    expect(news).to_have_text("New assumptions")
     assert number.text_content() == before
     # Plain gray: amber would say that something waits for an answer.
     assert news.evaluate("""n => {
