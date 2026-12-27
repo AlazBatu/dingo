@@ -4660,7 +4660,7 @@ def check_thinking_and_titles(page):
         expect(get("#subagent-chat-head")).to_contain_text("Lyra-9")
         page.click("#close-right-btn")
         # The steps of a workflow are one card, which says how far it is. So does a step itself.
-        seat = dict(id="wf-1", name="council", status="running", step="vote_a", steps=7)
+        seat = dict(id="wf-1", name="council", status="running", step="vote_a", steps=7, done=0)
         helper["workflow"] = seat
         helper["status"] = "running"
         refresh(page)
@@ -4687,7 +4687,10 @@ def check_thinking_and_titles(page):
         page.unroute(flow_url)
         page.click("#tab-chat")
         helper["status"] = "completed"
-        helper["workflow"] = dict(seat, status="completed")
+        helper["workflow"] = dict(seat, status="completed", done=5)
+        refresh(page)
+        expect(card.locator(".lbl").first).to_have_text("Workflow council finished, 5 of 7 steps")
+        helper["workflow"] = dict(seat, status="completed", done=7)
         refresh(page)
         expect(card.locator(".lbl").first).to_have_text("Workflow council finished, 7 steps")
         put("text_delta", 10300, role="system", text="[workflow notification] Workflow council (0a1b-2c): completed.\n- a (Scout): completed, run x\n\nResult of synthesis:\nTake the second plan.\n\nContinue the task with this result. read_run_logs shows what a step did.")
