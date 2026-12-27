@@ -17105,12 +17105,12 @@
         loadBacklogRail(nextSignature !== previousSignature);
         /* An idle run lets its next queued message go out; a busy one keeps waiting. */
         flushQueues();
-        if (!state.runs.length && !state.selectedId && !state.emptyInitialized) {
+        if (!state.runs.length && !state.selectedId && !state.emptyInitialized && !starting) {
           state.emptyInitialized = true;
           selectRun(null);
         }
         /* Somebody on another page stays there when a routine starts the first session. */
-        if (state.page === 'session' && !state.selectedId && !state.draftProject && !state.directBotDraftId && state.runs.length) {
+        if (state.page === 'session' && !state.selectedId && !starting && !state.draftProject && !state.directBotDraftId && state.runs.length) {
           var last;
           try { last = sessionStorage.getItem('dingo.session'); } catch (_) {}
           var root = state.runs.find(function (r) { return !r.parent_run_id && r.trigger !== 'bot_chat' && ACTIVE_STATUSES[r.status]; }) ||
