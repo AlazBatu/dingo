@@ -5480,6 +5480,9 @@ Keep everything else in these files as it is, then check the result."""], follow
         browser.close()
     diff_review_files[:] = was
     runs[1].update(status=status, updated_at_ms=updated)
+    # The next test counts its own requests.
+    for log in (posts, patches, update_calls):
+        log.clear()
     assert not problems, problems
 
 
