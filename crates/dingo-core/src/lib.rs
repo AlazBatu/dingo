@@ -74,6 +74,7 @@ mod turn_context;
 pub mod version;
 pub mod workflows;
 pub mod workspace;
+mod worktree_setup;
 
 pub use role_names::{role_display_name, role_id_for_name};
 pub use workspace::shared_cargo_target_dir;

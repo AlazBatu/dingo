@@ -2266,6 +2266,33 @@ fn says_the_same(one: &str, other: &str) -> bool {
 }
 
 fn tool_spawn_subagent(working_dir: &Path, input: &Value) -> Result<String, String> {
+    // Looked up first: the subagent may move the session to another folder.
+    let missing = what_a_subagent_misses(input);
+    let answer = start_subagent(working_dir, input)?;
+    let Some(missing) = missing else {
+        return Ok(answer);
+    };
+    let mut answer: Value = serde_json::from_str(&answer).map_err(|e| e.to_string())?;
+    answer["not_in_its_copy"] = json!(missing);
+    Ok(answer.to_string())
+}
+
+/// What the lead hears about changes that the copy of its new subagent does not have.
+fn what_a_subagent_misses(input: &Value) -> Option<String> {
+    let ctx = current_run_context()?;
+    let role = crate::role_id_for_name(input["role"].as_str().unwrap_or("hunter").trim());
+    let policy = load_role_permission_policy(&ctx.project_root, &ctx.data_dir, &role);
+    let mode = policy.mode.stricter(ctx.permission_policy.mode);
+    if crate::engine::is_direct_role(&role) || mode == PermissionMode::ReadOnly {
+        return None;
+    }
+    let store = SqliteStore::open(&ctx.data_dir.join("state.db")).ok()?;
+    let isolated = input["isolated"].as_bool().unwrap_or(false);
+    crate::engine::changes_a_subagent_misses(&store, &ctx.run_id, &ctx.project_root, isolated)
+        .map(|missing| missing.for_its_lead())
+}
+
+fn start_subagent(working_dir: &Path, input: &Value) -> Result<String, String> {
     let prompt = get_str(input, "prompt")?.to_owned();
     let routing = ChosenRouting::from_input(input)?;
     let role_name = input
@@ -5189,6 +5216,58 @@ mod tests {
             .expect("read run")
             .expect("queued child record exists");
         assert_eq!(record.parent_run_id.as_deref(), Some("actor-run"));
+    }
+
+    #[test]
+    fn a_lead_hears_what_the_copy_of_its_subagent_does_not_have() {
+        let dir = TempDirGuard::new("dingo-tools-not-in-copy");
+        let (repo, data) = (dir.0.join("repo"), dir.0.join("data"));
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        let git = |args: &[&str]| crate::workspace::run_git(&repo, args).expect("git");
+        git(&["init", "-q", "-b", "main"]);
+        fs::write(repo.join("app.txt"), "one").unwrap();
+        git(&["add", "."]);
+        git(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@local",
+            "commit",
+            "-qm",
+            "init",
+        ]);
+        let store = SqliteStore::open(&data.join("state.db")).unwrap();
+        let mut lead = crate::store::tests::sample_run("actor-run", 1);
+        lead.role_name = "alpha".to_owned();
+        lead.project_root.clone_from(&repo);
+        store.insert_run(&lead).unwrap();
+        let _guard = enter_run_context(run_ctx_for(&repo, &data, ActorContext::user()));
+
+        let hears = |input: Value| what_a_subagent_misses(&input);
+        assert_eq!(hears(json!({})), None);
+        fs::write(repo.join("app.txt"), "two").unwrap();
+        fs::write(repo.join("new.txt"), "new").unwrap();
+        let text = hears(json!({"role":"hunter"})).expect("two files are missing");
+        assert!(text.contains("app.txt, new.txt"), "{text}");
+        assert_eq!(
+            hears(json!({"role":"scout"})),
+            None,
+            "it reads the project itself"
+        );
+
+        // A subagent that shares the folder the lead works in has everything.
+        let copy = dir.0.join("copy");
+        let copy_name = copy.to_string_lossy().into_owned();
+        git(&["worktree", "add", "-q", "-b", "dingo/lead", &copy_name]);
+        fs::write(copy.join("more.txt"), "more").unwrap();
+        store
+            .set_worktree("actor-run", &copy, "dingo/lead", "main")
+            .unwrap();
+        store.set_last_exec_dir("actor-run", &copy).unwrap();
+        assert_eq!(hears(json!({})), None);
+        let text = hears(json!({"isolated":true})).expect("a copy of its own");
+        assert!(text.contains("more.txt"), "{text}");
     }
 
     #[test]
