@@ -224,7 +224,17 @@ pub fn git_is_apple_stub() -> bool {
 }
 
 pub(crate) fn run_git_raw(dir: &Path, args: &[&str]) -> Result<String, WorkspaceError> {
-    let output = crate::git::command(dir, args)?.output()?;
+    checked(crate::git::command(dir, args)?, args)
+}
+
+/// `git status`, as the commit or the merge that follows it sees the files.
+fn status_for_change(dir: &Path) -> Result<String, WorkspaceError> {
+    let args = ["-c", "core.quotepath=false", "status", "--porcelain"];
+    checked(crate::git::command_with_filters(dir, &args)?, &args)
+}
+
+fn checked(mut git: Command, args: &[&str]) -> Result<String, WorkspaceError> {
+    let output = git.output()?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
@@ -332,6 +342,7 @@ pub fn create_worktree(
         let _ = run_git(&repo.repo_root, &["branch", "-D", &branch_name]);
         return Err(err);
     }
+    let _ = crate::git::settle(&worktree_path);
 
     Ok(WorktreeHandle {
         repo_root: repo.repo_root.clone(),
@@ -371,7 +382,7 @@ pub fn commit_worktree_changes(
     handle: &WorktreeHandle,
     message: &str,
 ) -> Result<bool, WorkspaceError> {
-    let status = run_git(&handle.worktree_path, &["status", "--porcelain"])?;
+    let status = status_for_change(&handle.worktree_path)?;
     if !status.is_empty() {
         run_git(&handle.worktree_path, &["add", "-A"])?;
         run_git(
@@ -661,10 +672,7 @@ fn merge_locked(
     base_branch: &str,
     squash: bool,
 ) -> Result<(), WorkspaceError> {
-    let dirty = run_git_raw(
-        repo_root,
-        &["-c", "core.quotepath=false", "status", "--porcelain"],
-    )?;
+    let dirty = status_for_change(repo_root)?;
     if !dirty.trim().is_empty() {
         return Err(WorkspaceError::GitFailed {
             action: "merge preflight".to_owned(),
@@ -676,7 +684,8 @@ fn merge_locked(
     }
 
     if let Some(wt_path) = worktree_path {
-        if worktree_has_uncommitted_changes(wt_path) {
+        let changed = || status_for_change(wt_path).map_or(true, |status| !status.is_empty());
+        if wt_path.exists() && changed() {
             return Err(WorkspaceError::GitFailed {
                 action: "merge preflight".to_owned(),
                 stderr: "worktree has uncommitted changes; commit or discard them before merging"
@@ -744,6 +753,7 @@ fn merge_locked(
         }
     }
 
+    let _ = crate::git::settle(repo_root);
     let _ = backup_branch_to_trash(repo_root, branch_name);
 
     if let Some(wt_path) = worktree_path {

@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 use std::io;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::rewind::to_path;
 use crate::workspace::git_is_apple_stub;
@@ -86,13 +87,43 @@ pub(crate) fn command_on_index(
     index: Option<&Path>,
     args: &[&str],
 ) -> io::Result<Command> {
+    build(dir, index, args, None)
+}
+
+/// As [`command`], for a `status` that decides about a commit or a merge. Those run the filters
+/// of the repository anyway, and without them a file it stores in another form looks changed.
+pub(crate) fn command_with_filters(dir: &Path, args: &[&str]) -> io::Result<Command> {
+    build(dir, None, args, Some(Runs::Filters))
+}
+
+/// Has git look once more at the files that Dingo just had it write in `dir`.
+///
+/// Git compares the content of a file as old as its index, because a change within the same
+/// second would not show. A command that only reads leaves the repository's filters out, so it
+/// would call such a file changed. Takes up to a second, and only where there are such filters.
+pub(crate) fn settle(dir: &Path) -> io::Result<()> {
+    if filters_off(&settings_of(dir, None, None)?)?.is_empty() {
+        return Ok(());
+    }
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    let into_the_second = now.unwrap_or_default().subsec_millis();
+    std::thread::sleep(Duration::from_millis(1010 - u64::from(into_the_second)));
+    done(command_with_filters(dir, &["status", "--porcelain"])?.output()?).map(drop)
+}
+
+fn build(
+    dir: &Path,
+    index: Option<&Path>,
+    args: &[&str],
+    runs: Option<Runs>,
+) -> io::Result<Command> {
     if git_is_apple_stub() {
         let missing = "git needs Apple's command line developer tools";
         return Err(io::Error::new(io::ErrorKind::NotFound, missing));
     }
     let (options, rest) = args.split_at(subcommand_at(args));
     let subcommand = rest.first().copied().unwrap_or_default();
-    let runs = Runs::of(subcommand, rest);
+    let runs = runs.unwrap_or_else(|| Runs::of(subcommand, rest));
     let mut git = bare(dir, index);
     let mut flags = rest.iter().skip(1).filter(|arg| arg.starts_with('-'));
     if NEEDS_NO_LOOK.contains(&subcommand)

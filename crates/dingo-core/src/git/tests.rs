@@ -484,3 +484,63 @@ fn nothing_else_in_dingo_starts_git() {
         );
     }
 }
+
+/// A repository that stores its files in another form than it shows them, as git-crypt does.
+/// The filter stands only in its own settings, so reading the repository leaves it out.
+fn converting() -> Hostile {
+    let it = Hostile::new();
+    git(&it.repo, &["checkout", "-qf", "main"]);
+    git(&it.repo, &["config", "filter.one.clean", "gzip -nc"]);
+    git(&it.repo, &["config", "filter.one.smudge", "gzip -dc"]);
+    git(&it.repo, &["config", "filter.one.required", "true"]);
+    git(&it.repo, &["config", "user.name", "t"]);
+    git(&it.repo, &["config", "user.email", "t@local"]);
+    fs::remove_dir_all(it.repo.join("sub")).unwrap();
+    fs::write(it.repo.join("a.c"), "secret\n").unwrap();
+    git(&it.repo, &["add", "-A"]);
+    git(&it.repo, &["commit", "-qm", "converted"]);
+    it
+}
+
+fn new_worktree(it: &Hostile, id: &str) -> WorktreeHandle {
+    let found = workspace::detect_git_repo(&it.repo).unwrap();
+    workspace::create_worktree(&found, &it.root, id).unwrap()
+}
+
+#[test]
+fn a_new_worktree_with_converted_files_is_unchanged() {
+    let it = converting();
+    let copy = new_worktree(&it, "aaaaaaaa");
+    let folder = &copy.worktree_path;
+    assert_eq!(
+        crate::engine::git_status_porcelain(folder).as_deref(),
+        Some("")
+    );
+    assert!(!workspace::worktree_has_uncommitted_changes(folder));
+    assert_eq!(workspace::worktree_changed_paths(&copy).unwrap(), [""; 0]);
+    assert!(!workspace::commit_worktree_changes(&copy, "nothing").unwrap());
+}
+
+#[test]
+fn converted_files_do_not_stop_commits_and_merges() {
+    let it = converting();
+    let touch = |file: PathBuf| {
+        let content = fs::read(&file).unwrap();
+        fs::write(file, content).unwrap();
+    };
+    for (id, squash) in [("bbbbbbbb", false), ("cccccccc", true)] {
+        let copy = new_worktree(&it, id);
+        touch(copy.worktree_path.join("a.c"));
+        assert!(!workspace::commit_worktree_changes(&copy, "nothing").unwrap());
+        fs::write(copy.worktree_path.join("a.c"), id).unwrap();
+        assert!(workspace::commit_worktree_changes(&copy, "work").unwrap());
+        touch(copy.worktree_path.join("a.c"));
+        touch(it.repo.join("a.c"));
+        let (folder, branch) = (Some(copy.worktree_path.as_path()), &copy.branch_name);
+        workspace::merge_worktree_branch_with_options(&it.repo, folder, branch, "main", squash)
+            .unwrap();
+        assert_eq!(fs::read_to_string(it.repo.join("a.c")).unwrap(), id);
+        let status = crate::engine::git_status_porcelain(&it.repo);
+        assert_eq!(status.as_deref(), Some(""), "after the merge");
+    }
+}
