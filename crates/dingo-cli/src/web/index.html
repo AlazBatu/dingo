@@ -3615,9 +3615,18 @@
       })(runId);
       return found;
     }
+    function runWaits(runId) { return (getRun(runId) || {}).status === 'waiting'; }
+    /* An agent that waits for a limit starts by itself, so Stop has to reach it too. */
+    function waitingAgents(runId) {
+      return state.runs.filter(function (r) {
+        for (var up = r, n = 0; r.status === 'waiting' && up && up.parent_run_id && n < 20; up = getRun(up.parent_run_id), n++) if (up.parent_run_id === runId) return true;
+        return false;
+      });
+    }
     function stopSession(runId) {
-      if (runIsBusy(runId)) { doCancel(runId); return; }
-      workingAgents(runId).forEach(function (r) { doCancel(r.id); });
+      if (!runIsBusy(runId)) workingAgents(runId).forEach(function (r) { doCancel(r.id); });
+      /* With a lead, Dingo stops the agents below it that wait. */
+      if (runIsBusy(runId) || runWaits(runId) || waitingAgents(runId).length) doCancel(runId);
     }
     /* The turn starts at the newest message the user sent. */
     function turnStart(run, events) {
@@ -3628,7 +3637,10 @@
       return run.created_at_ms;
     }
     function paintStop(btn, run, events, busy, typed) {
-      var left = !busy && run ? workingAgents(run.id) : [];
+      var waits = !!run && runWaits(run.id);
+      busy = busy || waits;
+      var idle = !busy && run ? waitingAgents(run.id) : [];
+      var left = !busy && run ? workingAgents(run.id).concat(idle) : [];
       btn.hidden = !run || (!busy && !left.length);
       if (btn.hidden) return;
       var stopping = (busy ? [run] : left).every(function (r) { return state.stopping[r.id]; });
@@ -3641,7 +3653,7 @@
       word.hidden = busy || typed;
       word.textContent = word.hidden ? '' : stopping ? 'Stopping' : what;
       btn.setAttribute('aria-label', what);
-      btn.title = stopping ? what : busy ? what + ' (Esc)' : 'The lead has stopped. ' + (left.length === 1 ? 'This agent is' : 'These agents are') + ' still working.';
+      btn.title = stopping ? what : busy ? what + ' (Esc)' : 'The lead has stopped. ' + (left.length === 1 ? 'This agent ' : 'These agents ') + (idle.length === left.length ? (left.length === 1 ? 'waits and goes' : 'wait and go') + ' on without it.' : (left.length === 1 ? 'is' : 'are') + ' still working.');
     }
     /* How long the work takes so far, next to the last thing that moves in the chat. It counts
        from the message, so it does not start again with every step. */
@@ -3672,7 +3684,7 @@
     function setComposerMode() {
       var btn = document.getElementById('main-send-btn');
       if (!btn) return;
-      Object.keys(state.stopping).forEach(function (id) { if (!runIsBusy(id)) delete state.stopping[id]; });
+      Object.keys(state.stopping).forEach(function (id) { if (!runIsBusy(id) && !runWaits(id)) delete state.stopping[id]; });
 
       var sub = getRun(state.mapSelectedId);
       var subBusy = runIsBusy(state.mapSelectedId);
@@ -5635,7 +5647,7 @@
             var run = getRun(r.run_id), row = el('div', 'load-row'), text = el('span');
             text.append(el('strong', '', run ? sessionTitle(run) : 'A session'), el('small', '', 'CPU ' + r.cpu + '%, RAM ' + r.ram + '%'));
             row.append(text);
-            if (run && ACTIVE_STATUSES[run.status]) row.append(plainButton('quiet-btn', 'Stop', function () { closePopover(true); doCancel(run.id); }));
+            if (run && (ACTIVE_STATUSES[run.status] || run.status === 'waiting')) row.append(plainButton('quiet-btn', 'Stop', function () { closePopover(true); doCancel(run.id); }));
             return row;
           });
           list.replaceChildren.apply(list, rows.length ? rows : [el('p', 'pop-note', 'No session is running now.')]);
@@ -20740,7 +20752,7 @@
         /* Esc stops the turn only from an empty message box: elsewhere it means
            "close this", and it must never throw away a draft. */
         if (dictation) return;
-        if (e.target.id === 'main-input' && runIsBusy(state.selectedId) && !mainComposerHasDraft()) {
+        if (e.target.id === 'main-input' && (runIsBusy(state.selectedId) || runWaits(state.selectedId)) && !mainComposerHasDraft()) {
           e.preventDefault();
           doCancel(state.selectedId);
         } else if (viewportMatches(NARROW_RIGHT) && isPanelOpen('right')) setPanel('right', false, true);

@@ -4655,6 +4655,21 @@ def check_thinking_and_titles(page):
         with page.expect_request(lambda q: q.url.endswith("/api/runs/lyra-9/cancel")):
             page.click("#main-stop-btn")
         expect(get("#main-stop-btn")).to_contain_text("Stopping")
+        # An agent that waits for a limit would start by itself, so Stop reaches it through its lead.
+        helper.update(status="waiting", waits_until_ms=NOW + 3600000)
+        for status in ("cancelled", "completed", "running", "waiting"):
+            run["status"] = status
+            page.reload()
+            stop = get("#main-stop-btn")
+            expect(stop).to_be_visible()
+            if status in ("cancelled", "completed"):
+                expect(stop).to_contain_text("Stop Lyra-9")
+                assert "waits and goes on" in stop.get_attribute("title")
+            with page.expect_request(lambda q: q.url.endswith("/api/runs/rift-3/cancel")):
+                stop.click()
+        run["status"], helper["status"] = "completed", "cancelled"
+        refresh(page)
+        expect(get("#main-stop-btn")).to_be_hidden()
     finally:
         runs.clear()
         events[:] = saved_events
