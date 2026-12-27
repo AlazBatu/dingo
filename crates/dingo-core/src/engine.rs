@@ -37,6 +37,7 @@ use crate::skills::{
 };
 use crate::store::{now_ms, RunRecord, SqliteStore, StoreError, StoredEvent};
 use crate::tools::{enter_run_context, ToolRunContext};
+use crate::turn_context::{Heard, Listener, TurnContext};
 use crate::workflows::{discover_workflows, format_workflows_catalog};
 use crate::workspace::{
     commit_worktree_changes, create_worktree, detect_git_repo, diff_worktree_branch, find_git_repo,
@@ -688,6 +689,8 @@ struct RunContext<'a> {
     permission_policy: &'a PermissionPolicy,
     approval_handler: Option<ApprovalCallback>,
     session_id: Option<String>,
+    /// The CLI has cut its conversation during the last call.
+    shortened: bool,
     cached_quota_snapshot: Option<QuotaSnapshot>,
     fetch_live_quota_for_fallback: bool,
     adapter_retry_max: u32,
@@ -834,6 +837,15 @@ impl<'a> RunContext<'a> {
         self.cancel_flag
             .as_ref()
             .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    }
+
+    fn listener(&self, provider: ProviderId, session: &str) -> Listener {
+        let run = self.store.get_run(self.run_id).ok().flatten();
+        Listener {
+            session: session.to_owned(),
+            provider,
+            model: run.and_then(|run| run.routing).and_then(|r| r.model),
+        }
     }
 
     fn emit_system_notice(&mut self, text: String) {
@@ -1007,7 +1019,7 @@ impl<'a> RunContext<'a> {
         let mut owned_fallback: Option<Box<dyn CliAdapter>> = None;
         let mut active_request = request.clone();
         let mut current_resume = resume_session_id.map(ToOwned::to_owned);
-
+        self.shortened = false;
         'provider_loop: loop {
             let current_kind = owned_fallback
                 .as_deref()
@@ -1054,6 +1066,7 @@ impl<'a> RunContext<'a> {
                     &active_request,
                     current_resume.as_deref(),
                     &mut |event| {
+                        self.shortened |= crate::adapter::is_shortened(&event);
                         if let AgentEvent::Notice { text, again } = event {
                             let unsaid = if again {
                                 vec![warning(&text)]
@@ -1642,7 +1655,7 @@ fn run_execution_loop_inner(
 
         // Refresh the dynamic turn context every attempt: time, roles, memory and docs state can
         // change while a long-running session stays open. The static system prompt stays frozen.
-        let mut turn_preamble = build_turn_context_preamble_with_config(
+        let mut turn_context = build_turn_context(
             ctx.project_root,
             ctx.actor.bot_id.is_none().then_some(ctx.store),
             ctx.config,
@@ -1652,28 +1665,27 @@ fn run_execution_loop_inner(
         );
         if let Some(id) = ctx.actor.bot_id.as_deref() {
             let rev = ctx.store.bot_snapshot(id, ctx.actor.bot_revision_id)?;
-            let preamble = turn_preamble.get_or_insert_with(String::new);
-            preamble.push_str(&format!("\n{}", rev.context(ctx.project_root)));
+            turn_context.push_behind("Bot profile", &rev.context(ctx.project_root));
             if !matches!(ctx.actor.trigger.as_deref(), Some("room" | "room_chat")) {
                 if id == "alpha"
                     && matches!(ctx.actor.trigger.as_deref(), Some("user" | "bot_chat"))
                 {
-                    preamble.push_str("\nUse create_routine only for explicit user requests to schedule work, recurring or once. Schedules use system local time.");
+                    turn_context.push_behind("Routines", "Use create_routine only for explicit user requests to schedule work, recurring or once. Schedules use system local time.");
                 }
                 if let Ok(hint) = ctx.store.board_hint(ctx.run_id, id) {
-                    preamble.push_str(&hint);
+                    turn_context.push_behind("Board", &hint);
                 }
                 if let Some(hint) = crate::features::Features::load(ctx.data_dir)
                     .ok()
                     .and_then(|f| ctx.store.decision_hint(ctx.run_id, &f))
                 {
-                    preamble.push_str(&hint);
+                    turn_context.push_behind("Decisions", &hint);
                 }
                 if let Ok(other_runs) = ctx.store.recent_bot_runs(id, Some(ctx.run_id), 8) {
                     if let Some(awareness) =
                         crate::store::identity::format_bot_runs_awareness(&other_runs)
                     {
-                        preamble.push_str(&format!("\n{awareness}"));
+                        turn_context.push_behind("Sessions under your bot profile", &awareness);
                     }
                 }
                 if ctx.config.memory.enabled {
@@ -1683,15 +1695,31 @@ fn run_execution_loop_inner(
                         ctx.config.memory.inject_limit,
                         Some(id),
                     ) {
-                        preamble.push_str(&format!("\n{notes}"));
+                        turn_context.push_behind(MEMORY_INDEX, &notes);
                     }
                 }
             }
         }
-        let turn_prompt = attach_turn_context_preamble(params.turn_body, turn_preamble.as_deref());
-
         let resume = ctx.session_id.clone();
         let feedback = retry_feedback.take();
+        // A CLI that went on by itself may not get this prompt at all.
+        let may_skip = params.turn_body.contains(crate::adapter::kept::BY_ITSELF);
+        let live = ctx.approval_handler.is_some();
+        let heard = Heard::take(ctx.data_dir, ctx.run_id).filter(|heard| {
+            resume.as_deref().is_some_and(|session| {
+                !may_skip
+                    && heard.is_of(&ctx.listener(provider_adapter.kind(), session))
+                    && provider_adapter.keeps_context(session, live)
+            })
+        });
+        let full_prompt =
+            attach_turn_context_preamble(params.turn_body, Some(&turn_context.full()));
+        let turn_prompt = match &heard {
+            Some(heard) => {
+                attach_turn_context_preamble(params.turn_body, Some(&turn_context.since(heard)))
+            }
+            None => full_prompt.clone(),
+        };
         let time_line = crate::clock::iso8601_at(crate::clock::now_ms());
         let mut provider_prompt = build_provider_turn_prompt(
             &turn_prompt,
@@ -1710,13 +1738,14 @@ fn run_execution_loop_inner(
             let cli = provider_adapter.kind();
             crate::agent_commands::called(ctx.data_dir, ctx.project_root, cli, text).is_some()
         });
-        if let Some(command) = command.filter(|_| feedback.is_none()) {
+        let command = command.filter(|_| feedback.is_none());
+        if let Some(command) = command {
             provider_prompt = command.trim().to_owned();
         }
-        let fallback_full_prompt = feedback
-            .as_deref()
-            .filter(|_| resume.is_some())
-            .map(|fb| build_provider_turn_prompt(&turn_prompt, Some(fb), false, &time_line));
+        // Another CLI knows nothing of this conversation.
+        let fallback_full_prompt = (resume.is_some() && command.is_none()).then(|| {
+            build_provider_turn_prompt(&full_prompt, feedback.as_deref(), false, &time_line)
+        });
 
         let provider_req = AdapterRequest {
             prompt: provider_prompt,
@@ -1770,6 +1799,24 @@ fn run_execution_loop_inner(
                 final_summary,
                 ready_for_merge: false,
             });
+        }
+
+        // A command goes out alone, and can empty the conversation.
+        let session = ctx.session_id.clone().filter(|session| {
+            let is_same = resume.as_ref().map_or(true, |resumed| resumed == session);
+            let is_whole = !ctx.shortened && !may_skip && command.is_none();
+            is_same && is_whole && provider_adapter.keeps_context(session, live)
+        });
+        if let Some(session) = session {
+            let now_heard = if feedback.is_some() && resume.is_some() {
+                // This attempt got the feedback without the context.
+                heard
+            } else {
+                Some(turn_context.heard_by(ctx.listener(provider_adapter.kind(), &session)))
+            };
+            if let Some(now_heard) = now_heard {
+                now_heard.keep(ctx.data_dir, ctx.run_id);
+            }
         }
 
         status = ctx.transition(
@@ -2289,14 +2336,15 @@ pub fn build_turn_context_preamble(
         .flatten()
         .unwrap_or_default();
     let data_dir = crate::config::resolve_data_dir().ok();
-    build_turn_context_preamble_with_config(
+    let context = build_turn_context(
         project_root,
         store,
         &cfg,
         crate::clock::now_ms(),
         None,
         data_dir.as_deref(),
-    )
+    );
+    Some(context.full())
 }
 
 /// Resolves the effective `(backend, optional_model)` for a pack role.
@@ -2332,21 +2380,24 @@ fn resolve_pack_role_backend(
     (provider, model)
 }
 
-fn build_turn_context_preamble_with_config(
+const MEMORY_INDEX: &str = "Project memory index";
+
+fn build_turn_context(
     project_root: &Path,
     store: Option<&SqliteStore>,
     cfg: &ProjectConfig,
     run_started_ms: i64,
     exec_dir: Option<&Path>,
     data_dir: Option<&Path>,
-) -> Option<String> {
-    let mut sections = vec![crate::clock::format_turn_time_context(
+) -> TurnContext {
+    let mut context = TurnContext::new(crate::clock::format_turn_time_context(
         crate::clock::now_ms(),
         run_started_ms,
-    )];
+    ));
 
     if let Some(dir) = exec_dir {
-        sections.push(format!("Working directory: {}", dir.display()));
+        let text = format!("Working directory: {}", dir.display());
+        context.push("Working directory", &text);
     }
 
     // Pack routing must be the first delegation guidance the model reads: it pins the user's
@@ -2365,7 +2416,7 @@ fn build_turn_context_preamble_with_config(
         };
         pack_lines.push(line);
     }
-    sections.push(format!(
+    context.push("Pack routing", &format!(
         "Pack routing (when you delegate, name the Hunter / Scout / Watchdog role and omit backend/model overrides, even if a skill recommends another model):\n{}",
         pack_lines.join("\n")
     ));
@@ -2373,7 +2424,7 @@ fn build_turn_context_preamble_with_config(
     let roles = discover_roles(project_root);
     let roles_catalog = format_roles_catalog(&roles, 30);
     if !roles_catalog.is_empty() {
-        sections.push(format!(
+        context.push("Custom roles", &format!(
             "Custom roles (ONLY use when the user explicitly names one; never substitute these for Hunter / Scout / Watchdog):\n{roles_catalog}"
         ));
     }
@@ -2381,9 +2432,12 @@ fn build_turn_context_preamble_with_config(
     let workflows = discover_workflows(project_root);
     let wf_catalog = format_workflows_catalog(&workflows, 20);
     if !wf_catalog.is_empty() {
-        sections.push(format!(
-            "Available workflows (use `run_workflow` or `create_workflow`):\n{wf_catalog}"
-        ));
+        context.push(
+            "Available workflows",
+            &format!(
+                "Available workflows (use `run_workflow` or `create_workflow`):\n{wf_catalog}"
+            ),
+        );
     }
 
     if let Some(s) = store {
@@ -2391,25 +2445,15 @@ fn build_turn_context_preamble_with_config(
             if let Some(mem_idx) =
                 crate::memory::format_memory_index(s, project_root, cfg.memory.inject_limit)
             {
-                sections.push(mem_idx);
+                context.push(MEMORY_INDEX, &mem_idx);
             }
         }
     }
 
     if let Some(docs_gate) = crate::docs::format_docs_gate_prompt(project_root) {
-        sections.push(docs_gate);
+        context.push("Docs gate", &docs_gate);
     }
-
-    if sections.is_empty() {
-        None
-    } else {
-        Some(format!(
-            "{}\n{}\n{}",
-            TURN_CONTEXT.0,
-            sections.join("\n\n"),
-            TURN_CONTEXT.1
-        ))
-    }
+    context
 }
 
 /// Prepends an optional dynamic turn-context preamble to a user prompt turn.
@@ -3357,6 +3401,7 @@ pub fn execute_queued_run_with_routing(
         permission_policy: &policy,
         approval_handler: options.approval_handler.clone(),
         session_id: None,
+        shortened: false,
         cached_quota_snapshot: None,
         fetch_live_quota_for_fallback: true,
         adapter_retry_max: DEFAULT_ADAPTER_MAX_RETRIES,
@@ -4040,6 +4085,7 @@ pub fn continue_run(
         permission_policy: &policy,
         approval_handler: options.approval_handler.clone(),
         session_id: run.session_id.clone(),
+        shortened: false,
         cached_quota_snapshot: None,
         fetch_live_quota_for_fallback: true,
         adapter_retry_max: DEFAULT_ADAPTER_MAX_RETRIES,
@@ -6672,15 +6718,7 @@ mod tests {
     fn turn_context_preamble_reports_the_working_directory() {
         let dir = TempDirGuard::new("dingo-preamble-exec");
         let cfg = ProjectConfig::default();
-        let preamble = build_turn_context_preamble_with_config(
-            &dir.0,
-            None,
-            &cfg,
-            now_ms(),
-            Some(&dir.0),
-            None,
-        )
-        .expect("preamble");
+        let preamble = build_turn_context(&dir.0, None, &cfg, now_ms(), Some(&dir.0), None).full();
         assert!(preamble.contains(&format!("Working directory: {}", dir.0.display())));
     }
 
@@ -6709,15 +6747,8 @@ mod tests {
             },
         );
 
-        let preamble = build_turn_context_preamble_with_config(
-            &dir.0,
-            None,
-            &cfg,
-            now_ms(),
-            None,
-            Some(&data_dir.0),
-        )
-        .expect("preamble");
+        let preamble =
+            build_turn_context(&dir.0, None, &cfg, now_ms(), None, Some(&data_dir.0)).full();
 
         assert!(preamble.contains("Pack routing"));
         assert!(preamble.contains("- Hunter: "));
@@ -7191,6 +7222,10 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
                 self.kind
             }
 
+            fn keeps_context(&self, _session_id: &str, _live: bool) -> bool {
+                true
+            }
+
             fn run(
                 &self,
                 request: &AdapterRequest,
@@ -7291,6 +7326,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
             permission_policy: &policy,
             approval_handler: None,
             session_id: None,
+            shortened: false,
             cached_quota_snapshot: None,
             fetch_live_quota_for_fallback: false,
             adapter_retry_max: 2,
@@ -7381,6 +7417,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
             permission_policy: &policy,
             approval_handler: None,
             session_id: Some("sess-old-provider".to_owned()),
+            shortened: false,
             cached_quota_snapshot: Some(snapshot),
             fetch_live_quota_for_fallback: false,
             adapter_retry_max: 1,
@@ -7427,6 +7464,82 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
                 event: AgentEvent::TextDelta { text }
             } if role == "system" && text.contains("[fallback]") && text.contains("antigravity")
         )));
+        drop(captured);
+
+        // 3c. A session that got only what is new passes everything on to the fallback agent.
+        store
+            .transition_run_status(&run_id, RunStatus::Failed, None, None)
+            .expect("end the turn");
+        let session = "sess-old-provider";
+        let mut ignore = |_: RunProgress| {};
+        let mut ctx = RunContext {
+            store: &store,
+            config: &cfg,
+            run_id: &run_id,
+            role_name: "hunter",
+            data_dir: &data_dir.0,
+            project_root: &work_dir.0,
+            seq: store.next_event_seq(&run_id).unwrap(),
+            max_attempts: 1,
+            max_tool_calls: 20,
+            cancel_flag: None,
+            permission_policy: &policy,
+            approval_handler: None,
+            session_id: Some(session.to_owned()),
+            shortened: false,
+            cached_quota_snapshot: None,
+            fetch_live_quota_for_fallback: false,
+            adapter_retry_max: 0,
+            backoff_base_ms: 1,
+            backoff_cap_ms: 10,
+            fallback_adapter_factory: Some(&factory),
+            alpha_delegate_only: false,
+            actor: ActorContext::user(),
+            turn_end: TurnEnd::default(),
+            on_progress: &mut ignore,
+        };
+        let told = build_turn_context(
+            &work_dir.0,
+            Some(&store),
+            &cfg,
+            0,
+            Some(&work_dir.0),
+            Some(&data_dir.0),
+        );
+        let listener = ctx.listener(ProviderId::OPENCODE, session);
+        told.heard_by(listener).keep(&data_dir.0, &run_id);
+        run_execution_loop(
+            &mut ctx,
+            &always_rl,
+            None,
+            &LoopParams {
+                initial_status: RunStatus::Failed,
+                primary_role: "hunter",
+                raw_task_prompt: "Go on",
+                turn_body: "Go on",
+                said: None,
+                run_started_ms: 0,
+                exec_dir: &work_dir.0,
+                worktree_handle: None,
+                owns_worktree: false,
+                initial_project_porcelain: None,
+                verify: &VerifyConfig::default(),
+                role_instructions: None,
+                watchdog_instructions: None,
+            },
+        )
+        .expect("fallback turn");
+        let captured = captured_fallback_prompts.lock().unwrap();
+        assert!(
+            captured[1].1.contains("Pack routing ("),
+            "{}",
+            captured[1].1
+        );
+        assert!(!data_dir
+            .0
+            .join("turn-context")
+            .join(format!("{run_id}.json"))
+            .exists());
     }
 
     #[test]

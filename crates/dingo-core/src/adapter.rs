@@ -33,6 +33,8 @@ pub(crate) mod live;
 mod program;
 
 pub use crate::native::NativeAgent;
+pub(crate) use live::is_shortened;
+pub use live::shortened;
 pub use program::ProgramAgent;
 
 pub use crate::providers::{ProviderId, UnknownProvider};
@@ -220,6 +222,13 @@ pub trait CliAdapter {
     ) -> Result<(), AdapterError> {
         let _ = resume_session_id;
         self.run(request, on_event)
+    }
+
+    /// Whether the next turn of `session_id` surely has every earlier message, or an event told
+    /// that the CLI [`shortened`] them. `live`: somebody can answer questions during the run.
+    fn keeps_context(&self, session_id: &str, live: bool) -> bool {
+        let _ = (session_id, live);
+        false
     }
 
     /// Configuration notices to surface before a run starts (for example, an effort fallback).

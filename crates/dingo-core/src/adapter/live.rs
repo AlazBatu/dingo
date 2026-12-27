@@ -260,12 +260,19 @@ pub(super) fn listed_commands<'a>(
         .collect()
 }
 
+const SHORTENED: &str = "shortened what it remembers of it.";
+
 /// Tells the user that the CLI made room in its context, since it can forget details.
-pub(super) fn shortened(who: &str) -> AgentEvent {
+pub fn shortened(who: &str) -> AgentEvent {
     AgentEvent::Notice {
-        text: format!("The conversation became long, so {who} shortened what it remembers of it."),
+        text: format!("The conversation became long, so {who} {SHORTENED}"),
         again: true,
     }
+}
+
+/// Whether `event` is [`shortened`].
+pub(crate) fn is_shortened(event: &AgentEvent) -> bool {
+    matches!(event, AgentEvent::Notice { text, .. } if text.ends_with(SHORTENED))
 }
 
 /// Tells the user why nothing happens while the CLI asks its service again. `said` is the error in
