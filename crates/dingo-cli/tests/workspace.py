@@ -6251,6 +6251,24 @@ def test_sent_message_has_its_place_at_once():
     assert not problems, problems
 
 
+def long_chat(turns, seq):
+    """Events of a chat that has gone on for a day: a question, and four rounds of thought, steps and answer."""
+    made = []
+
+    def add(role, **event):
+        made.append(dict(seq=seq + len(made) + 1, role=role, event=event, created_at_ms=NOW - 80_000_000 + len(made) * 1000))
+
+    for i in range(turns):
+        add("user", type="text_delta", text=f"Question {i}: what does part {i} do?")
+        for j in range(4):
+            add("alpha", type="thinking", text=f"I look at step {j} of part {i}. " * 6)
+            for c in range(3):
+                add("alpha", type="tool_call", name="read", input=dict(path=f"src/part{i}_{c}.rs"))
+                add("alpha", type="tool_result", name="read", output="fn main() {}\n" * 20)
+            add("alpha", type="text_delta", text=f"**Finding {j}** of part {i}.\n\n- one\n- two with `code`\n- three\n\n```rust\nfn part{i}() {{ {j} }}\n```\n\nIt grows by a line.")
+    return made
+
+
 def test_sent_message_travels_from_the_box():
     """The message leaves the box in the first frame and lands in its place after about half a second."""
     # One line per painted frame: what travels, the place it goes to, and the time since the key press.
@@ -6258,7 +6276,9 @@ def test_sent_message_travels_from_the_box():
         addEventListener('keydown', e => { if (e.key === 'Enter' && !window.path) { window.path = []; window.t0 = performance.now(); } }, { capture: true });
         const top = n => n ? Math.round(n.getBoundingClientRect().top * 10) / 10 : null;
         const seen = new ResizeObserver(() => { if (!window.path) return;
+            const words = document.querySelector('.flight .msg-body');
             path.push({ at: performance.now() - t0, flying: top(document.querySelector('.flight .bubble')),
+                        words: words && [words.getBoundingClientRect().left, words.getBoundingClientRect().top],
                         place: top([...document.querySelectorAll('#timeline .msg-user .bubble')].pop()),
                         hidden: !!document.querySelector('#timeline .landing') }); });
         (function look() { seen.disconnect(); seen.observe(document.body); requestAnimationFrame(look); })(); }"""
@@ -6279,21 +6299,42 @@ def test_sent_message_travels_from_the_box():
 
         page, box, sent = chat()
         page.evaluate(watch)
-        start = box.bounding_box()["y"]
+        written = box.evaluate("""n => { const b = n.getBoundingClientRect(), c = getComputedStyle(n);
+            return [b.left + parseFloat(c.paddingLeft), b.top + parseFloat(c.paddingTop)]; }""")
         box.fill("The first one")
         box.press("Enter")
         page.wait_for_timeout(900)
         path = page.evaluate("path")
         flight = [f for f in path if f["flying"] is not None]
-        assert path[0]["flying"] is not None and start - 80 <= path[0]["flying"] <= start + 5, (start, path[0])
+        assert path[0]["words"] and all(abs(a - b) <= 2 for a, b in zip(path[0]["words"], written)), (written, path[0])
         tops = [f["flying"] for f in flight]
         assert tops == sorted(tops, reverse=True), tops
         assert abs(tops[-1] - flight[-1]["place"]) <= 2, flight[-1]
-        assert 380 <= flight[-1]["at"] <= 650, flight[-1]
+        assert 380 <= flight[-1]["at"] <= 700, flight[-1]
         # The place is taken once and nothing in the chat moves meanwhile. There is always one of the two to see.
         places = {f["place"] for f in path}
         assert max(places) - min(places) <= 1, places
         assert all((f["flying"] is not None) == f["hidden"] for f in path)
+
+        # A chat of a whole day takes a moment to draw, and that moment is not taken from the way.
+        page.close()
+        day = list(events)
+        events.extend(long_chat(60, events[-1]["seq"]))
+        page, box, sent = chat()
+        page.evaluate(watch)
+        box.fill("The first one")
+        box.press("Enter")
+        page.wait_for_timeout(1500)
+        flight = [f for f in page.evaluate("path") if f["flying"] is not None]
+        whole = flight[0]["flying"] - flight[-1]["place"]
+        steps = [(a["flying"] - b["flying"]) / whole for a, b in zip(flight, flight[1:])]
+        assert whole > 60 and len(flight) >= 8 and max(steps) < 0.5, (whole, len(flight), max(steps))
+        page.close()
+        events[:] = day
+        page, box, sent = chat()
+        box.fill("The first one")
+        box.press("Enter")
+        expect(page.locator(".flight, .landing")).to_have_count(0)
 
         # A second message does not wait for the first, and typing goes on at once.
         for text in ("two", "three"):

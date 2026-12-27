@@ -98,7 +98,7 @@ Weights are 400, 500 and 600. Headings tighten slightly (`-.012em` to `-.024em`)
 ## Motion
 
 Motion shows where something came from. Hover and press take 120–150 ms, menus appear at once, windows rise 6 px over 280 ms with `--ease`.
-A sent message travels from the message box to its place in the chat in `--travel` (480 ms) with `--ease`. It is the one long motion, because the person has to see where their words went. The place is taken before the motion starts, so nothing else moves, and typing goes on.
+A sent message travels from where its words were written to its place in the chat, in `--travel` (480 ms) with `--ease-way`. It is the one long motion, because the person has to see where their words went. The curve starts slowly: `--ease` does half the way in the first 80 ms, before an eye has found the message. The way starts once the message has been drawn in the box. Its place is taken before that, so nothing else moves, and typing goes on.
 Buttons press to `.96`. Name the properties that change. Under reduced motion, keep only fades; a sent message is then simply there.
 
 ## Words
