@@ -3498,19 +3498,25 @@ fn api_backlog(data_dir: &Path, query: &str) -> String {
     .to_string()
 }
 
+/// How many workflows of a session the map offers.
+const MAP_WORKFLOWS: u32 = 20;
+
 fn api_run_workflow_graph(data_dir: &Path, run_id: &str) -> String {
     let store = match crate::open_store(data_dir) {
         Ok(store) => store,
         Err(err) => return json_error(&err),
     };
-    let workflow = match store.find_workflow_run_for_session(run_id) {
-        Ok(wf) => wf,
+    let runs = match store.workflow_runs_for_session(run_id, MAP_WORKFLOWS) {
+        Ok(runs) => runs,
         Err(err) => return json_error(&err.to_string()),
     };
-    let Some(wf) = workflow else {
-        return serde_json::json!({ "workflow": null }).to_string();
-    };
     let now = dingo_core::clock::now_ms();
+    let workflows: Vec<serde_json::Value> =
+        runs.into_iter().map(|wf| workflow_json(wf, now)).collect();
+    serde_json::json!({ "workflow": workflows.first(), "workflows": workflows }).to_string()
+}
+
+fn workflow_json(wf: dingo_core::store::WorkflowRunSnapshot, now: i64) -> serde_json::Value {
     let steps: Vec<serde_json::Value> = wf
         .steps
         .into_iter()
@@ -3545,17 +3551,14 @@ fn api_run_workflow_graph(data_dir: &Path, run_id: &str) -> String {
         })
         .collect();
     serde_json::json!({
-        "workflow": {
-            "id": wf.id,
-            "workflow_name": wf.workflow_name,
-            "task": wf.task,
-            "status": wf.status,
-            "created_at_ms": wf.created_at_ms,
-            "finished_at_ms": wf.finished_at_ms,
-            "steps": steps,
-        }
+        "id": wf.id,
+        "workflow_name": wf.workflow_name,
+        "task": wf.task,
+        "status": wf.status,
+        "created_at_ms": wf.created_at_ms,
+        "finished_at_ms": wf.finished_at_ms,
+        "steps": steps,
     })
-    .to_string()
 }
 
 fn enrich_memory_json(
@@ -8959,6 +8962,25 @@ mod tests {
             out_steps[3]["depends_on"],
             serde_json::json!(["audit_a", "audit_b"])
         );
+
+        // Two at once: the map offers both, the newest first.
+        store
+            .create_workflow_run(
+                "wf-second",
+                "review-panel",
+                "Review the fix",
+                &tmp,
+                Some("root-1"),
+                &steps,
+                20_000,
+            )
+            .unwrap();
+        let both: serde_json::Value =
+            serde_json::from_str(&api_run_workflow_graph(&tmp, "root-1")).unwrap();
+        assert_eq!(both["workflow"]["id"], "wf-second");
+        assert_eq!(both["workflows"][0]["id"], "wf-second");
+        assert_eq!(both["workflows"][1]["id"], "wf-live");
+        assert_eq!(both["workflows"][1]["steps"][0]["run_ms"], 2_000);
 
         let missing: serde_json::Value =
             serde_json::from_str(&api_run_workflow_graph(&tmp, "no-such-run")).unwrap();

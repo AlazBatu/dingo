@@ -7977,7 +7977,7 @@
           crew.append(crewRow(run));
         });
         box.append(crew);
-        if (flow && keyPrefix === 'timeline:') box.append(plainButton('quiet-btn', 'Show on the map', function () { setActiveTab('map'); }));
+        if (flow && keyPrefix === 'timeline:') box.append(plainButton('quiet-btn', 'Show on the map', function () { showWorkflowOnMap(flow.id); }));
       }, active);
       return node;
     }
@@ -12521,6 +12521,20 @@
       if (!workflowIsActive(wf)) return 'agents';
       if (liveAgentRunsOutsideWorkflow(family, wf).length) return 'agents';
       return 'workflow';
+    }
+
+    function chooseWorkflow(id) {
+      state.workflowSelectedId = id;
+      state.workflowSelectionPinned = true;
+      state.workflowGraph = workflowSnapshotsFor(state.selectedId).find(function (wf) { return workflowSnapshotKey(wf) === id; }) || null;
+      state.workflowGraphFor = state.selectedId;
+      state.workflowSource = 'workflow';
+      state.mapAutoFittedFor = null;
+      state.__mapSig = null;
+    }
+    function showWorkflowOnMap(id) {
+      chooseWorkflow(id);
+      setActiveTab('map');
     }
 
     function workflowOptionLabel(wf) {
@@ -18090,17 +18104,7 @@
       renderMap();
     });
     document.getElementById('map-workflow-select').addEventListener('change', function (e) {
-      var key = e.target.value;
-      var list = workflowSnapshotsFor(state.selectedId);
-      var wf = list.find(function (item) { return workflowSnapshotKey(item) === key; });
-      if (!wf) return;
-      state.workflowSelectedId = key;
-      state.workflowSelectionPinned = true;
-      state.workflowGraph = wf;
-      state.workflowGraphFor = state.selectedId;
-      state.workflowSource = 'workflow';
-      state.mapAutoFittedFor = null;
-      state.__mapSig = null;
+      chooseWorkflow(e.target.value);
       renderMap();
     });
 
