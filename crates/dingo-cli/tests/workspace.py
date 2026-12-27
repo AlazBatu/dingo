@@ -212,7 +212,6 @@ features = [dict(id="questions", title="Questions from agents", about="An agent 
 status_state = dict(daemon_stale=False, active_runs=0, update_available=False)
 fail_memory = {"on": False}
 fail_maintenance = {"on": False}
-events_truncated = {"on": False}
 login_calls, verify_calls = [], []
 update_calls = []
 onboarding_state = dict(complete=True, mode="basic")
@@ -1175,7 +1174,7 @@ def respond(route):
             after_seq = int(url.split("after=", 1)[1].split("&", 1)[0])
             data = dict(events=[e for e in events if e["seq"] > after_seq], truncated=False)
         else:
-            data = dict(events=events, truncated=events_truncated["on"])
+            data = dict(events=events, truncated=False)
     elif path.endswith("/workflow"):
         if "/runs/zephyr/workflow" in path and retry_workflow_state["on"]:
             retried = retry_workflow_state["retried"]
@@ -2299,18 +2298,6 @@ def check_large_tool_output(page):
     assert len(output.inner_text()) == len(big)
     toggle.click()
     expect(toggle).to_have_text(re.compile("Show full output"))
-
-
-def check_truncated_events_banner(page):
-    events_truncated["on"] = True
-    page.reload()
-    banner = page.locator("#events-truncated-banner")
-    expect(banner).to_be_visible()
-    expect(banner).to_contain_text("Earlier events hidden")
-    expect(banner.get_by_role("button", name="Load older events")).to_be_visible()
-    events_truncated["on"] = False
-    page.reload()
-    expect(page.locator("#events-truncated-banner")).to_have_count(0)
 
 
 def check_commands_of_the_agent(page):
@@ -5508,7 +5495,6 @@ def test_workspace():
         # Huge tool output is windowed in the DOM with an explicit reveal toggle.
         check_large_tool_output(page)
         # A capped first page declares the hidden gap instead of lying.
-        check_truncated_events_banner(page)
         # A stale daemon with active runs explains why Reload cannot restart it yet.
         status_state.update(daemon_stale=True, active_runs=3, update_available=True)
         refresh(page)
@@ -6360,6 +6346,161 @@ def long_chat(turns, seq):
     return made
 
 
+# How many ms of a second the page is busy while nobody touches it.
+BUSY = """ms => new Promise(done => { const c = new MessageChannel(); let last = performance.now(), busy = 0; const end = last + ms;
+    c.port1.onmessage = () => { const now = performance.now(); if (now - last > 1) busy += now - last; last = now;
+        if (now < end) c.port2.postMessage(0); else done(busy * 1000 / ms); };
+    c.port2.postMessage(0); })"""
+
+
+def test_long_chat():
+    """A chat of a whole day costs no more than a short one, and nothing in it is lost."""
+    saved, problems, page_size = [dict(r) for r in runs], [], 700
+    runs[1]["status"] = "running"
+    chat, asked = [], []
+
+    def handler(route):
+        url = route.request.url
+        if not url.split("?")[0].endswith("/zephyr/events"):
+            return respond(route)
+        seq = lambda name: int(url.split(name + "=")[1].split("&")[0])
+        found = [e for e in chat if (e["seq"] > seq("after") if "after=" in url else e["seq"] < seq("before") if "before=" in url else True)]
+        if "before=" in url:
+            asked.append(seq("before"))
+        kept = found if "after=" in url else found[-page_size:]
+        route.fulfill(json=dict(events=kept, truncated=len(kept) < len(found)))
+
+    def say(text):
+        chat.append(dict(seq=chat[-1]["seq"] + 1, role="alpha", created_at_ms=NOW, event=dict(type="text_delta", text=text)))
+        runs[1]["updated_at_ms"] += 1
+
+    with sync_playwright() as p:
+        browser = launch(p)
+        cost = {}
+        for turns in (10, 100):
+            chat[:] = long_chat(turns, 0)
+            page = browser.new_page(viewport={"width": 1360, "height": 860})
+            page.set_default_timeout(5000)
+            keep_errors(page, problems)
+            page.route("**/*", handler)
+            page_size, before = 10_000, page_size
+            page.goto(PRIVATE_LINK)
+            expect(page.locator("#timeline")).to_contain_text(f"Finding 3 of part {turns - 1}")
+            page.wait_for_timeout(700)
+            page_size = before
+            nodes = page.evaluate("document.querySelectorAll('#timeline *').length")
+            busy = sorted(page.evaluate(BUSY, 700) for _ in range(3))[0]
+            cost[turns] = (nodes, busy)
+            page.close()
+        (few, idle), (many, long_idle) = cost[10], cost[100]
+        assert many <= few * 1.2 + 50, f"the page grows with the chat: {cost}"
+        assert long_idle <= idle * 1.6 + 60, f"a long chat keeps the page busy: {cost}"
+
+        page = browser.new_page(viewport={"width": 1360, "height": 860})
+        page.set_default_timeout(5000)
+        keep_errors(page, problems, ("error",))
+        page.route("**/*", handler)
+        page.goto(PRIVATE_LINK)
+        get, scroller = page.locator, page.locator("#chat-scroll")
+        expect(get("#timeline")).to_contain_text("Finding 3 of part 99")
+        assert not asked, "older pages are loaded although nobody looks at them"
+        # The first text in view, and where it stands.
+        eye = """() => { const s = document.getElementById('chat-scroll').getBoundingClientRect();
+            const n = [...document.querySelectorAll('#timeline :is(.msg-body p, .msg-body li)')].find(n => n.getBoundingClientRect().top > s.top + 150);
+            window.eye = n || window.eye; return n ? [n.textContent, Math.round(n.getBoundingClientRect().top)] : null; }"""
+        same = "() => [window.eye.isConnected && window.eye.textContent, Math.round(window.eye.getBoundingClientRect().top)]"
+
+        # A step that is unfolded, and then left behind.
+        page.mouse.move(700, 400)
+        page.mouse.wheel(0, -700)
+        page.wait_for_timeout(200)
+        fold = get("#timeline .activity > .row-head[aria-expanded=false]").first
+        fold.click()
+        opened = get("#timeline .activity > .row-head[aria-expanded=true]")
+        expect(opened).to_have_count(1)
+        page.wait_for_timeout(450)
+
+        # All the way up in big and small steps: there is always text, and it stands still when nobody scrolls.
+        for step in (1500, 90, 6000, 400, 9000):
+            page.mouse.wheel(0, -step)
+            page.wait_for_timeout(250)
+            seen = page.evaluate(eye)
+            assert seen, f"nothing in view after {step}"
+            say("News for the end. " * 20)
+            refresh(page)
+            page.wait_for_timeout(250)
+            now = page.evaluate(same)
+            assert now[0] == seen[0] and abs(now[1] - seen[1]) <= 1, (step, seen, now)
+        for _ in range(60):
+            page.mouse.wheel(0, -9000)
+            page.wait_for_timeout(60)
+            if get("#timeline .msg-user", has_text="Make queued messages survive").count():
+                break
+        expect(get("#timeline > .msg-user").first).to_contain_text("Make queued messages survive a reconnect.")
+        expect(get("#timeline")).to_contain_text("Question 0:")
+        expect(get("#events-truncated-banner")).to_have_count(0)
+        assert asked == sorted(set(asked), reverse=True), f"a page was loaded twice: {asked}"
+        assert page.evaluate("document.querySelectorAll('#timeline *').length") <= many * 1.5
+
+        page.click("#jump-latest-btn")
+        expect(get("#timeline")).to_contain_text("News for the end.")
+        assert scroller.evaluate("s => s.scrollTop") == 0
+        page.mouse.move(700, 400)
+        page.mouse.wheel(0, -1200)
+        page.wait_for_timeout(200)
+        for _ in range(12):
+            if opened.count():
+                break
+            page.mouse.wheel(0, -400)
+            page.wait_for_timeout(80)
+        expect(opened).to_have_count(1)
+
+        # The search looks through the whole session, also what is not on the page, and goes there.
+        page.reload()
+        expect(get("#timeline")).to_contain_text("News for the end.")
+        page.keyboard.press("Meta+f" if page.evaluate("navigator.platform").startswith("Mac") else "Control+f")
+        page.get_by_role("searchbox", name="Search this conversation").fill("what does part 7 do")
+        found = get("#modal-box .message-result")
+        expect(found).to_have_count(1)
+        found.click()
+        target = get("#timeline .msg-user", has_text="Question 7:")
+        expect(target).to_be_in_viewport(ratio=1)
+        expect(target).to_be_focused()
+        at = target.bounding_box()["y"]
+        page.wait_for_timeout(500)
+        assert abs(target.bounding_box()["y"] - at) <= 1
+
+        # What is selected can be copied, however far apart its ends are.
+        page.evaluate("""() => { const from = document.querySelector('#timeline [data-seq] .msg-body'); getSelection().setPosition(from, 0); }""")
+        first = page.evaluate("getSelection().anchorNode.textContent")
+        page.mouse.move(700, 400)
+        for _ in range(6):
+            page.mouse.wheel(0, 1500)
+            page.wait_for_timeout(80)
+            page.evaluate("""() => { const all = document.querySelectorAll('#timeline .msg-user .msg-body'), last = all[all.length - 1];
+                getSelection().extend(last, last.childNodes.length); }""")
+        page.wait_for_timeout(200)
+        text = page.evaluate("getSelection().toString()")
+        parts = [int(n) for n in re.findall(r"Question (\d+):", text)]
+        assert first in text and len(parts) >= 4 and parts == list(range(parts[0], parts[-1] + 1)), (first, parts)
+        page.evaluate("getSelection().removeAllRanges()")
+
+        # A message that is being edited keeps its text while somebody looks elsewhere.
+        mine = get("#timeline .msg-user").last
+        mine.hover()
+        mine.locator(".edit-text").click()
+        field = get("#timeline .change").get_by_role("textbox", name="Message")
+        field.fill("Half a thought")
+        page.click("#jump-latest-btn")
+        page.wait_for_timeout(200)
+        expect(field).to_have_value("Half a thought")
+        assert scroller.evaluate("s => s.scrollTop") == 0
+        browser.close()
+    runs[:] = saved
+    forget_requests()
+    assert not problems, problems
+
+
 def test_sent_message_travels_from_the_box():
     """The message leaves the box in the first frame and lands in its place after about half a second."""
     # One line per painted frame: what travels, the place it goes to, and the time since the key press.
@@ -6610,6 +6751,8 @@ def main(words):
     asked = [word for word in words if word not in ENGINES]
     tests = [run for name, run in globals().items() if name.startswith("test_")
              and (not asked or any(word in name for word in asked))]
+    # It leaves its sessions and settings behind, so it comes last.
+    tests.sort(key=lambda run: run is test_workspace)
     assert tests, f"no test has one of these words: {asked}"
     for engine in [name for name in ENGINES if name in words] or ENGINES:
         for run in tests:
