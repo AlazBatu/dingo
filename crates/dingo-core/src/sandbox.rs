@@ -18,6 +18,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::build_dirs::BuildDirs;
+
 /// Path to the macOS Seatbelt profile compiler/runner.
 const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 
@@ -248,7 +250,7 @@ fn gradle_lock_files(gradle: &Path) -> Vec<PathBuf> {
 }
 
 /// The directory `cargo` uses as its home: `CARGO_HOME` when set, `~/.cargo` otherwise.
-fn cargo_home(home: &Path) -> PathBuf {
+pub(crate) fn cargo_home(home: &Path) -> PathBuf {
     std::env::var_os("CARGO_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
@@ -296,8 +298,7 @@ fn env_cargo_target_dir() -> Option<PathBuf> {
 
 /// Returns `extra_writable` plus the process `CARGO_TARGET_DIR` (when set), without duplicates.
 ///
-/// Shared Cargo target directories usually live in the main project checkout rather than inside
-/// a worktree, so the sandbox must explicitly allow writes there.
+/// It usually lives outside the workspace, so the sandbox must explicitly allow writes there.
 pub fn with_cargo_target_dir_writable(extra_writable: &[PathBuf]) -> Vec<PathBuf> {
     let mut paths = extra_writable.to_vec();
     if let Some(target) = env_cargo_target_dir() {
@@ -326,17 +327,6 @@ fn writable_roots(workspace_root: &Path, extra_writable: &[PathBuf]) -> Vec<Path
     };
     roots.retain(|root| !is_inside_another(root));
     roots
-}
-
-/// Returns the `CARGO_TARGET_DIR` set on a command's environment, if any.
-fn command_env_cargo_target_dir(cmd: &std::process::Command) -> Option<PathBuf> {
-    cmd.get_envs().find_map(|(key, value)| {
-        if key == "CARGO_TARGET_DIR" {
-            value.filter(|val| !val.is_empty()).map(PathBuf::from)
-        } else {
-            None
-        }
-    })
 }
 
 /// Wraps `program args...` in `sandbox-exec` when sandboxing is available and `mode` is not
@@ -852,16 +842,22 @@ pub(crate) fn codex_profile(
     data_dir: &Path,
     workspace_root: &Path,
     may_write: bool,
-    build_cache: Option<PathBuf>,
+    build_dirs: &BuildDirs,
 ) -> Result<[String; 2], String> {
     let cfg = global_sandbox();
     let may_write = may_write && cfg.mode != SandboxMode::ReadOnly;
     let mut files = std::collections::BTreeMap::new();
     if may_write {
         let home = crate::config::user_home_dir().unwrap_or_default();
-        let caches = extra_writable_paths(&home, data_dir, &[], SandboxMode::WorkspaceWrite);
-        let build_cache = build_cache.or_else(env_cargo_target_dir);
-        for path in cfg.extra_writable.iter().chain(&caches).chain(&build_cache) {
+        let mut writable = with_cargo_target_dir_writable(&cfg.extra_writable);
+        writable.extend(extra_writable_paths(
+            &home,
+            data_dir,
+            &[],
+            SandboxMode::WorkspaceWrite,
+        ));
+        build_dirs.allow_in(&mut writable);
+        for path in &writable {
             files.insert(canonicalize(path), "write");
         }
     }
@@ -981,6 +977,9 @@ pub fn sandbox_external_cli_command(
 
     // The CLI still has to keep its session, and its MCP servers use the caches.
     let scratch = std::env::temp_dir();
+    let build_dirs = crate::tools::current_run_context()
+        .map(|ctx| BuildDirs::of(&ctx.project_root, workspace_root))
+        .unwrap_or_default();
     let (mode, workspace_root, mut writable) = if only_reads {
         let home = crate::config::user_home_dir().unwrap_or_default();
         let caches = default_toolchain_writable(&home, &cargo_home(&home));
@@ -988,11 +987,7 @@ pub fn sandbox_external_cli_command(
     } else {
         (cfg.mode, workspace_root, cfg.extra_writable.clone())
     };
-    if let Some(target) = command_env_cargo_target_dir(&cmd) {
-        if !writable.contains(&target) {
-            writable.push(target);
-        }
-    }
+    build_dirs.allow_in(&mut writable);
     if let Some(home) = crate::config::user_home_dir() {
         let state = cli_state_writable_paths(&home, binary);
         // A CLI makes its own folder at its first start, but not the one around it.
@@ -1297,13 +1292,19 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn codex_gets_a_profile_that_closes_the_database_and_the_network() {
+        let _lock = crate::CARGO_TARGET_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let _env = CargoTargetEnvGuard::set(None);
         let data = std::env::temp_dir().join(format!("dingo-profile-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&data).unwrap();
         let extra = data.join("extra \"quoted\"");
         std::fs::create_dir_all(&extra).unwrap();
+        let project = data.join("project");
+        std::fs::write(data.join("Cargo.toml"), "").unwrap();
         let profile = |mode, may_write| {
             let _sandbox = enter_sandbox(mode, vec![extra.clone()], SandboxNetwork::Allow);
-            let text = codex_profile(&data, &data, may_write, Some(data.join("target")))
+            let text = codex_profile(&data, &data, may_write, &BuildDirs::of(&project, &data))
                 .unwrap()
                 .join("\n");
             let parsed: toml::Table = text.parse().unwrap();
@@ -1315,7 +1316,8 @@ mod tests {
         assert_eq!(writes["extends"].as_str(), Some(":workspace"));
         assert_eq!(writes["network"]["enabled"].as_bool(), Some(false));
         assert_eq!(writes["filesystem"][&extra].as_str(), Some("write"));
-        let target = data.join("target").to_str().unwrap().to_owned();
+        let target = canonicalize(&data).join("target");
+        let target = target.to_str().unwrap().to_owned();
         assert_eq!(writes["filesystem"][&target].as_str(), Some("write"));
         let rights = canonicalize(&data).join(".mcp.json");
         let rights = rights.to_str().unwrap();

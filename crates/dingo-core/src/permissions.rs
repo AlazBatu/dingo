@@ -1259,7 +1259,7 @@ fn clip_utf8(input: &str, max_bytes: usize) -> String {
 // Canonical deny_paths matching (R-T8)
 // ============================================================================
 
-fn clean_lexical_path(path: &Path) -> PathBuf {
+pub(crate) fn clean_lexical_path(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
         match component {

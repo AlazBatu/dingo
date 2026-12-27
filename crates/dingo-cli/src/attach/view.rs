@@ -1523,7 +1523,12 @@ fn draw_page_body(
         .position(|line| matches!(line, Some(Ok(idx)) if *idx == state.list_sel))
         .unwrap_or(0);
     let from = (selected + 1).saturating_sub(height);
-    let title_width = if page.kind == PageKind::Index { 16 } else { 0 };
+    let title_width = if page.kind == PageKind::Index {
+        let titles = PageKind::ALL.iter().map(|page| page.title().len());
+        titles.max().unwrap_or(0) as u16 + 3
+    } else {
+        0
+    };
     for (offset, line) in lines.iter().skip(from).take(height).enumerate() {
         let y = top + offset as u16;
         match line {
