@@ -28,7 +28,7 @@ const MAX_OUTPUT_CHARS: usize = 2000;
 /// Copies the files that `.worktreeinclude` of `repo_root` names into `worktree`. Returns what the
 /// agent and the user should know about the ones left out.
 pub(crate) fn copy_included_files(repo_root: &Path, worktree: &Path) -> Option<String> {
-    let patterns = fs::read_to_string(repo_root.join(INCLUDE_FILE)).ok()?;
+    let patterns = crate::sandbox::read_text(repo_root.join(INCLUDE_FILE)).ok()?;
     let mut left_out: Vec<String> = patterns
         .lines()
         .map(str::trim)
@@ -163,7 +163,7 @@ fn copy_into(worktree: &Path, source: &Path, file: &str) -> io::Result<()> {
         return Ok(());
     }
     fs::create_dir_all(folder)?;
-    fs::copy(source, &target).map(drop)
+    crate::sandbox::copy_file(source, &target).map(drop)
 }
 
 /// Runs the approved setup command in a new worktree. Returns what went wrong.

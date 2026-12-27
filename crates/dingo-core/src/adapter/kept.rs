@@ -218,7 +218,7 @@ fn programs_of(root: u32, run_id: Option<&str>) -> Vec<(u32, Duration)> {
     };
     let sign = run_id.map(|id| format!("DINGO_RUN_ID={id}"));
     // Programs of the system hide their environment.
-    let noted = run_id.map(|id| std::fs::read_to_string(job_logs(id).join("detached")));
+    let noted = run_id.map(|id| crate::sandbox::read_text(job_logs(id).join("detached")));
     let noted = noted.and_then(Result::ok).unwrap_or_default();
     let is_ours = |pid: u32, line: &str| {
         let Some(sign) = &sign else {
@@ -427,6 +427,8 @@ struct Job {
     cwd: PathBuf,
     command: String,
     log: PathBuf,
+    /// The command can put a link in place of its log, and another thread reads that.
+    private: crate::sandbox::PrivateFolders,
     guard: ChildProcessGroupGuard,
     _listed: crate::orphans::Listed,
 }
@@ -477,6 +479,7 @@ pub(crate) fn run_in_background(
         cwd: cwd.to_path_buf(),
         command: command.to_owned(),
         log: log.clone(),
+        private: crate::sandbox::global_sandbox().private,
         guard: guard.with_grace(DEFAULT_KILL_GRACE),
         _listed: crate::orphans::list(&ctx.data_dir, pid),
     };
@@ -507,7 +510,7 @@ fn look_after_jobs() {
     all.retain(|_, list| !list.is_empty());
     drop(all);
     for (run_id, job, code) in ended {
-        let output = std::fs::read(&job.log).unwrap_or_default();
+        let output = job.private.read(&job.log).unwrap_or_default();
         let output =
             String::from_utf8_lossy(&output[output.len().saturating_sub(2000)..]).into_owned();
         let how = code.map_or("was stopped".to_owned(), |code| {
@@ -552,7 +555,7 @@ fn end_jobs(ends: impl Fn(&str, &Job) -> bool) -> bool {
 
 /// The sessions whose agent left something running, for other processes of Dingo.
 pub fn working_in_the_background(data_dir: &Path) -> Vec<String> {
-    std::fs::read_to_string(data_dir.join(BACKGROUND_FILE))
+    crate::sandbox::read_text(data_dir.join(BACKGROUND_FILE))
         .ok()
         .and_then(|raw| serde_json::from_str(&raw).ok())
         .unwrap_or_default()

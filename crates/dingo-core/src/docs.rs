@@ -103,7 +103,7 @@ fn write_scaffold_file(
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    fs::write(path, content).map_err(|e| e.to_string())?;
+    crate::sandbox::write_file(path, content).map_err(|e| e.to_string())?;
     report.created.push(path.to_path_buf());
     Ok(())
 }
@@ -244,7 +244,7 @@ Run `dingo docs check` to verify `[[wikilinks]]`, orphan pages, and taxonomy dri
         // With `/` on every system, because the project's config is shared.
         let names: Vec<_> = wiki_rel.iter().map(|name| name.to_string_lossy()).collect();
         let wiki_dir = toml::Value::from(names.join("/"));
-        let before = fs::read_to_string(&config_path).map_err(|e| e.to_string())?;
+        let before = crate::sandbox::read_text(&config_path).map_err(|e| e.to_string())?;
         let mut raw = before.clone();
         if !raw.contains("[memory]") {
             if !raw.ends_with('\n') {
@@ -262,7 +262,7 @@ Run `dingo docs check` to verify `[[wikilinks]]`, orphan pages, and taxonomy dri
             ));
         }
         if raw != before {
-            fs::write(&config_path, &raw).map_err(|e| e.to_string())?;
+            crate::sandbox::write_file(&config_path, &raw).map_err(|e| e.to_string())?;
             report.config_edit = Some(ConfigEdit { before, after: raw });
         }
     }
@@ -306,7 +306,7 @@ pub fn install_post_commit_hook(project_root: &Path) -> Result<Option<PathBuf>, 
     );
 
     if hook_path.exists() {
-        let existing = fs::read_to_string(&hook_path).map_err(|e| e.to_string())?;
+        let existing = crate::sandbox::read_text(&hook_path).map_err(|e| e.to_string())?;
         if !existing.contains(DOCS_HOOK_START) {
             let mut updated = existing.trim_end().to_owned();
             if !updated.is_empty() {
@@ -316,11 +316,11 @@ pub fn install_post_commit_hook(project_root: &Path) -> Result<Option<PathBuf>, 
             }
             updated.push_str(&block);
             updated.push('\n');
-            fs::write(&hook_path, updated).map_err(|e| e.to_string())?;
+            crate::sandbox::write_file(&hook_path, updated).map_err(|e| e.to_string())?;
         }
     } else {
         let script = format!("#!/usr/bin/env sh\n\n{block}\n");
-        fs::write(&hook_path, script).map_err(|e| e.to_string())?;
+        crate::sandbox::write_file(&hook_path, script).map_err(|e| e.to_string())?;
     }
 
     #[cfg(unix)]
@@ -476,7 +476,7 @@ pub fn check_project_docs(
     let mut index_raw_lower = None;
 
     for (abs_path, rel_path, _rel_no_ext) in &rel_pages {
-        let content = fs::read_to_string(abs_path).map_err(|e| e.to_string())?;
+        let content = crate::sandbox::read_text(abs_path).map_err(|e| e.to_string())?;
         if rel_path.eq_ignore_ascii_case("index.md") {
             index_raw_lower = Some(content.to_ascii_lowercase());
         }
@@ -560,7 +560,7 @@ pub fn docs_gate_path(project_root: &Path) -> PathBuf {
 
 /// Loads any persisted unresolved wiki gate state from `.dingo/docs-gate.json`.
 pub fn load_docs_gate(project_root: &Path) -> Option<DocsGateState> {
-    let raw = fs::read_to_string(docs_gate_path(project_root)).ok()?;
+    let raw = crate::sandbox::read_text(docs_gate_path(project_root)).ok()?;
     serde_json::from_str::<DocsGateState>(&raw).ok()
 }
 
@@ -707,7 +707,7 @@ pub fn evaluate_and_record_docs_gate(
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         let json = serde_json::to_string_pretty(&state).map_err(|e| e.to_string())?;
-        fs::write(&path, json).map_err(|e| e.to_string())?;
+        crate::sandbox::write_file(&path, json).map_err(|e| e.to_string())?;
         Ok(Some(state))
     } else {
         let _ = resolve_docs_gate(project_root);

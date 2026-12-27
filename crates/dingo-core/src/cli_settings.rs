@@ -408,8 +408,10 @@ pub(crate) fn instructions_claude_skips(working_dir: &Path) -> Vec<String> {
     // It still reads these, and every rule that is not limited to some paths.
     files.retain(|file| match file.as_str() {
         "CLAUDE.md" | ".claude/CLAUDE.md" => false,
-        rule if rule.starts_with(".claude/rules/") => fs::read_to_string(working_dir.join(rule))
-            .is_ok_and(|text| text.starts_with("---") && text.contains("paths:")),
+        rule if rule.starts_with(".claude/rules/") => {
+            crate::sandbox::read_text(working_dir.join(rule))
+                .is_ok_and(|text| text.starts_with("---") && text.contains("paths:"))
+        }
         _ => true,
     });
     files.into_iter().collect()
@@ -714,7 +716,7 @@ impl Finder {
                 "{label} is among more than {limit} MiB, too much to review"
             ));
         }
-        fs::read(path)
+        crate::sandbox::read_file(path)
             .map(Some)
             .map_err(|err| format!("{label}: {err}"))
     }

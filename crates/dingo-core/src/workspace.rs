@@ -1049,7 +1049,7 @@ pub fn ensure_git_info_exclude(project_root: &Path, entry: &str) {
     if let Some(parent) = exclude_path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let existing = fs::read_to_string(&exclude_path).unwrap_or_default();
+    let existing = crate::sandbox::read_text(&exclude_path).unwrap_or_default();
     if existing.lines().any(|line| line.trim() == trimmed) {
         return;
     }
@@ -1059,7 +1059,7 @@ pub fn ensure_git_info_exclude(project_root: &Path, entry: &str) {
     }
     updated.push_str(trimmed);
     updated.push('\n');
-    let _ = fs::write(&exclude_path, updated);
+    let _ = crate::sandbox::write_file(&exclude_path, updated);
 }
 
 /// Returns `true` when `wt_path` exists and has staged, unstaged, or untracked files, also when

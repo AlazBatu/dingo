@@ -1100,7 +1100,7 @@ fn collect_workflows_from_dir(
         if path.extension().and_then(|s| s.to_str()) != Some("toml") || !path.is_file() {
             continue;
         }
-        let Ok(raw) = fs::read_to_string(&path) else {
+        let Ok(raw) = crate::sandbox::read_text(&path) else {
             continue;
         };
         let Ok(spec) = toml::from_str::<WorkflowSpec>(&crate::store::old_names::settings(&raw))

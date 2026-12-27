@@ -252,7 +252,7 @@ pub fn detect_maintenance_checks(project_root: &Path) -> Vec<MaintenanceCheck> {
         push_templates(&mut checks, RUST_CHECKS);
     }
     if project_root.join("package.json").is_file() {
-        let has_test = fs::read(project_root.join("package.json"))
+        let has_test = crate::sandbox::read_file(project_root.join("package.json"))
             .ok()
             .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
             .is_some_and(|pkg| {
@@ -288,7 +288,7 @@ pub fn maintenance_config_path(project_root: &Path) -> PathBuf {
 /// when the config file does not exist.
 pub fn load_maintenance_config(project_root: &Path) -> Result<MaintenanceConfig, String> {
     let path = maintenance_config_path(project_root);
-    let raw = match fs::read_to_string(&path) {
+    let raw = match crate::sandbox::read_text(&path) {
         Ok(content) => content,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             return Ok(MaintenanceConfig {
@@ -398,7 +398,7 @@ pub fn load_maintenance_history(
     project_root: &Path,
 ) -> Vec<MaintenanceCheckResult> {
     let path = maintenance_history_path(data_dir, project_root);
-    let Ok(raw) = fs::read_to_string(path) else {
+    let Ok(raw) = crate::sandbox::read_text(path) else {
         return Vec::new();
     };
     serde_json::from_str(&raw).unwrap_or_default()

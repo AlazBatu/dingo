@@ -365,7 +365,7 @@ fn global_mcp_config_path() -> Result<PathBuf, McpError> {
 }
 
 fn load_config_file(path: &Path) -> Result<McpConfigFile, McpError> {
-    match fs::read_to_string(path) {
+    match crate::sandbox::read_text(path) {
         Ok(raw) => {
             if raw.trim().is_empty() {
                 return Ok(McpConfigFile::default());

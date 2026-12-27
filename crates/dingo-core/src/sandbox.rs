@@ -23,8 +23,8 @@ use serde::{Deserialize, Serialize};
 use crate::build_dirs::BuildDirs;
 
 mod private;
-pub(crate) use private::confined;
 pub use private::PrivateFolders;
+pub(crate) use private::{confined, copy_file, read_file, read_text, write_file};
 
 /// Path to the macOS Seatbelt profile compiler/runner.
 const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";

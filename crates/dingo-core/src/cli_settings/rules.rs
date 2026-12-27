@@ -141,7 +141,7 @@ impl RepoRules {
     fn read_json(&mut self, file: &Path, name: &str, prepare: fn(&str) -> String) -> Option<Value> {
         let meta = fs::metadata(file).ok()?;
         let text = (meta.is_file() && meta.len() <= MAX_FILE_BYTES)
-            .then(|| fs::read_to_string(file).ok())
+            .then(|| crate::sandbox::read_text(file).ok())
             .flatten();
         let Some(text) = text else {
             self.reject(name, "cannot be read");

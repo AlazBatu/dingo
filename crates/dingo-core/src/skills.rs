@@ -75,7 +75,7 @@ pub fn load_project_skill_preferences(
     project_root: &Path,
 ) -> SkillPreferences {
     if let Some(dir) = data_dir {
-        if let Ok(raw) = fs::read_to_string(project_skills_path(dir)) {
+        if let Ok(raw) = crate::sandbox::read_text(project_skills_path(dir)) {
             if let Ok(map) = serde_json::from_str::<BTreeMap<String, SkillPreferences>>(&raw) {
                 let canonical = project_key(project_root);
                 let raw_key = project_root.display().to_string();
@@ -108,7 +108,7 @@ pub fn save_project_skill_preferences(
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let mut map: BTreeMap<String, SkillPreferences> = fs::read_to_string(&path)
+    let mut map: BTreeMap<String, SkillPreferences> = crate::sandbox::read_text(&path)
         .ok()
         .and_then(|raw| serde_json::from_str(&raw).ok())
         .unwrap_or_default();
@@ -118,7 +118,7 @@ pub fn save_project_skill_preferences(
     let json = serde_json::to_string_pretty(&map)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     let tmp = path.with_extension(format!("json.tmp.{}", uuid::Uuid::new_v4()));
-    fs::write(&tmp, json)?;
+    crate::sandbox::write_file(&tmp, json)?;
     if let Err(err) = fs::rename(&tmp, &path) {
         let _ = fs::remove_file(&tmp);
         return Err(err);
@@ -251,7 +251,7 @@ fn group_from_symlink(skill_dir: &Path) -> Option<String> {
 
 fn load_skill_lock_groups(home_dir: &Path) -> HashMap<String, String> {
     let path = home_dir.join(".agents").join(".skill-lock.json");
-    let Ok(raw) = fs::read_to_string(path) else {
+    let Ok(raw) = crate::sandbox::read_text(path) else {
         return HashMap::new();
     };
     let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
@@ -295,7 +295,7 @@ fn load_claude_manifest_groups(home_dir: &Path) -> HashMap<String, String> {
         else {
             continue;
         };
-        let Ok(raw) = fs::read_to_string(&file) else {
+        let Ok(raw) = crate::sandbox::read_text(&file) else {
             continue;
         };
         for line in raw.lines() {
@@ -317,7 +317,7 @@ fn load_claude_plugin_groups(home_dir: &Path) -> HashMap<String, String> {
         .join(".claude")
         .join("plugins")
         .join("installed_plugins.json");
-    let Ok(raw) = fs::read_to_string(path) else {
+    let Ok(raw) = crate::sandbox::read_text(path) else {
         return HashMap::new();
     };
     let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
@@ -379,7 +379,7 @@ fn collect_skill_names_bounded(dir: &Path, depth_left: usize, out: &mut HashSet<
             if let Some(dir_name) = path.file_name().and_then(|n| n.to_str()) {
                 out.insert(dir_name.to_ascii_lowercase());
             }
-            if let Ok(raw) = fs::read_to_string(&skill_md) {
+            if let Ok(raw) = crate::sandbox::read_text(&skill_md) {
                 if let (Some(fm_name), _) = parse_frontmatter_fields(&raw) {
                     let trimmed = fm_name.trim();
                     if !trimmed.is_empty() {
@@ -669,7 +669,7 @@ fn skill_search_roots(project_root: &Path, home_dir: Option<&Path>) -> Vec<PathB
 }
 
 fn parse_skill_file(path: &Path) -> Option<Skill> {
-    let raw = fs::read_to_string(path).ok()?;
+    let raw = crate::sandbox::read_text(path).ok()?;
     let fallback_name = path
         .parent()
         .and_then(|p| p.file_name())

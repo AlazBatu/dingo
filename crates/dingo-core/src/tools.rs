@@ -395,7 +395,7 @@ fn read_current_file_stamp(path: &Path) -> std::io::Result<FileStamp> {
             "refusing to inspect symlink",
         ));
     }
-    let bytes = fs::read(path)?;
+    let bytes = crate::sandbox::read_file(path)?;
     Ok(stamp_from_meta_and_bytes(&meta, &bytes))
 }
 
@@ -1327,7 +1327,7 @@ fn tool_read(working_dir: &Path, input: &Value) -> Result<String, String> {
     // the target lines and that the file has not changed since.
     if let Some(start) = shown_start {
         if shown_end >= start && open_meta.len() <= MAX_SLICED_READ_FILE_BYTES as u64 {
-            match fs::read(&resolved) {
+            match crate::sandbox::read_file(&resolved) {
                 Ok(full) => record_read_proof(
                     &resolved,
                     read_proof::sha256_of(&full),
@@ -1442,7 +1442,7 @@ fn tool_edit(working_dir: &Path, input: &Value) -> Result<String, String> {
             ));
         }
         let content =
-            fs::read_to_string(&resolved).map_err(|e| format!("cannot read {path}: {e}"))?;
+            crate::sandbox::read_text(&resolved).map_err(|e| format!("cannot read {path}: {e}"))?;
         enforce_read_proof(&resolved, path, &content, old, replace_all)?;
         let live_stamp = stamp_from_meta_and_bytes(&meta, content.as_bytes());
         if let Some(prev) = recorded_file_snapshot(&resolved) {

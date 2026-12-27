@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -371,7 +370,7 @@ pub(crate) fn git_workspace_fingerprint(dir: &Path) -> Option<String> {
             let path = dir.join(rel.trim());
             hash = fnv1a_update(hash, b"\0untracked\0");
             hash = fnv1a_update(hash, rel.as_bytes());
-            if let Ok(bytes) = fs::read(&path) {
+            if let Ok(bytes) = crate::sandbox::read_file(&path) {
                 hash = fnv1a_update(hash, &(bytes.len() as u64).to_le_bytes());
                 let sample = if bytes.len() > 65_536 {
                     &bytes[..65_536]
