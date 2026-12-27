@@ -1,0 +1,4 @@
+# Tests start the real program, which would show its notifications and windows to whoever works
+# at this computer.
+[env]
+DINGO_TEST_NO_GUI = "1"
