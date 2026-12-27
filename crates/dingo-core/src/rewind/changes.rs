@@ -199,6 +199,21 @@ impl OpenTurn {
         })
     }
 
+    /// Whether something changed since [`Self::begin`]. [`Self::finish`] looks again.
+    pub(crate) fn has_changes(&self) -> Result<bool, WorkspaceError> {
+        if self.writes == Writes::Nothing {
+            return Ok(false);
+        }
+        let index = self.scratch.join("index");
+        let git = Git::at(&self.work_tree).with_index(&index);
+        if git.head()? != self.head {
+            return Ok(true);
+        }
+        add_all(git)?;
+        let before = git.line(&["rev-parse", &format!("{}^{{tree}}", self.start)])?;
+        Ok(git.line(&["write-tree"])? != before)
+    }
+
     /// Records what changed since [`Self::begin`].
     pub(crate) fn finish(self) -> Result<ClosedTurn, WorkspaceError> {
         let index = self.scratch.join("index");
