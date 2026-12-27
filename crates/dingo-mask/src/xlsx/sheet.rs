@@ -221,24 +221,27 @@ pub fn headers(
 ) -> Result<BTreeMap<u32, String>, Refusal> {
     let mut headers = BTreeMap::new();
     for cell in cells(xml)?.iter().filter(|cell| cell.row == header_row) {
-        let text = match (child(xml, cell, "v"), child(xml, cell, "is")) {
-            (_, Some(inline)) => Runs::below(xml, inline)?.text,
-            (Some(value), None) => {
-                let value = xml.inner_text(value)?;
-                if xml.attr(cell.open, "t")?.as_deref() == Some("s") {
-                    strings
-                        .get(&value)
-                        .map(|(_, text)| text.to_owned())
-                        .unwrap_or_default()
-                } else {
-                    value.into_owned()
-                }
-            }
-            (None, None) => continue,
-        };
-        headers.insert(cell.column, text);
+        if let Some(text) = cell_text(xml, strings, cell)? {
+            headers.insert(cell.column, text);
+        }
     }
     Ok(headers)
+}
+
+fn cell_text(xml: &Xml<'_>, strings: &Strings, cell: &CellAt) -> Result<Option<String>, Refusal> {
+    Ok(match (child(xml, cell, "v"), child(xml, cell, "is")) {
+        (_, Some(inline)) => Some(Runs::below(xml, inline)?.text),
+        (Some(value), None) => {
+            let value = xml.inner_text(value)?;
+            Some(if xml.attr(cell.open, "t")?.as_deref() == Some("s") {
+                let text = strings.get(&value).map(|(_, text)| text.to_owned());
+                text.unwrap_or_default()
+            } else {
+                value.into_owned()
+            })
+        }
+        (None, None) => None,
+    })
 }
 
 pub struct Cells<'a, 'r> {
@@ -254,8 +257,14 @@ impl Cells<'_, '_> {
     /// Turns every cell, and tells whether one of them has a formula.
     pub fn turn(&mut self, turn: &mut dyn Turn) -> Result<bool, Refusal> {
         let mut formulas = false;
-        for cell in cells(self.xml)? {
-            let formula = child(self.xml, &cell, "f");
+        let cells = cells(self.xml)?;
+        let mut row = None;
+        for (at, cell) in cells.iter().enumerate() {
+            if row != Some(cell.row) {
+                row = Some(cell.row);
+                self.row(turn, &cells[at..])?;
+            }
+            let formula = child(self.xml, cell, "f");
             formulas |= formula.is_some();
             let place = self.sheet.place(cell.row, cell.column);
             let rule = match &place {
@@ -269,9 +278,24 @@ impl Cells<'_, '_> {
                     self.edits.text(range, &new);
                 }
             }
-            self.value(turn, &cell, &place)?;
+            self.value(turn, cell, &place)?;
         }
         Ok(formulas)
+    }
+
+    /// Tells `turn` about the names in the row that starts with the first of `cells`.
+    fn row(&self, turn: &mut dyn Turn, cells: &[CellAt]) -> Result<(), Refusal> {
+        let mut named = Vec::new();
+        for cell in cells.iter().take_while(|cell| cell.row == cells[0].row) {
+            if let Place::Data(Some(rule @ Rule::Kind(_))) = self.sheet.place(cell.row, cell.column)
+            {
+                if let Some(text) = cell_text(self.xml, self.strings, cell)? {
+                    named.push((rule, text));
+                }
+            }
+        }
+        turn.row(&mut named.iter().map(|(rule, text)| (*rule, &**text)));
+        Ok(())
     }
 
     fn value(

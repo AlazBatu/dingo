@@ -1,11 +1,13 @@
 //! The last look at a copy before it is put in place. It searches every text for the letters of
-//! every value in the vault, whatever stands between and around them. It shares only the rule in
-//! [`apart`] with the search that replaces values, so that a mistake there does not repeat here.
+//! every value in the vault, whatever stands between and around them. With the search that replaces
+//! values it shares only the rules in [`apart`] and [`alias`], which say what counts as a name, so
+//! that a mistake there does not repeat here.
 
 use std::ops::Range;
 
 use icu_normalizer::DecomposingNormalizerBorrowed;
 
+use crate::alias::{self, Form, Reading, Shape};
 use crate::apart::{self, Touch};
 use crate::fold::is_silent;
 
@@ -21,6 +23,7 @@ pub enum Care {
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Value {
     letters: Vec<u8>,
+    form: Form,
     /// The last letter is soft, which only counts before a vowel.
     soft: bool,
     care: Care,
@@ -41,11 +44,13 @@ pub struct Seen {
     pub tiny: u64,
     /// Places with a word that no rule named.
     pub unnamed: u64,
+    /// First or last names alone, and ordinary words that are also a name.
+    pub alone: u64,
 }
 
 impl Seen {
     pub fn left(&self) -> u64 {
-        self.inside + self.tiny + self.unnamed
+        self.inside + self.tiny + self.unnamed + self.alone
     }
 }
 
@@ -55,6 +60,7 @@ impl std::ops::AddAssign for Seen {
         self.inside += other.inside;
         self.tiny += other.tiny;
         self.unnamed += other.unnamed;
+        self.alone += other.alone;
     }
 }
 
@@ -65,36 +71,53 @@ pub struct Text<'a> {
     pub numbers: bool,
 }
 
-/// All values in the order of their letters. The ones that a text starts with are the last one that
-/// is not after the text, or the ones that this one starts with.
+/// All values, and the text that is searched now.
 pub struct Search {
-    values: Vec<Value>,
-    /// For each value the longest other one that it starts with.
-    shorter: Vec<Option<u32>>,
-    /// Where the values with the same first two bytes start.
-    first: Vec<u32>,
+    /// Values that can stand inside a word, and the forms that cannot.
+    sorted: [Sorted; 2],
     letters: Vec<u8>,
     /// Where the sign starts that each byte of `letters` comes from.
     places: Vec<u32>,
 }
 
-fn two(letters: &[u8]) -> usize {
-    usize::from(letters[0]) << 8 | usize::from(letters[1])
+/// Values in the order of their letters. The ones that a text starts with are the last one that is
+/// not after the text, or the ones that this one starts with.
+struct Sorted {
+    values: Vec<Value>,
+    /// For each value the longest other one that it starts with.
+    shorter: Vec<Option<u32>>,
+    /// Where the values with the same [`start`] begin.
+    first: Vec<u32>,
 }
 
-impl Search {
-    pub fn new<'a>(values: impl Iterator<Item = (&'a str, Care)>) -> Self {
-        let mut all: Vec<Value> = values
-            .flat_map(|(value, care)| Value::of(value, care))
-            .collect();
-        all.sort_unstable();
-        let mut first = vec![0_u32; (1 << 16) + 1];
-        let mut shorter: Vec<Option<u32>> = Vec::with_capacity(all.len());
-        for (at, value) in all.iter().enumerate() {
-            first[two(&value.letters) + 1] += 1;
+/// How many different bytes [`start`] tells apart.
+const SIGNS: usize = 38;
+const STARTS: usize = SIGNS * SIGNS * SIGNS * SIGNS;
+
+/// The first four bytes as one number, in the order of the bytes. All bytes outside ASCII count as
+/// one, and a missing one comes first.
+fn start(letters: &[u8]) -> usize {
+    let sign = |at: usize| match letters.get(at) {
+        None | Some(0..b'0') => 0,
+        Some(digit @ b'0'..=b'9') => usize::from(digit - b'0') + 1,
+        Some(b':'..b'a') => 10,
+        Some(letter @ b'a'..=b'z') => usize::from(letter - b'a') + 11,
+        Some(_) => SIGNS - 1,
+    };
+    ((sign(0) * SIGNS + sign(1)) * SIGNS + sign(2)) * SIGNS + sign(3)
+}
+
+impl Sorted {
+    fn new(mut values: Vec<Value>) -> Self {
+        values.sort_unstable();
+        values.dedup();
+        let mut first = vec![0_u32; STARTS + 1];
+        let mut shorter: Vec<Option<u32>> = Vec::with_capacity(values.len());
+        for (at, value) in values.iter().enumerate() {
+            first[start(&value.letters) + 1] += 1;
             let mut before = at.checked_sub(1);
             while let Some(other) = before {
-                if value.letters.starts_with(&all[other].letters) {
+                if value.letters.starts_with(&values[other].letters) {
                     break;
                 }
                 before = shorter[other].map(|at| at as usize);
@@ -105,9 +128,40 @@ impl Search {
             first[at] += first[at - 1];
         }
         Self {
-            values: all,
+            values,
             shorter,
             first,
+        }
+    }
+
+    /// The values that `letters` starts with, the longest first.
+    fn at_start<'a>(&'a self, letters: &'a [u8]) -> impl Iterator<Item = &'a Value> {
+        let same = start(letters);
+        let (from, to) = (self.first[same] as usize, self.first[same + 1] as usize);
+        let group = &self.values[from..to];
+        // When no value of the group fits, one with fewer letters can stand before it.
+        let last = from + group.partition_point(|value| *value.letters <= *letters);
+        let shorter = |at: &usize| self.shorter[*at].map(|at| at as usize);
+        let values = std::iter::successors(last.checked_sub(1), shorter);
+        let values = values.map(|at| &self.values[at]);
+        values.filter(|value| letters.starts_with(&value.letters))
+    }
+}
+
+impl Search {
+    /// `values` come with their labels.
+    pub fn new<'a>(values: impl Iterator<Item = (&'a str, &'a str, Care)>) -> Self {
+        let mut all = [Vec::new(), Vec::new()];
+        for (value, label, care) in values {
+            all[0].extend(Value::of(value, care));
+            if care == Care::Hide {
+                for form in Value::forms(value, label) {
+                    all[usize::from(!form.form.shape.can_be_inside())].push(form);
+                }
+            }
+        }
+        Self {
+            sorted: all.map(Sorted::new),
             letters: Vec::new(),
             places: Vec::new(),
         }
@@ -124,21 +178,25 @@ impl Search {
                 continue;
             }
             let rest = &self.letters[at..];
-            let two = two(rest);
-            let (from, to) = (self.first[two] as usize, self.first[two + 1] as usize);
-            let group = &self.values[from..to];
-            let mut next =
-                (from + group.partition_point(|value| *value.letters <= *rest)).checked_sub(1);
+            let [inside, apart] = &self.sorted;
+            // What touches a pseudonym in small letters touched the name.
+            let goes_on = || {
+                let before = pseudonyms.partition_point(|range| range.end < start);
+                let touches = pseudonyms
+                    .get(before)
+                    .is_some_and(|range| range.end == start);
+                touches && text.text[start..].starts_with(char::is_lowercase)
+            };
+            let is_apart = apart::touch(text.text, start) == Touch::Apart && !goes_on();
+            let forms = is_apart.then(|| apart.at_start(rest));
             let mut worst = Seen::default();
             let mut end = start;
-            while let Some(index) = next.filter(|index| *index >= from) {
-                let value = &self.values[index];
-                next = self.shorter[index].map(|index| index as usize);
-                if !rest.starts_with(&value.letters) {
-                    continue;
-                }
+            for value in inside.at_start(rest).chain(forms.into_iter().flatten()) {
                 let last = self.places[at + value.letters.len() - 1] as usize;
                 let last = last + text.text[last..].chars().next().map_or(0, char::len_utf8);
+                if value.form.shape == Shape::Core && !value.long && !is_apart {
+                    continue;
+                }
                 let found = value.at(text, start..last);
                 if found != Seen::default() {
                     worst += found;
@@ -153,7 +211,9 @@ impl Search {
                 counted = end;
                 seen.inside += worst.inside.min(1);
                 seen.tiny += u64::from(worst.inside == 0 && worst.tiny > 0);
-                seen.unnamed += u64::from(worst.inside + worst.tiny == 0);
+                let others = worst.inside + worst.tiny;
+                seen.unnamed += u64::from(others == 0 && worst.unnamed > 0);
+                seen.alone += u64::from(others + worst.unnamed == 0);
             }
         }
         seen
@@ -216,6 +276,7 @@ impl Value {
             return Vec::new();
         }
         let new = |letters: String, soft| Self {
+            form: Form::whole(value),
             long: apart::is_long(&letters),
             letters: letters.into_bytes(),
             soft,
@@ -236,10 +297,32 @@ impl Value {
         values
     }
 
+    /// The other ways to write a person or a company.
+    fn forms(value: &str, label: &str) -> impl Iterator<Item = Self> {
+        let forms = alias::forms(value, label).into_iter();
+        forms.map(|(letters, form)| Self {
+            long: apart::is_long(&letters),
+            letters: letters.into_bytes(),
+            form,
+            soft: false,
+            care: Care::Hide,
+            number: false,
+            tiny: false,
+        })
+    }
+
     /// What it means that all letters of the value stand at `range`.
     fn at(&self, text: &Text<'_>, range: Range<usize>) -> Seen {
         let whole = text.text;
         let mut seen = Seen::default();
+        if self.form.shape != Shape::Whole {
+            match alias::read(self.form, whole, range) {
+                Reading::Hide => seen.leaks = 1,
+                Reading::Near | Reading::Count => seen.alone = 1,
+                Reading::No => {}
+            }
+            return seen;
+        }
         if self.number && (!text.numbers || !self.long && !is_one_number(&whole[range.clone()])) {
             return seen;
         }
@@ -258,10 +341,12 @@ impl Value {
         let is_apart = touches == [Touch::Apart; 2];
         // `Depo 1` in `Depo 12` and 45000 in 145000 are other numbers.
         let is_other = touches.contains(&Touch::Number) || self.number;
+        let is_ordinary = || alias::is_ordinary(self.form, whole, range.clone());
         let place = match self.care {
             _ if !self.long && !is_apart && (is_other || self.tiny) => return seen,
             Care::Count if self.long || is_apart => &mut seen.unnamed,
             Care::Count => return seen,
+            Care::Hide if (self.long || is_apart) && is_ordinary() => &mut seen.alone,
             Care::Hide if self.tiny => &mut seen.tiny,
             Care::Hide if self.long || is_apart => &mut seen.leaks,
             Care::Hide => &mut seen.inside,

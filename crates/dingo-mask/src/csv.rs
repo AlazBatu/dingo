@@ -40,14 +40,19 @@ pub(crate) fn turn(
     let mut turned = String::with_capacity(text.len());
     let mut end = 0;
     for (at, record) in records.iter().enumerate() {
-        for (column, field) in record.iter().enumerate() {
-            let value = field.value(text);
-            let rule = headers.get(column).copied().flatten();
+        let values: Vec<_> = record.iter().map(|field| field.value(text)).collect();
+        let rule = |column: usize| headers.get(column).copied().flatten();
+        if at > header_at {
+            let cells = values.iter().enumerate();
+            turn.row(&mut cells.filter_map(|(at, value)| Some((rule(at)?, &**value))));
+        }
+        for (column, (field, value)) in record.iter().zip(&values).enumerate() {
+            let rule = rule(column);
             let new = if at == header_at {
-                header(turn, rule.is_some(), &value)
+                header(turn, rule.is_some(), value)
             } else {
                 let rule = rule.filter(|_| at > header_at);
-                turn.cell(rule, Cell::Plain(&value, rules.style()))
+                turn.cell(rule, Cell::Plain(value, rules.style()))
                     .map(|cell| cell.into_string())
             };
             if !value.trim().is_empty() {

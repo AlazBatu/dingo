@@ -23,6 +23,65 @@ const BUILT_IN: [&str; 13] = [
     PERSON, COMPANY, NUMBER, VALUE, COLUMN, SHEET, TABLE, NAME, LINK, TCKN, IBAN, PHONE, EMAIL,
 ];
 
+/// What a pseudonym stands for. A part of a name has the number of the whole one, so that an agent
+/// sees who it is and what it is: `KişiSoyad_014` is the last name of `Kişi_014`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Part {
+    Whole,
+    /// `Ayşe` of `Ayşe Yılmaz`
+    First,
+    /// `Yılmaz` of `Ayşe Yılmaz`
+    Last,
+    /// `A. Yılmaz`, or a company without its legal ending.
+    Short,
+}
+
+/// Before the label of a name that fits several values. Its number belongs to no value.
+const UNCLEAR: &str = "Belirsiz";
+
+impl Part {
+    const PARTS: [Self; 3] = [Self::Last, Self::First, Self::Short];
+
+    fn suffix(self) -> &'static str {
+        match self {
+            Self::Whole => "",
+            Self::First => "Ad",
+            Self::Last => "Soyad",
+            Self::Short => "Kısa",
+        }
+    }
+
+    pub fn label(self, label: &str) -> String {
+        format!("{label}{}", self.suffix())
+    }
+
+    /// The label of this part when several values with `label` have it.
+    pub fn unclear(self, label: &str) -> String {
+        match self {
+            Self::Whole | Self::Short => format!("{UNCLEAR}{label}"),
+            part => format!("{UNCLEAR}{label}{}", part.suffix()),
+        }
+    }
+
+    /// The label of the whole value and the part, for the folded label of a part.
+    pub fn split(label: &str) -> Option<(&str, Self)> {
+        Self::PARTS.into_iter().find_map(|part| {
+            let whole = label.strip_suffix(&*fold::loose(part.suffix()))?;
+            (!whole.is_empty()).then_some((whole, part))
+        })
+    }
+}
+
+/// The folded label without what makes it a part or unclear. Labels that share it never have the
+/// same number.
+pub fn family(label: &str) -> &str {
+    let label = label
+        .strip_prefix("belirsiz")
+        .filter(|rest| !rest.is_empty())
+        .unwrap_or(label);
+    Part::split(label).map_or(label, |(whole, _)| whole)
+}
+
 /// Text with the form of a pseudonym. Whether a vault knows it is another question.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Found {
@@ -57,6 +116,14 @@ fn spelling(text: &str) -> (usize, usize) {
     }
 }
 
+/// Whether `text` ends with something like `_014` or `_014v2`.
+pub fn is_at_end(text: &str) -> bool {
+    let digits = |text: &str| text.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+    let is_number = |text: &str| digits(text) < text.len() && text[..digits(text)].ends_with('_');
+    let spelling = text[..digits(text)].strip_suffix(['v', 'V']);
+    is_number(text) || spelling.is_some_and(is_number)
+}
+
 /// Whether a pseudonym before `text` would take in its start.
 pub fn goes_on(text: &str) -> bool {
     text.starts_with(|c: char| c.is_ascii_digit()) || spelling(text).1 > 0
@@ -68,11 +135,21 @@ pub struct Labels(HashSet<String>);
 
 impl Labels {
     pub fn new<'a>(own: impl Iterator<Item = &'a str>) -> Self {
-        Self(BUILT_IN.into_iter().chain(own).map(fold::loose).collect())
+        let mut labels = Self(HashSet::new());
+        for label in BUILT_IN.into_iter().chain(own) {
+            labels.add(label);
+        }
+        labels
     }
 
     pub fn add(&mut self, label: &str) {
-        self.0.insert(fold::loose(label));
+        if !self.0.insert(fold::loose(label)) {
+            return;
+        }
+        for part in [Part::Whole, Part::First, Part::Last, Part::Short] {
+            self.0.insert(fold::loose(&part.label(label)));
+            self.0.insert(fold::loose(&part.unclear(label)));
+        }
     }
 
     /// Every `Label_014` in `text`. The capitals and accents of the label do not count, because an

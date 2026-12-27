@@ -6,6 +6,7 @@
 //! the [`Report`], never copied. No error, report or `Debug` output contains a real value: files
 //! are named the way the masked copy names them.
 
+mod alias;
 mod apart;
 mod csv;
 mod detect;
