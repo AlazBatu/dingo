@@ -500,11 +500,12 @@ impl<'a, 'r> Book<'a, 'r> {
             What::Person => turn.whole(PERSON, text),
             What::Outside => turn.whole(LINK, text),
             What::Format if turn.masking() => hide_in_format(turn, text),
+            What::Piece if turn.masking() && !self.other_text => turn.whole(VALUE, text),
             What::Text | What::Unknown if turn.masking() && formula::is_generic(text) => None,
             What::Unknown if turn.masking() => turn.whole(VALUE, text),
             What::Text if turn.masking() && !self.other_text => turn.whole(VALUE, text),
             What::Style if turn.masking() => turn.whole(VALUE, text),
-            What::Text | What::Style | What::Format | What::Unknown | What::Known => {
+            What::Piece | What::Text | What::Style | What::Format | What::Unknown | What::Known => {
                 turn.free(text)
             }
         })
@@ -537,6 +538,9 @@ enum What {
     /// The name of a cell style that the user made.
     Style,
     Text,
+    /// A piece of a text. Its neighbors touch it, so it is hidden whatever it says: a pseudonym
+    /// after a word is not found again.
+    Piece,
     /// A place that is in no list.
     Unknown,
     /// The name of a font. Other fonts have to keep theirs, so only known values are hidden.
@@ -687,7 +691,7 @@ const TEXTS: &[(&str, What)] = &[
     ("oddFooter", What::Text),
     ("oddHeader", What::Text),
     ("sqref", What::Formula),
-    ("t", What::Text),
+    ("t", What::Piece),
     ("text", What::Text),
     ("totalsRowFormula", What::Formula),
 ];

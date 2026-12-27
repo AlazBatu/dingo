@@ -61,6 +61,11 @@ fn base_letter(mut c: char) -> char {
     }
 }
 
+/// Whether `c` can be a part of a [`Word`].
+pub fn in_word(c: char) -> bool {
+    c.is_alphanumeric() || is_silent(c)
+}
+
 pub fn words(text: &str) -> Vec<Word> {
     let mut found: Vec<Word> = Vec::new();
     let mut open = false;

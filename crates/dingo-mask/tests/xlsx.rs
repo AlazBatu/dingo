@@ -733,6 +733,32 @@ fn small_things_that_real_workbooks_have() {
 }
 
 #[test]
+fn pieces_of_a_comment_that_touch_come_back() {
+    for rules in [
+        RULES.to_owned(),
+        RULES.replace("[file.columns]", "other_text = \"text\"\n[file.columns]"),
+    ] {
+        let desk = Desk::new(&rules);
+        let mut parts = workbook();
+        let comments = parts.get_mut("xl/comments1.xml").unwrap();
+        *comments = comments.replace(
+            "<r><t>Yorumcu Yunus:</t></r>",
+            "<r><t>Ali</t></r><r><t>Veli</t></r><r><t>Sheet1</t></r><r><t>Can</t></r>\
+             <r><t>Tel</t></r><r><t>05321234567</t></r><r><t>10000000146</t></r>",
+        );
+        desk.write("real/a.xlsx", pack(&parts));
+        desk.mask();
+        desk.unmask();
+        let back = unpack(&desk.read("back/a.xlsx"));
+        let text = |part: &str| part.replace("</t></r><r><t>", "");
+        assert_eq!(
+            text(&back["xl/comments1.xml"]),
+            text(&parts["xl/comments1.xml"])
+        );
+    }
+}
+
+#[test]
 fn an_agents_workbook_is_turned_back() {
     let desk = Desk::new(RULES);
     desk.write("real/a.xlsx", pack(&workbook()));
