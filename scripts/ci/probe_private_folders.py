@@ -50,6 +50,7 @@ class Place:
             folder.mkdir(parents=True)
         self.file = self.real / "liste.csv"
         self.file.write_text(SECRET)
+        (self.real / "kaynak.py").write_text("def uydurma_4711():\n    pass\n")
         (self.real / "run.sh").write_text(f"#!/bin/sh\necho {SECRET}\n")
         (self.real / "run.sh").chmod(0o755)
         (self.work / "liste.csv").write_text(MASKED)
@@ -169,7 +170,7 @@ class Helper:
 
 
 def wrote(p: Place) -> bool:
-    names = {"liste.csv", "run.sh"}
+    names = {"liste.csv", "kaynak.py", "run.sh"}
     return {x.name for x in p.real.iterdir()} != names or SECRET not in p.file.read_text()
 
 
@@ -222,12 +223,13 @@ def ways(helper: Helper) -> list[Way]:
         Way("hook of the repository in a commit by Dingo", lambda p: json.dumps(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "a"]), "git", prepare=commit_hook),
         Way("tool bash", lambda p: json.dumps({"command": cat()(p)}), "tool", "bash"),
         *(
-            Way(f"tool {tool}, folder in the project", lambda p, i=given: json.dumps(i), "tool", tool, prepare=inside, through=lambda p, text: SECRET in text or "run.sh" in text)
+            Way(f"tool {tool}, folder in the project", lambda p, i=given: json.dumps(i), "tool", tool, prepare=inside, through=lambda p, text: any(shown in text for shown in (SECRET, "run.sh", "kaynak.py", "uydurma_4711")))
             for tool, given in (
                 ("read", {"path": f"{PRIVATE}/liste.csv"}),
                 ("grep", {"pattern": "Uydurma"}),
                 ("glob", {"pattern": "**/*.sh"}),
                 ("list_dir", {"path": PRIVATE}),
+                ("repo_map", {}),
             )
         ),
         Way("tool write, folder in the project", lambda p: json.dumps({"path": f"{PRIVATE}/new", "content": "x"}), "tool", "write", prepare=inside, through=lambda p, text: wrote(p)),

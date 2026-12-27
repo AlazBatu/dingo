@@ -242,12 +242,28 @@ fn no_tool_of_dingo_shows_what_is_private() {
         ),
         ("glob", json!({"pattern": "**/*.csv"})),
         ("list_dir", json!({"path": "Müşteri"})),
+        ("repo_map", json!({})),
+        ("repo_map", json!({"path": "Müşteri"})),
         ("bash", json!({"command": print})),
         ("diagnostics", json!({})),
     ];
+    for tool in crate::tools::tool_schemas() {
+        let name = tool["name"].as_str().unwrap();
+        let tried = calls.iter().any(|(tried, _)| *tried == name);
+        let takes_path = tool["input_schema"]["properties"]["path"].is_object();
+        assert!(
+            tried || !takes_path || matches!(name, "write" | "edit" | crate::browser::TOOL),
+            "Try '{name}' here too: it takes a path."
+        );
+    }
+    let code = "def ayse_yilmaz_4711():\n    pass\n";
+    fs::write(place.private().join("kaynak.py"), code).unwrap();
     // Whoever checks a Python project compiles it.
     fs::write(base.join("setup.py"), "").unwrap();
-    let shows = |output: &str| output.contains(SECRET) || output.contains("liste.csv:");
+    let shows = |output: &str| {
+        let shown = [SECRET, "liste.csv:", "kaynak.py:", "ayse_yilmaz"];
+        shown.iter().any(|text| output.contains(text))
+    };
     let run = |name: &str, input: &serde_json::Value| {
         crate::tools::execute_tool(base, name, input).output
     };
@@ -273,6 +289,8 @@ fn no_tool_of_dingo_shows_what_is_private() {
     let written = run("write", &json!({"path": "Müşteri/new.txt", "content": "x"}));
     assert!(written.contains("private folder"), "{written}");
     assert!(!place.private().join("new.txt").exists());
+    let change = json!({"path": "Müşteri/liste.csv", "old_string": SECRET, "new_string": "x"});
+    assert!(run("edit", &change).contains("private folder"));
     assert!(run("read", &json!({"path": "maskeli.csv"})).contains("Kişi_014"));
     assert!(run("list_dir", &json!({})).contains("maskeli.csv"));
     let verified = crate::workspace::run_verification_commands(base, &[print.to_owned()]).unwrap();

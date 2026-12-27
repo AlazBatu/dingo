@@ -3,6 +3,7 @@
 //! falling back to per-language regular expressions for other languages.
 
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -218,7 +219,15 @@ fn regexes_for(lang: Lang) -> &'static [Regex] {
 }
 
 fn extract_symbols(path: &Path, lang: Lang) -> Vec<(usize, String)> {
-    let Ok(bytes) = fs::read(path) else {
+    let read = || {
+        let mut file = fs::File::open(path)?;
+        let private = crate::sandbox::global_sandbox().private;
+        private.check_open(&file)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        std::io::Result::Ok(bytes)
+    };
+    let Ok(bytes) = read() else {
         return Vec::new();
     };
     if bytes.iter().take(4096).any(|&b| b == 0) {
@@ -277,6 +286,8 @@ pub fn build_repo_map(root: &Path, max_bytes: usize) -> String {
         .require_git(false)
         .follow_links(false)
         .sort_by_file_path(|a, b| a.cmp(b));
+    let private = crate::sandbox::global_sandbox().private;
+    builder.filter_entry(move |entry| !private.holds(entry.path()));
 
     let mut per_file: Vec<(String, Vec<(usize, String)>)> = Vec::new();
 
