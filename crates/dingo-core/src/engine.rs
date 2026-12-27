@@ -1359,6 +1359,8 @@ impl<'a> RunContext<'a> {
                     },
                 );
                 if let Some(aside) = aside.as_deref_mut() {
+                    // The last thing the CLI took may be a message, with no event after it.
+                    aside.look_for_the_user(store, run_id);
                     aside.end_line().into_iter().for_each(&mut take);
                 }
 
@@ -1442,6 +1444,15 @@ impl<'a> RunContext<'a> {
                 if aside.as_ref().is_some_and(|aside| !aside.is_open()) && !self.is_cancelled() {
                     return Ok(AgentPhaseResult::default());
                 }
+                let err = match err {
+                    // The user has written, and stopped nothing.
+                    AdapterError::Cancelled if aside.is_some() && !self.is_cancelled() => {
+                        AdapterError::ExecutionFailed(
+                            "the agent stopped before it answered the last message".to_owned(),
+                        )
+                    }
+                    err => err,
+                };
                 let cancelled = matches!(err, AdapterError::Cancelled) || self.is_cancelled();
                 if cancelled {
                     return Ok(AgentPhaseResult {
@@ -1777,11 +1788,15 @@ impl Aside {
         self.open.load(Ordering::Relaxed)
     }
 
-    /// What the chat gets of `event`. What the question costs always counts.
-    fn pass(&mut self, event: AgentEvent, store: &SqliteStore, run_id: &str) -> Vec<AgentEvent> {
+    fn look_for_the_user(&self, store: &SqliteStore, run_id: &str) {
         if store.user_wrote_after(run_id, self.after_seq) {
             self.open.store(true, Ordering::Relaxed);
         }
+    }
+
+    /// What the chat gets of `event`. What the question costs always counts.
+    fn pass(&mut self, event: AgentEvent, store: &SqliteStore, run_id: &str) -> Vec<AgentEvent> {
+        self.look_for_the_user(store, run_id);
         if let AgentEvent::TextDelta { text } = event {
             return self.hear(&text).into_iter().collect();
         }
@@ -9686,6 +9701,26 @@ EOF
                 }
                 assert_eq!(listed, [decided], "{case}");
             }
+        }
+    }
+
+    #[test]
+    fn a_message_is_not_lost_when_the_agent_ends_without_a_word() {
+        let ends: [fn() -> AdapterError; 2] = [
+            || AdapterError::ExecutionFailed("Codex turn failed".to_owned()),
+            // A CLI says so of a turn that it broke off itself. The user stopped nothing.
+            || AdapterError::Cancelled,
+        ];
+        for end in ends {
+            let (run, events, _) = answer_the_question(|user_writes, _| {
+                user_writes();
+                Err(end())
+            });
+            assert_eq!(run.status, RunStatus::Failed, "{events}");
+            assert!(run.error.is_some() && events.contains("Failed"), "{events}");
+            // Without a message nobody has to know.
+            let (run, _, _) = answer_the_question(|_, _| Err(end()));
+            assert_eq!((run.status, run.error), (RunStatus::Completed, None));
         }
     }
 
