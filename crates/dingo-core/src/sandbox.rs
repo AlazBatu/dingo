@@ -789,6 +789,7 @@ fn rights_rules(roots: &[PathBuf], home: Option<&Path>) -> String {
             rules += &deny(&home, &format!("/{names}{optional}"));
         }
         rules += &deny(&home, r"/\.dingo(/.*)?");
+        rules += &deny(&home, r"/(\.gitconfig|\.config/git/config)");
     }
     rules
 }
@@ -1402,7 +1403,9 @@ mod tests {
         ] {
             assert!(!denied(&rules, &real_root.join(file)), "{file}");
         }
-        assert!(denied(&rules, &real_home.join(".claude/settings.json")));
+        for file in [".claude/settings.json", ".gitconfig", ".config/git/config"] {
+            assert!(denied(&rules, &real_home.join(file)), "{file}");
+        }
         for file in [
             ".claude.json",
             ".claude/projects/x/session.jsonl",

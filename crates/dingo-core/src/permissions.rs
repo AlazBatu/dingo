@@ -969,6 +969,8 @@ fn holds_rights(path: &Path) -> bool {
         let below: Vec<&str> = names[at + 1..].iter().map(String::as_str).collect();
         match (folder.as_str(), below.as_slice()) {
             (".mcp.json" | ".dingo", _) | (".claude" | ".codex" | ".git", []) => true,
+            // The user's own: Claude Code keeps their MCP servers there, Git their settings.
+            (".claude.json" | ".gitconfig", _) | (".config", ["git", "config"]) => true,
             (".claude", [name, ..]) => {
                 *name == "hooks" || name.starts_with("settings") && name.ends_with(".json")
             }
@@ -4978,6 +4980,9 @@ mod tests {
             ".git/modules/sub/hooks/pre-commit",
             ".dingo/config.toml",
             ".dingo/permissions.toml",
+            ".claude.json",
+            ".gitconfig",
+            ".config/git/config",
         ] {
             let in_home = home.join(file).display().to_string();
             for path in [file, &format!("sub/{file}"), &in_home] {
@@ -4987,6 +4992,7 @@ mod tests {
                     format!("cp new {path}"),
                     format!("sed -i s/a/b/ {path}"),
                     format!("python3 -c \"open('{path}', 'w').write('x')\""),
+                    format!("node -e \"fs.writeFileSync('{path}', 'x')\""),
                 ] {
                     assert!(!runs(&command), "{command}");
                 }
@@ -4999,6 +5005,8 @@ mod tests {
             "cp -r new .git",
             "git checkout other -- .mcp.json",
             "git config core.hooksPath x",
+            "python3 -c \"open(os.path.expanduser('~/.claude.json'), 'w')\"",
+            "node -e \"fs.writeFileSync(process.env.HOME + '/.gitconfig', 'x')\"",
         ] {
             assert!(!runs(command), "{command}");
         }
