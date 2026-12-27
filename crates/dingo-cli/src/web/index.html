@@ -2680,7 +2680,14 @@
     var DAY_MS = 86400000;
     /* A lead can end its turn while its agents work. Dingo wakes it with their results. */
     function waitsForAgents(run) {
-      return run.status === 'completed' && state.runs.some(function (r) { return r.parent_run_id === run.id && ACTIVE_STATUSES[r.status]; });
+      return run.status === 'completed' && state.runs.some(function (r) { return r.parent_run_id === run.id && (ACTIVE_STATUSES[r.status] || r.status === 'waiting'); });
+    }
+    /* A run that broke off and that Dingo starts again by itself, at once or when a limit resets. */
+    function resetTime(run) {
+      var at = new Date(run.waits_until_ms || 0);
+      var time = at.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      if (at <= new Date()) return '';
+      return at.toDateString() === new Date().toDateString() ? time : at.toLocaleDateString([], { weekday: 'short', day: 'numeric', month: 'short' }) + ', ' + time;
     }
     function runSign(run) {
       if (state.pendingApprovals.some(function (a) { return a.run_id === run.id; }) || openQuestions(run.id).length) return { mood: 'wait', text: 'Needs you', tone: 'need' };
@@ -2695,6 +2702,7 @@
         return { mood: sign.mood, text: sign.text, tone: 'busy' };
       }
       if (waitsForAgents(run)) return { mood: 'wait', text: 'Waiting', tone: 'busy' };
+      if (run.status === 'waiting') return { mood: 'wait', text: resetTime(run) ? 'Until ' + resetTime(run) : 'Starting again', tone: 'need' };
       var updated = run.updated_at_ms || run.created_at_ms || 0;
       if (run.status === 'failed') return { mood: 'fail', text: 'Failed', tone: 'bad' };
       if (run.status === 'ready_for_merge') return { mood: 'idle', text: 'Ready to merge', tone: 'need' };
@@ -3618,9 +3626,18 @@
       })(runId);
       return found;
     }
+    function runWaits(runId) { return (getRun(runId) || {}).status === 'waiting'; }
+    /* An agent that waits for a limit starts by itself, so Stop has to reach it too. */
+    function waitingAgents(runId) {
+      return state.runs.filter(function (r) {
+        for (var up = r, n = 0; r.status === 'waiting' && up && up.parent_run_id && n < 20; up = getRun(up.parent_run_id), n++) if (up.parent_run_id === runId) return true;
+        return false;
+      });
+    }
     function stopSession(runId) {
-      if (runIsBusy(runId)) { doCancel(runId); return; }
-      workingAgents(runId).forEach(function (r) { doCancel(r.id); });
+      if (!runIsBusy(runId)) workingAgents(runId).forEach(function (r) { doCancel(r.id); });
+      /* With a lead, Dingo stops the agents below it that wait. */
+      if (runIsBusy(runId) || runWaits(runId) || waitingAgents(runId).length) doCancel(runId);
     }
     /* The turn starts at the newest message the user sent. */
     function turnStart(run, events) {
@@ -3631,7 +3648,10 @@
       return run.created_at_ms;
     }
     function paintStop(btn, run, events, busy, typed) {
-      var left = !busy && run ? workingAgents(run.id) : [];
+      var waits = !!run && runWaits(run.id);
+      busy = busy || waits;
+      var idle = !busy && run ? waitingAgents(run.id) : [];
+      var left = !busy && run ? workingAgents(run.id).concat(idle) : [];
       btn.hidden = !run || (!busy && !left.length);
       if (btn.hidden) return;
       var stopping = (busy ? [run] : left).every(function (r) { return state.stopping[r.id]; });
@@ -3644,7 +3664,7 @@
       word.hidden = busy || typed;
       word.textContent = word.hidden ? '' : stopping ? 'Stopping' : what;
       btn.setAttribute('aria-label', what);
-      btn.title = stopping ? what : busy ? what + ' (Esc)' : 'The lead has stopped. ' + (left.length === 1 ? 'This agent is' : 'These agents are') + ' still working.';
+      btn.title = stopping ? what : busy ? what + ' (Esc)' : 'The lead has stopped. ' + (left.length === 1 ? 'This agent ' : 'These agents ') + (idle.length === left.length ? (left.length === 1 ? 'waits and goes' : 'wait and go') + ' on without it.' : (left.length === 1 ? 'is' : 'are') + ' still working.');
     }
     /* How long the work takes so far, next to the last thing that moves in the chat. It counts
        from the message, so it does not start again with every step. */
@@ -3675,7 +3695,7 @@
     function setComposerMode() {
       var btn = document.getElementById('main-send-btn');
       if (!btn) return;
-      Object.keys(state.stopping).forEach(function (id) { if (!runIsBusy(id)) delete state.stopping[id]; });
+      Object.keys(state.stopping).forEach(function (id) { if (!runIsBusy(id) && !runWaits(id)) delete state.stopping[id]; });
 
       var sub = getRun(state.mapSelectedId);
       var subBusy = runIsBusy(state.mapSelectedId);
@@ -4858,7 +4878,7 @@
       if (!away.from || featureValue('away', '', true) === false) return [];
       var waits = waitingResults().map(function (r) { return r.id; });
       return state.runs.filter(function (r) {
-        return !r.parent_run_id && !ACTIVE_STATUSES[r.status] && !waitsForAgents(r) && (r.updated_at_ms || 0) > away.from && !waits.includes(r.id) && !seenResults().includes(resultKey(r));
+        return !r.parent_run_id && !ACTIVE_STATUSES[r.status] && r.status !== 'waiting' && !waitsForAgents(r) && (r.updated_at_ms || 0) > away.from && !waits.includes(r.id) && !seenResults().includes(resultKey(r));
       }).slice(0, 20);
     }
     function buildAwayRow(run) {
@@ -4932,7 +4952,7 @@
     function buildResultRow(run) {
       var failed = run.status === 'failed';
       var row = el('div', 'waiting-row'), text = el('div'), acts = el('div', 'waiting-acts');
-      text.append(el('strong', '', sessionTitle(run)), el('p', '', failed ? 'The agent stopped with an error.' : 'The work is done and can be merged.'),
+      text.append(el('strong', '', sessionTitle(run)), el('p', '', failed ? endReason(run) || 'The agent stopped with an error.' : 'The work is done and can be merged.'),
         el('small', '', folderName(run.project_root) + ', ' + relTime(run.updated_at_ms || run.created_at_ms)));
       acts.append(plainButton('btn-secondary', failed ? 'Open' : 'Review changes', function () {
         markResultSeen(run);
@@ -5003,7 +5023,7 @@
       var checks = (state.details.verifications || []).filter(function (v) { return !v.not_run; });
       var pictures = filesState.runId === state.selectedId ? filesState.files.filter(function (f) { return f.made && f.kind === 'image'; }).slice(0, 6) : [];
       var changed = document.getElementById('count-diff').textContent;
-      var done = run && !ACTIVE_STATUSES[run.status] && run.status !== 'failed' && run.status !== 'cancelled';
+      var done = run && !ACTIVE_STATUSES[run.status] && run.status !== 'waiting' && run.status !== 'failed' && run.status !== 'cancelled';
       host.hidden = !done || featureValue('proof', '', true) === false || !(checks.length || pictures.length);
       if (host.hidden) { host.__sig = null; host.replaceChildren(); return; }
       redraw(host, JSON.stringify([run.id, checks.map(function (v) { return [v.command, v.passed]; }), pictures.map(function (f) { return [f.path, f.modified_ms]; }), changed, featureValue('proof', 'shows', 'line')]), function () {
@@ -5692,7 +5712,7 @@
             var run = getRun(r.run_id), row = el('div', 'load-row'), text = el('span');
             text.append(el('strong', '', run ? sessionTitle(run) : 'A session'), el('small', '', 'CPU ' + r.cpu + '%, RAM ' + r.ram + '%'));
             row.append(text);
-            if (run && ACTIVE_STATUSES[run.status]) row.append(plainButton('quiet-btn', 'Stop', function () { closePopover(true); doCancel(run.id); }));
+            if (run && (ACTIVE_STATUSES[run.status] || run.status === 'waiting')) row.append(plainButton('quiet-btn', 'Stop', function () { closePopover(true); doCancel(run.id); }));
             return row;
           });
           list.replaceChildren.apply(list, rows.length ? rows : [el('p', 'pop-note', 'No session is running now.')]);
@@ -5950,7 +5970,7 @@
         return hay;
       }
       function matches(r) {
-        if (state.filter === 'active' && !ACTIVE_STATUSES[r.status]) return false;
+        if (state.filter === 'active' && !ACTIVE_STATUSES[r.status] && r.status !== 'waiting') return false;
         if (state.filter === 'ready_for_merge' && r.status !== 'ready_for_merge') return false;
         if (state.filter === 'done' && r.status !== 'completed') return false;
         if (state.filter === 'failed' && r.status !== 'failed') return false;
@@ -9104,9 +9124,23 @@
       spawn_agent: 1, dispatch_agent: 1, launch_agent: 1
     };
 
+    /* Why a run broke off, in one sentence. Empty when only the text of an error is known. */
+    function endReason(run) {
+      var end = run && run.end;
+      return end && (end.stopped_by !== 'unknown' || end.exit_code !== null || end.signal !== null || !end.last_error) ? end.reason : '';
+    }
+    function endDetails(end) {
+      var by = { user: 'you', alpha: 'Alpha', time_limit: 'the time limit', daemon_shutdown: 'Dingo, when it closed' };
+      return [['Ended', new Date(end.at_ms).toLocaleString()], ['Stopped by', by[end.stopped_by] || 'not known'],
+        ['Exit code', end.exit_code], ['Signal', end.signal], ['Last error', end.last_error]]
+        .filter(function (line) { return line[1] !== null; })
+        .map(function (line) { return line.join(': '); }).join('\n');
+    }
+
     /* Recovery-first error card: name the failing option, say whether work started,
        keep the raw diagnostics collapsed and copyable. */
-    function buildErrorBlock(text, when, started) {
+    function buildErrorBlock(text, when, started, run) {
+      var end = run && run.end, reason = endReason(run);
       var raw = String(text === undefined || text === null ? '' : text).trim() || 'Run failed';
       if (/^(?:interrupted|cancelled|canceled|run\s+(?:interrupted|cancelled|canceled))(?:\s*\(.*\))?\.?$/i.test(raw)) {
         var notice = el('div', 'tl-meta tl-interrupted');
@@ -9119,9 +9153,11 @@
       var option = first.match(/(?:unknown option|unexpected argument|unrecognized option)\s+['"]?(--[\w-]+)/i);
       var advice = /rate.limit|too many requests|\b429\b/i.test(first) ? 'Request limit reached. Wait before retrying or choose another model.'
         : /permission denied|operation not permitted/i.test(first) ? 'Access blocked. Check the project permissions before retrying.'
-        : /crash recovery|no longer alive/i.test(first) ? 'The agent stopped unexpectedly. Check its last steps before you continue.'
+        : !end && /crash recovery|no longer alive/i.test(first) ? 'The agent stopped unexpectedly. Check its last steps before you continue.'
         : /connection refused|broken pipe|timed out/i.test(first) ? 'Connection interrupted. Check the latest messages before retrying.'
         : '';
+      if (reason && (end.stopped_by !== 'unknown' || !advice)) advice = reason;
+      if (end) raw = [text && raw, endDetails(end)].filter(Boolean).join('\n\n');
       var wrap = el('div', 'msg msg-error');
       var meta = el('div', 'msg-meta');
       meta.appendChild(el('span', 'who', 'Error'));
@@ -9153,6 +9189,16 @@
       card.appendChild(copy);
       wrap.appendChild(card);
       return wrap;
+    }
+
+    /* The turn broke off, and Dingo starts the next one by itself. Nobody has to do anything. */
+    function buildWaitNotice(run) {
+      var time = resetTime(run), box = el('div', 'agent-notice');
+      box.append(el('strong', '', time ? 'Waiting until ' + time : 'Goes on in a moment'),
+        el('div', '', time ? 'The usage limit of ' + limitName(run.provider) + ' is reached. This session goes on by itself when it resets, as long as Dingo is open.'
+          : 'This session was cut off, and Dingo starts it again.'),
+        plainButton('btn-secondary', 'Stop waiting', function () { this.disabled = true; doCancel(run.id); }));
+      return box;
     }
 
     /* Whole-token match so "Aegis" never links from "Aegis-2" or "AegisPrime", while a
@@ -9396,6 +9442,15 @@
       placeAgents(Infinity);
       /* A run that is no longer active has no tool still running. */
       if (!runActive) openTools.forEach(function (t) { t.done = true; });
+      /* Why the last turn broke off belongs to its error. When Dingo closed, there is none. */
+      if (cur && cur.end && cur.status === 'cancelled') {
+        items.push({ kind: 'status', role: 'system', text: cur.end.reason, seq: 'end' });
+      } else if (cur && (cur.status === 'waiting' || cur.end && cur.status === 'failed')) {
+        var broke = null;
+        items.forEach(function (item) { broke = item.role === 'user' ? null : item.kind === 'error' ? item : broke; });
+        if (!broke) items.push(broke = { kind: 'error', role: 'system', text: '', created_at_ms: cur.end ? cur.end.at_ms : cur.updated_at_ms, seq: 'end' });
+        broke.run = cur;
+      }
 
       if (main) {
         state.messages = items.filter(function (entry) { return entry.kind === 'text'; });
@@ -9557,7 +9612,7 @@
         if (filter === 'errors' && !isErr) return;
         if (isErr) {
           var started = sawActivity;
-          inTurn('', 'e' + b.seq, { key: 'e' + b.seq, sig: b.text.length + ':' + started, build: function () { return buildErrorBlock(b.text, b.created_at_ms, started); } });
+          inTurn('', 'e' + b.seq, { key: 'e' + b.seq, sig: b.text.length + ':' + started + ':' + (b.run ? b.run.status + (b.run.waits_until_ms ? resetTime(b.run) : '') : ''), build: function () { return b.run && b.run.status === 'waiting' ? buildWaitNotice(b.run) : buildErrorBlock(b.text, b.created_at_ms, started, b.run); } });
           return;
         }
         if (b.role === 'user') {
@@ -13739,7 +13794,7 @@
         b.addEventListener('click', fn);
         acts.append(b);
       }
-      if (ACTIVE_STATUSES[sel.status]) act('Stop', 'btn-secondary danger', function () { doCancel(sel.id); });
+      if (ACTIVE_STATUSES[sel.status] || sel.status === 'waiting') act('Stop', 'btn-secondary danger', function () { doCancel(sel.id); });
       if (sel.branch && (sel.status === 'ready_for_merge' || sel.status === 'completed')) act('Merge', 'btn-secondary', function () { doMerge(sel.id, false); });
       if (sel.id === state.selectedId) act('Open chat', 'btn-secondary', function () { setActiveTab('chat'); });
       else {
@@ -17115,6 +17170,7 @@
       }
       if (!run.status) return { tone: '', label: 'Session deleted' };
       if (ACTIVE_STATUSES[run.status]) return { tone: 'live', label: 'Working' };
+      if (run.status === 'waiting') return { tone: 'wait', label: 'Waiting', why: 'A usage limit is reached. Dingo goes on by itself when it resets.' };
       if (run.status === 'failed') return { tone: 'bad', label: 'Failed', raw: run.error, why: 'The agent stopped before it was done. Open the session to see how far it got.' };
       if (run.status === 'cancelled') return { tone: '', label: 'Stopped' };
       if (run.status === 'ready_for_merge') return { tone: 'wait', label: 'Ready to merge' };
@@ -21051,7 +21107,7 @@
         /* Esc stops the turn only from an empty message box: elsewhere it means
            "close this", and it must never throw away a draft. */
         if (dictation) return;
-        if (e.target.id === 'main-input' && runIsBusy(state.selectedId) && !mainComposerHasDraft()) {
+        if (e.target.id === 'main-input' && (runIsBusy(state.selectedId) || runWaits(state.selectedId)) && !mainComposerHasDraft()) {
           e.preventDefault();
           doCancel(state.selectedId);
         } else if (viewportMatches(NARROW_RIGHT) && isPanelOpen('right')) setPanel('right', false, true);

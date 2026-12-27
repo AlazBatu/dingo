@@ -41,6 +41,8 @@ pub(super) struct Turn {
     shown: HashSet<String>,
     /// How often Codex tried its service again in this turn.
     retries: usize,
+    /// When the subscription works again, while it is used up.
+    limit_resets_at: Option<i64>,
     /// Codex's own subagents by their threads, and what came of those that are done.
     subagents: VecDeque<(String, Option<(String, bool)>)>,
     /// The last thing that each of them said.
@@ -77,6 +79,7 @@ impl Turn {
             shown: HashSet::new(),
             answers: HashMap::new(),
             retries: 0,
+            limit_resets_at: None,
             subagents: VecDeque::new(),
             pieces: Pieces::default(),
             streamed: None,
@@ -481,6 +484,9 @@ impl Dialog for Turn {
                     cumulative: false,
                 });
             }
+            "account/rateLimits/updated" => {
+                self.limit_resets_at = super::limits::of_codex(&p["rateLimits"]);
+            }
             "turn/completed"
                 if same_thread
                     && self.turn.is_some()
@@ -493,11 +499,13 @@ impl Dialog for Turn {
                     }
                     Some("interrupted") => return Err(AdapterError::Cancelled),
                     _ => {
-                        return Err(failure(
-                            p["turn"]["error"]["message"]
-                                .as_str()
-                                .unwrap_or("Codex turn failed"),
-                        ))
+                        let error = &p["turn"]["error"];
+                        let message = error["message"].as_str().unwrap_or("Codex turn failed");
+                        let resets_at = self
+                            .limit_resets_at
+                            .filter(|_| error["codexErrorInfo"] == "usageLimitExceeded");
+                        return Err(super::limits::used_up(resets_at, message)
+                            .unwrap_or_else(|| failure(message)));
                     }
                 }
                 return Ok(true);

@@ -174,6 +174,39 @@ pub fn format_turn_time_context(now_ms: i64, run_started_ms: i64) -> String {
     )
 }
 
+/// The moment of a local wall-clock `(hour, minute)`, today or on `(year, month, day)`.
+pub(crate) fn local_time_ms(
+    day: Option<(i64, u32, u32)>,
+    (hour, minute): (u32, u32),
+) -> Option<i64> {
+    let source = current_time_source();
+    let now = source.now_ms();
+    let offset = i64::from(source.utc_offset_seconds(now));
+    let day = match day {
+        Some(day) => days_from_civil(day),
+        None => now.div_euclid(1000).checked_add(offset)?.div_euclid(86_400),
+    };
+    let local = day
+        .checked_mul(86_400)?
+        .checked_add(i64::from(hour * 3_600 + minute * 60))?;
+    // Another offset can hold on that day.
+    let guess = local.checked_sub(offset)?.checked_mul(1000)?;
+    let offset = i64::from(source.utc_offset_seconds(guess));
+    local.checked_sub(offset)?.checked_mul(1000)
+}
+
+/// The day count since the Unix epoch of a proleptic Gregorian `(year, month, day)`, the reverse
+/// of [`civil_from_days`].
+fn days_from_civil((year, month, day): (i64, u32, u32)) -> i64 {
+    let year = year.clamp(-1_000_000, 1_000_000) - i64::from(month <= 2);
+    let era = year.div_euclid(400);
+    let year_of_era = year.rem_euclid(400);
+    let month_prime = i64::from((month + 9) % 12);
+    let day_of_year = (153 * month_prime + 2) / 5 + i64::from(day) - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
 /// Converts a day count since the Unix epoch into a proleptic Gregorian `(year, month, day)`.
 ///
 /// Howard Hinnant's `civil_from_days` algorithm; no external date dependency.
@@ -296,6 +329,13 @@ mod tests {
             format_iso8601(1_796_627_553_000, 3 * 3_600),
             "2026-12-07T10:12:33+03:00"
         );
+    }
+
+    #[test]
+    fn a_date_and_its_day_count_belong_together() {
+        for days in [-719_468, -1, 0, 58, 59, 60, 11_016, 20_795, 47_540] {
+            assert_eq!(days_from_civil(civil_from_days(days)), days);
+        }
     }
 
     #[test]

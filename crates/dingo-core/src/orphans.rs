@@ -28,12 +28,19 @@ fn entry(pid: u32) -> String {
 /// Remembers this process as the daemon of the data directory. Returns the one before it. That
 /// one no longer serves anybody, even if it still takes a moment to end.
 pub(crate) fn replace_daemon(data_dir: &Path) -> Option<u32> {
-    let file = data_dir.join("daemon.pid");
-    let before = std::fs::read_to_string(&file)
-        .ok()
-        .and_then(|text| text.trim().parse().ok());
-    let _ = std::fs::write(&file, std::process::id().to_string());
+    let before = last_daemon(data_dir);
+    let _ = std::fs::write(pid_file(data_dir), std::process::id().to_string());
     before.filter(|pid| *pid != std::process::id())
+}
+
+fn pid_file(data_dir: &Path) -> PathBuf {
+    data_dir.join("daemon.pid")
+}
+
+/// The daemon that served the data directory last, which may still do so.
+pub(crate) fn last_daemon(data_dir: &Path) -> Option<u32> {
+    let text = std::fs::read_to_string(pid_file(data_dir)).ok()?;
+    text.trim().parse().ok()
 }
 
 /// Whether the Dingo that listed the process still runs, such as `dingo run` in a terminal.

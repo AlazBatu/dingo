@@ -355,6 +355,11 @@ impl Dialog for Turn {
                         emit(event);
                     }
                     if let Some(message) = failed {
+                        let resets_at = (self.parser.limit_resets_at)
+                            .filter(|_| super::limits::is_about_a_limit(&message));
+                        if let Some(limit) = super::limits::used_up(resets_at, &message) {
+                            return Err(limit);
+                        }
                         return Err(classify_cli_failure("claude", None, "", Some(&message)));
                     }
                     if self.ask.is_some() {
@@ -393,5 +398,45 @@ mod notice_tests {
             json!({"subtype":"model_refusal_fallback","original_model":"a","fallback_model":"b"});
         assert_eq!(text(refused), "a refused to answer, so b goes on.");
         assert_eq!(text(json!({"subtype":"init"})), "None");
+    }
+    #[test]
+    fn a_used_up_subscription_tells_when_it_works_again() {
+        let end = |info: Value, said: &str| {
+            let mut turn = Turn::new(PathBuf::from("/tmp"), Mode::Auto, None);
+            let lines = [
+                json!({"type":"rate_limit_event","rate_limit_info":info,"session_id":"s-1"}),
+                json!({"type":"result","subtype":"success","is_error":true,"result":said}),
+            ];
+            let mut end = Ok(false);
+            for line in lines {
+                end = turn.receive(&line.to_string(), &AtomicBool::new(false), &mut |_| {});
+            }
+            end.unwrap_err()
+        };
+        // 2099-01-05
+        let refused =
+            json!({"status":"rejected","resetsAt":4_071_306_000_i64,"rateLimitType":"five_hour"});
+        let limit = end(refused.clone(), "You've hit your session limit");
+        assert!(
+            matches!(limit, AdapterError::UsageLimit { resets_at_ms, .. } if resets_at_ms == 4_071_306_000_000),
+            "{limit:?}"
+        );
+        // The turn failed for another reason, or nobody knows how long to wait.
+        for other in [
+            end(refused, "the tool list is broken"),
+            end(
+                json!({"status":"rejected"}),
+                "You've hit your session limit",
+            ),
+            end(
+                json!({"status":"allowed_warning","resetsAt":4_071_306_000_i64}),
+                "You've hit your session limit",
+            ),
+        ] {
+            assert!(
+                !matches!(other, AdapterError::UsageLimit { .. }),
+                "{other:?}"
+            );
+        }
     }
 }

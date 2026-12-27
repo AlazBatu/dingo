@@ -2665,6 +2665,8 @@ pub(crate) fn format_run_inspection(run: &RunRecord) -> Value {
         "branch": run.branch_name,
         "summary": run.summary,
         "error": run.error,
+        "end": run.end.as_ref().map(|end| end.to_json()),
+        "waits_until": run.waits_until_ms.map(crate::clock::iso8601_at),
         "input_tokens": run.input_tokens,
         "output_tokens": run.output_tokens,
         "diff_stat": diff_stat,
@@ -3061,13 +3063,7 @@ fn tool_list_runs(input: &Value) -> Result<String, String> {
             }
             if let Some(ref want) = status_filter {
                 if want == "active" {
-                    return matches!(
-                        r.status,
-                        crate::engine::RunStatus::Queued
-                            | crate::engine::RunStatus::Running
-                            | crate::engine::RunStatus::Verifying
-                            | crate::engine::RunStatus::Reviewing
-                    );
+                    return r.status.is_unfinished();
                 }
                 return r.status.as_str().eq_ignore_ascii_case(want);
             }
@@ -3232,6 +3228,24 @@ fn tool_wait_subagent(input: &Value) -> Result<String, String> {
             }
             return serde_json::to_string_pretty(&format_run_inspection(&run))
                 .map_err(|e| e.to_string());
+        }
+
+        // A usage limit can last for hours, and each look costs the lead a request.
+        let left = i64::try_from(
+            deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis(),
+        );
+        let is_far = run.waits_until_ms.is_some_and(|until| {
+            until > crate::clock::now_ms().saturating_add(left.unwrap_or(i64::MAX))
+        });
+        if is_far {
+            return serde_json::to_string_pretty(&json!({
+                "waits": true,
+                "next": "It goes on by itself at `waits_until`. Do not wait for it and do not start its work again: end your turn, and you are told when it is done.",
+                "run": format_run_inspection(&run),
+            }))
+            .map_err(|e| e.to_string());
         }
 
         if Instant::now() >= deadline {
@@ -5838,6 +5852,8 @@ mod tests {
             session_id: None,
             compacted_context: None,
             context_used: None,
+            end: None,
+            waits_until_ms: None,
             created_at_ms: 1,
             updated_at_ms: 1,
             summary: None,
@@ -5869,6 +5885,8 @@ mod tests {
             session_id: None,
             compacted_context: None,
             context_used: None,
+            end: None,
+            waits_until_ms: None,
             created_at_ms: 2,
             updated_at_ms: 2,
             summary: None,
@@ -6567,6 +6585,8 @@ post_edit = ["touch post-edit-ran; echo HOOK_RAN:{file}"]
             session_id: None,
             compacted_context: None,
             context_used: None,
+            end: None,
+            waits_until_ms: None,
             created_at_ms: 1,
             updated_at_ms: 1,
             summary: None,
@@ -6789,6 +6809,8 @@ post_edit = ["touch post-edit-ran; echo HOOK_RAN:{file}"]
             name: Some("Atlas".to_owned()),
             compacted_context: None,
             context_used: None,
+            end: None,
+            waits_until_ms: None,
             input_tokens: 0,
             output_tokens: 0,
             cache_read_tokens: 0,

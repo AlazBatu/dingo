@@ -96,12 +96,17 @@ pub(crate) fn trigger_refresh(state: &mut AttachState, writer: &mut LocalStream)
     }
 }
 
+/// Whether the run, or a subagent of it, starts by itself later.
+fn waits(state: &AttachState, id: &str) -> bool {
+    let mut waiting = (state.all_runs.iter()).filter(|run| run.status == RunStatus::Waiting);
+    waiting.any(|run| run.id == id || run.parent_run_id.as_deref() == Some(id))
+}
+
 /// Stops the agent of the open session. Returns `false` when none runs.
 fn stop_turn(state: &mut AttachState, writer: &mut LocalStream) -> bool {
-    let Some(run_id) = state
-        .selected_run_id()
-        .filter(|id| !state.new_session_draft && state.active_run_ids.contains(id))
-    else {
+    let Some(run_id) = state.selected_run_id().filter(|id| {
+        !state.new_session_draft && (state.active_run_ids.contains(id) || waits(state, id))
+    }) else {
         return false;
     };
     if state.send_or_warn(writer, &ClientRequest::Cancel { run_id }) {

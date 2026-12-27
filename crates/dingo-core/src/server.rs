@@ -34,6 +34,7 @@ use crate::permissions::{
 };
 use crate::quota::{collect_quota_snapshot, QuotaSnapshot};
 use crate::skill_learning::run_due_idle_explore;
+use crate::store::ends::{StoppedBy, MAX_RESUMES};
 use crate::store::{
     now_ms, CheckpointRecord, MemoryEntry, MemoryKind, ResponseCapability, RunRecord,
     RuntimeRequestRecord, RuntimeRequestStatus, SqliteStore, StoreError, StoredEvent, TodoItem,
@@ -1286,6 +1287,7 @@ fn spawn_idle_learning(
 /// any due job directly through the daemon broker. Returns the number of dispatched jobs.
 fn run_scheduler_tick(data_dir: &Path, broker: &Arc<Mutex<Broker>>, now_secs: i64) -> usize {
     send_decisions(data_dir, broker);
+    resume_waiting_runs(data_dir, broker);
     wake_waiting_runs(data_dir, broker);
     let dispatched = SqliteStore::open(&data_dir.join("state.db"))
         .and_then(|db| {
@@ -1440,8 +1442,9 @@ fn serve_listener(
 
         let wake_data_dir = data_dir.clone();
         let wake_broker = Arc::clone(&broker);
-        thread::spawn(
-            move || match crate::inbox::list_wake_on_restart_runs(&wake_data_dir) {
+        thread::spawn(move || {
+            resume_waiting_runs(&wake_data_dir, &wake_broker);
+            match crate::inbox::list_wake_on_restart_runs(&wake_data_dir) {
                 Ok(runs) => {
                     for run_id in runs {
                         wake_or_warn(&wake_data_dir, &wake_broker, &run_id);
@@ -1450,8 +1453,8 @@ fn serve_listener(
                 Err(err) => {
                     eprintln!("dingo: failed to scan pending inbox wakes on startup: {err}")
                 }
-            },
-        );
+            }
+        });
     }
 
     loop {
@@ -2754,41 +2757,56 @@ fn is_wakeable_parent_status(status: RunStatus) -> bool {
 
 /// Prefix of the inbox message that tells a session it was cut off.
 const INTERRUPTED: &str = "interrupted-";
+/// The message that lets a waiting run go on.
+const RESUMED: &str = "resumed";
+/// What a session reads that was cut off.
+const GO_ON: &str = "You were cut off while you were working, and go on now. The last step may be done, half done or not started: look before you repeat anything that has an effect outside this workspace. Then go on with the task.";
 /// How the note about it starts in the chat.
 const INTERRUPTED_NOTE: &str = "[interrupted]";
 /// After this long the user has moved on, and a session that starts by itself surprises them.
 const RESUME_WITHIN_MS: i64 = 60 * 60 * 1000;
 
-/// Lets sessions go on that were working when Dingo stopped. Only what the user started: a
-/// lead decides about its subagents. A session that is cut off again before the user wrote
-/// anything stays as it is, since it may be what stops Dingo.
+/// Lets sessions go on that were working when Dingo stopped: what the user started, and the
+/// subagents. A session that is cut off again before the user wrote anything stays as it is, since
+/// it may be what stops Dingo. A subagent has [`MAX_RESUMES`] tries.
 fn resume_interrupted_runs(store: &SqliteStore, data_dir: &Path, now: i64) {
     let on = crate::features::Features::load(data_dir)
         .is_ok_and(|features| features.enabled(crate::features::RESUME, None));
-    let runs = store.list_runs(200).unwrap_or_default();
-    for run in runs {
+    if !on {
+        return;
+    }
+    let mut runs = store.list_runs(200).unwrap_or_default();
+    runs.retain(|run| {
         let cut_off = run.status == RunStatus::Failed
             && run.error.as_deref().is_some_and(|error| {
                 error.starts_with("crash recovery") || error == "interrupted by daemon restart"
-            });
-        let from_user = run.parent_run_id.is_none()
-            && matches!(run.trigger.as_deref(), None | Some("user" | "bot_chat"));
+            })
+            && !is_stopped(run);
         let recent = store
             .last_heartbeat(&run.id)
             .ok()
             .flatten()
             .is_some_and(|beat| now.saturating_sub(beat) < RESUME_WITHIN_MS);
-        if on && cut_off && recent {
-            // A lead that ended its turn to wait for this subagent would wait for good.
-            let waits = (run.parent_run_id.as_deref())
-                .and_then(|parent| store.get_run(parent).ok().flatten())
-                .is_some_and(|lead| is_wakeable_parent_status(lead.status));
-            if waits {
-                let _ =
-                    crate::parent_notify::notify_parent_of_child_terminal(store, data_dir, &run);
-            }
+        cut_off && recent
+    });
+    // A lead hears which of its subagents go on.
+    let (children, leads): (Vec<_>, Vec<_>) = runs
+        .into_iter()
+        .partition(|run| run.parent_run_id.is_some());
+    for run in children {
+        if resume_subagent(store, data_dir, &run, now) {
+            continue;
         }
-        if !(on && cut_off && from_user && recent) {
+        // A lead that ended its turn to wait for this subagent would wait for good.
+        let waits = (run.parent_run_id.as_deref())
+            .and_then(|parent| store.get_run(parent).ok().flatten())
+            .is_some_and(|lead| is_wakeable_parent_status(lead.status));
+        if waits {
+            let _ = crate::parent_notify::notify_parent_of_child_terminal(store, data_dir, &run);
+        }
+    }
+    for run in leads {
+        if !matches!(run.trigger.as_deref(), None | Some("user" | "bot_chat")) {
             continue;
         }
         let events = store.list_events(&run.id).unwrap_or_default();
@@ -2803,26 +2821,28 @@ fn resume_interrupted_runs(store: &SqliteStore, data_dir: &Path, now: i64) {
         if { since_user }.any(|text| text.starts_with(INTERRUPTED_NOTE)) {
             continue;
         }
-        let children: Vec<String> = store
-            .list_children(&run.id)
-            .unwrap_or_default()
-            .iter()
-            .filter(|child| {
-                child.status == RunStatus::Failed && child.updated_at_ms >= run.updated_at_ms - 5000
-            })
-            .map(|child| {
-                format!(
-                    "{} ({})",
-                    child.display_name(),
-                    &child.id[..8.min(child.id.len())]
-                )
-            })
-            .collect();
-        let mut body = "Dingo stopped while you were working, and runs again now. The last step may be done, half done or not started: look before you repeat anything that has an effect outside this workspace. Then go on with the task.".to_owned();
-        if !children.is_empty() {
+        let children = store.list_children(&run.id).unwrap_or_default();
+        let names = |picked: &dyn Fn(&RunRecord) -> bool| {
+            let picked = children.iter().filter(|child| picked(child));
+            let names = picked.map(|child| {
+                let id: String = child.id.chars().take(8).collect();
+                format!("{} ({id})", child.display_name())
+            });
+            names.collect::<Vec<_>>().join(", ")
+        };
+        let ended = names(&|child| {
+            child.status == RunStatus::Failed && child.updated_at_ms >= run.updated_at_ms - 5000
+        });
+        let going_on = names(&|child| child.status == RunStatus::Waiting);
+        let mut body = GO_ON.to_owned();
+        if !going_on.is_empty() {
             body.push_str(&format!(
-                " These subagents stopped too and do not go on by themselves: {}.",
-                children.join(", ")
+                " These subagents go on by themselves, in their own sessions. Do not start their work again, and wait for their results: {going_on}."
+            ));
+        }
+        if !ended.is_empty() {
+            body.push_str(&format!(
+                " These subagents stopped too and do not go on by themselves: {ended}."
             ));
         }
         let queued = crate::inbox::enqueue_message(
@@ -2834,15 +2854,145 @@ fn resume_interrupted_runs(store: &SqliteStore, data_dir: &Path, now: i64) {
             true,
             now,
         );
-        if queued.is_err() {
+        if queued.is_ok() {
+            note_interruption(store, &run.id);
+        }
+    }
+}
+
+fn note_interruption(store: &SqliteStore, run_id: &str) {
+    if let Ok(seq) = store.next_event_seq(run_id) {
+        let text = format!(
+            "{INTERRUPTED_NOTE} Dingo stopped while this session was working. It goes on now."
+        );
+        let _ = store.append_event(run_id, seq, "system", &AgentEvent::TextDelta { text });
+    }
+}
+
+/// Whether the user or Alpha ended this work.
+fn is_stopped(run: &RunRecord) -> bool {
+    run.status == RunStatus::Cancelled
+        || (run.end.as_ref()).is_some_and(|end| end.stopped_by.is_a_decision())
+}
+
+/// Lets a subagent that was cut off go on in its own session and folder. `false` when it does not,
+/// and nobody has told its lead why.
+fn resume_subagent(store: &SqliteStore, data_dir: &Path, run: &RunRecord, now: i64) -> bool {
+    let (led_by_daemon, resumes) = store.resumes(&run.id).unwrap_or_default();
+    // A goal or a workflow leads its own steps, and ended with Dingo.
+    if !led_by_daemon {
+        return false;
+    }
+    if store.lead_is_stopped(&run.id).unwrap_or(true) {
+        return false;
+    }
+    let folder = store.last_exec_dir(&run.id).ok().flatten();
+    let why_not = if resumes >= MAX_RESUMES {
+        format!("Dingo stopped again each of the {resumes} times that it went on by itself")
+    } else if !folder.is_some_and(|folder| folder.is_dir()) {
+        "the folder it worked in is gone".to_owned()
+    } else if store.wait_until(&run.id, now, None).unwrap_or(false) {
+        note_interruption(store, &run.id);
+        return true;
+    } else {
+        return false;
+    };
+    let why = format!("Dingo stopped while this subagent was working. It does not go on: {why_not}. Look at what it has done before you give the task to another one.");
+    end_waiting(store, data_dir, &run.id, &why);
+    true
+}
+
+/// Ends a run that cannot go on by itself, and tells its lead why.
+fn end_waiting(store: &SqliteStore, data_dir: &Path, run_id: &str, why: &str) {
+    // The user can stop it at the same moment.
+    let run = store.get_run(run_id).ok().flatten();
+    if run.map_or(true, |run| run.status == RunStatus::Cancelled) {
+        return;
+    }
+    let ended = store.update_run_status(run_id, RunStatus::Failed, None, Some(why));
+    if let Err(err) = ended {
+        eprintln!("dingo: run {run_id} cannot go on, and could not be marked: {err}");
+        return;
+    }
+    if let Err(err) = crate::parent_notify::notify_parent_for_run(store, data_dir, run_id) {
+        eprintln!("dingo: failed to notify parent of failed run {run_id}: {err}");
+    }
+}
+
+/// What a run reads when it goes on by itself.
+fn resume_message(store: &SqliteStore, run: &RunRecord) -> String {
+    let mut body = GO_ON.to_owned();
+    let knows_nothing = run.session_id.is_none() && run.compacted_context.is_none();
+    if knows_nothing {
+        body.push_str(&format!("\n\nThe task:\n{}", run.prompt));
+    }
+    // A service that refused the last message may not have kept it.
+    if knows_nothing || run.error.is_some() {
+        let events = store.list_events(&run.id).unwrap_or_default();
+        let last = events.iter().rev().find_map(|event| match &event.event {
+            AgentEvent::TextDelta { text } if event.role == "user" => Some(text),
+            _ => None,
+        });
+        if let Some(text) = last {
+            body.push_str(&format!("\n\nThe last message of the user:\n{text}"));
+        }
+    }
+    body
+}
+
+/// Starts the runs whose time to go on has come. A run stays in the database as waiting until its
+/// turn begins, so neither a full daemon nor a restart loses it.
+fn resume_waiting_runs_with<F>(
+    data_dir: &Path,
+    broker: &Arc<Mutex<Broker>>,
+    now: i64,
+    spawn_follow: F,
+) -> Result<(), String>
+where
+    F: Fn(&str) -> Result<(), String>,
+{
+    let store = SqliteStore::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
+    for run in store.runs_to_resume(now).map_err(|e| e.to_string())? {
+        let is_active = broker
+            .lock()
+            .map_or(true, |b| b.active_ids().contains(&run.id));
+        if is_active {
             continue;
         }
-        if let Ok(seq) = store.next_event_seq(&run.id) {
-            let text = format!(
-                "{INTERRUPTED_NOTE} Dingo stopped while this session was working. It goes on now."
-            );
-            let _ = store.append_event(&run.id, seq, "system", &AgentEvent::TextDelta { text });
+        if store.lead_is_stopped(&run.id).map_err(|e| e.to_string())? {
+            store
+                .stop_waiting(&run.id, StoppedBy::User)
+                .map_err(|e| e.to_string())?;
+            continue;
         }
+        crate::inbox::enqueue_message(
+            data_dir,
+            &run.id,
+            RESUMED,
+            crate::inbox::DeliveryLane::Steer,
+            &resume_message(&store, &run),
+            false,
+            now,
+        )
+        .map_err(|e| e.to_string())?;
+        match spawn_follow(&run.id) {
+            Ok(()) => {}
+            Err(err) if err.contains("already active") || err.contains("at capacity") => {}
+            Err(err) => {
+                end_waiting(&store, data_dir, &run.id, &err);
+                if let Some(parent) = &run.parent_run_id {
+                    wake_or_warn(data_dir, broker, parent);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn resume_waiting_runs(data_dir: &Path, broker: &Arc<Mutex<Broker>>) {
+    let start = |run_id: &str| spawn_follow_run(data_dir, broker, run_id, String::new(), false);
+    if let Err(err) = resume_waiting_runs_with(data_dir, broker, crate::clock::now_ms(), start) {
+        eprintln!("dingo: waiting runs could not go on: {err}");
     }
 }
 
@@ -4355,6 +4505,11 @@ fn spawn_follow_run(
                     });
                 }
                 let _ = crate::inbox::disarm_wake_on_restart(&thread_data_dir, &run_id);
+                // Its turn did not begin, and the next one would not either.
+                let waits = thread_store.get_run(&run_id).ok().flatten();
+                if waits.is_some_and(|run| run.status == RunStatus::Waiting) {
+                    end_waiting(&thread_store, &thread_data_dir, &run_id, &err.to_string());
+                }
                 notify_parent_after_error(&thread_data_dir, &run_id);
                 let parent_id = run_parent_id(&thread_data_dir, &run_id, None);
                 wake_after_run_finished(
@@ -4992,10 +5147,79 @@ fn execute_compact(
     Ok(())
 }
 
+/// Stops a run that waits to go on by itself. `false` when it does not wait.
+fn stop_waiting_run(
+    data_dir: &Path,
+    broker: &Arc<Mutex<Broker>>,
+    run_id: &str,
+    wakes_lead: bool,
+) -> Result<bool, String> {
+    let store = SqliteStore::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
+    let stopped = store
+        .stop_waiting(run_id, StoppedBy::User)
+        .map_err(|e| e.to_string())?;
+    if !stopped {
+        return Ok(false);
+    }
+    notify_parent_after_error(data_dir, run_id);
+    if let Some(parent) = run_parent_id(data_dir, run_id, None).filter(|_| wakes_lead) {
+        wake_or_warn(data_dir, broker, &parent);
+    }
+    let snapshot = build_snapshot(data_dir, 200, broker);
+    if let Ok(mut b) = broker.lock() {
+        b.broadcast(&ServerMessage::Cancelled {
+            run_id: run_id.to_owned(),
+        });
+        b.broadcast(&snapshot);
+    }
+    Ok(true)
+}
+
+/// Stops the subagents below a run that wait, since they would start again after the user has
+/// stopped their lead. Those at work are runs of their own and go on.
+fn stop_waiting_below(
+    data_dir: &Path,
+    broker: &Arc<Mutex<Broker>>,
+    run_id: &str,
+) -> Result<bool, String> {
+    let store = SqliteStore::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
+    let waiting = store.waiting_below(run_id).map_err(|e| e.to_string())?;
+    for id in &waiting {
+        // It can have started or ended since the look.
+        if let Err(err) = stop_one_run(data_dir, broker, id, false) {
+            eprintln!("dingo: waiting run {id} was not stopped: {err}");
+        }
+    }
+    if !waiting.is_empty() {
+        // The news about them would let the lead go on, and start the work again.
+        let _ = crate::inbox::disarm_wake_on_restart(data_dir, run_id);
+    }
+    Ok(!waiting.is_empty())
+}
+
+/// Stops a run, and with it the subagents that wait.
 fn execute_cancel(
     data_dir: &Path,
     broker: &Arc<Mutex<Broker>>,
     run_id: &str,
+) -> Result<(), String> {
+    let id = SqliteStore::open(&data_dir.join("state.db"))
+        .ok()
+        .and_then(|store| store.find_run_by_prefix(run_id).ok().flatten())
+        .map_or_else(|| run_id.to_owned(), |run| run.id);
+    // The lead first: from then on no subagent of it begins to wait.
+    let stopped = stop_one_run(data_dir, broker, run_id, true);
+    if stop_waiting_below(data_dir, broker, &id)? {
+        return Ok(());
+    }
+    stopped
+}
+
+fn stop_one_run(
+    data_dir: &Path,
+    broker: &Arc<Mutex<Broker>>,
+    run_id: &str,
+    wakes_lead: bool,
 ) -> Result<(), String> {
     // Resolve any SQLite prefix lookup BEFORE taking the broker mutex so we never
     // hold the broker lock across blocking database I/O.
@@ -5003,6 +5227,11 @@ fn execute_cancel(
         .ok()
         .and_then(|s| s.find_run_by_prefix(run_id).ok().flatten())
         .map(|r| r.id);
+    // First, or it could start between the two looks. A turn that begins now has its flag below.
+    let waited = match db_resolved.as_deref() {
+        Some(id) => stop_waiting_run(data_dir, broker, id, wakes_lead)?,
+        None => false,
+    };
     // Between two messages there is no run to stop, only what the agent left running.
     let background = db_resolved
         .as_deref()
@@ -5043,7 +5272,7 @@ fn execute_cancel(
     };
 
     let Some(resolved_id) = resolved else {
-        if background {
+        if background || waited {
             return Ok(());
         }
         return Err(format!("run '{run_id}' is not active"));
@@ -5055,13 +5284,13 @@ fn execute_cancel(
         .cloned()
         .or_else(|| b.active_goals.get(&resolved_id).cloned())
         .or_else(|| b.active_workflows.get(&resolved_id).cloned());
-    if let Some(flag) = flag {
-        flag.store(true, Ordering::Relaxed);
-    }
     drop(b);
-    // Before anybody hears of it: they may close Dingo at once.
+    // Before the run or anybody else hears of it: they may close Dingo at once.
     if let Ok(store) = SqliteStore::open(&data_dir.join("state.db")) {
         let _ = store.note_cancel(&resolved_id);
+    }
+    if let Some(flag) = flag {
+        flag.store(true, Ordering::Relaxed);
     }
     if let Ok(mut b) = broker.lock() {
         b.broadcast(&ServerMessage::Cancelled {
@@ -5959,6 +6188,8 @@ mod tests {
                     session_id: None,
                     compacted_context: None,
                     context_used: None,
+                    end: None,
+                    waits_until_ms: None,
                     created_at_ms: 0,
                     updated_at_ms: 0,
                     summary: None,
@@ -6287,6 +6518,8 @@ mod tests {
             session_id: None,
             compacted_context: None,
             context_used: None,
+            end: None,
+            waits_until_ms: None,
             created_at_ms: 1,
             updated_at_ms: 1,
             summary: None,
@@ -6776,6 +7009,355 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// A lead and its subagent that were at work when Dingo went away.
+    fn cut_off_pair() -> (PathBuf, SqliteStore) {
+        let dir = std::env::temp_dir().join(format!("dingo-resume-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let store = SqliteStore::open(&dir.join("state.db")).unwrap();
+        for (id, parent) in [("lead", None), ("child", Some("lead"))] {
+            let mut run = sample_run(id, &dir);
+            run.status = RunStatus::Running;
+            run.parent_run_id = parent.map(str::to_owned);
+            run.trigger = Some(parent.map_or("user", |_| "subagent").to_owned());
+            run.session_id = Some(format!("session-{id}"));
+            store.insert_run(&run).unwrap();
+            cut_off(&store, &dir, id);
+        }
+        (dir, store)
+    }
+
+    fn cut_off(store: &SqliteStore, dir: &Path, id: &str) {
+        store.note_turn(id, true).unwrap();
+        store.set_last_exec_dir(id, dir).unwrap();
+        store.touch_run_heartbeat(id).unwrap();
+    }
+
+    fn status_of(store: &SqliteStore, id: &str) -> RunStatus {
+        store.get_run(id).unwrap().unwrap().status
+    }
+
+    #[test]
+    fn a_subagent_that_was_cut_off_goes_on_by_itself_and_only_once() {
+        let (dir, store) = cut_off_pair();
+        store.recover_stale_runs(None).unwrap();
+        resume_interrupted_runs(&store, &dir, now_ms());
+        assert_eq!(status_of(&store, "child"), RunStatus::Waiting);
+        // The lead goes on too, and must not start the same work again.
+        let told = crate::inbox::load_inbox(&dir, "lead").unwrap().messages;
+        assert_eq!(told.len(), 1);
+        let told = &told[0].body;
+        assert!(told.contains("go on by themselves, in their own"), "{told}");
+        assert!(!told.contains("stopped too"), "{told}");
+
+        // Another start of Dingo before it could go on is no second try.
+        store.recover_stale_runs(None).unwrap();
+        resume_interrupted_runs(&store, &dir, now_ms());
+        assert_eq!(store.resumes("child").unwrap(), (true, 1));
+
+        let broker = Arc::new(Mutex::new(Broker::new()));
+        let started = std::cell::RefCell::new(Vec::new());
+        let start = |id: &str| {
+            started.borrow_mut().push(id.to_owned());
+            broker.lock().unwrap().active_runs.insert(id.to_owned());
+            Ok(())
+        };
+        let later = now_ms() + 1;
+        resume_waiting_runs_with(&dir, &broker, later, start).unwrap();
+        resume_waiting_runs_with(&dir, &broker, later, start).unwrap();
+        assert_eq!(*started.borrow(), ["child"], "the work starts once");
+        let heard = crate::inbox::drain_steer_messages(&dir, "child").unwrap();
+        assert_eq!(heard.len(), 1);
+        assert!(heard[0].body.contains("look before you repeat"));
+        assert!(!heard[0].body.contains("The task:"), "its session knows it");
+        let child = store.get_run("child").unwrap().unwrap();
+        assert_eq!(child.session_id.as_deref(), Some("session-child"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_full_daemon_keeps_a_waiting_run_and_a_broken_one_tells_the_lead() {
+        let (dir, store) = cut_off_pair();
+        store.recover_stale_runs(None).unwrap();
+        resume_interrupted_runs(&store, &dir, now_ms());
+        crate::inbox::drain_steer_messages(&dir, "lead").unwrap();
+        let broker = Arc::new(Mutex::new(Broker::new()));
+        let later = now_ms() + 1;
+        let full = |_: &str| Err("daemon at capacity (4/4)".to_owned());
+        resume_waiting_runs_with(&dir, &broker, later, full).unwrap();
+        resume_waiting_runs_with(&dir, &broker, later, full).unwrap();
+        assert_eq!(status_of(&store, "child"), RunStatus::Waiting);
+        let messages = crate::inbox::load_inbox(&dir, "child").unwrap().messages;
+        assert_eq!(messages.len(), 1);
+
+        let broken = |_: &str| Err("the settings cannot be read".to_owned());
+        resume_waiting_runs_with(&dir, &broker, later, broken).unwrap();
+        assert_eq!(status_of(&store, "child"), RunStatus::Failed);
+        let told = crate::inbox::load_inbox(&dir, "lead").unwrap().messages;
+        assert!(told[0].body.contains("settings cannot be read"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_subagent_that_keeps_being_cut_off_ends_and_its_lead_hears_why() {
+        let (dir, store) = cut_off_pair();
+        let messages = || crate::inbox::load_inbox(&dir, "lead").unwrap().messages;
+        for _ in 0..MAX_RESUMES {
+            store.recover_stale_runs(None).unwrap();
+            resume_interrupted_runs(&store, &dir, now_ms());
+            assert_eq!(status_of(&store, "child"), RunStatus::Waiting);
+            store
+                .transition_run_status("child", RunStatus::Running, None, None)
+                .unwrap();
+            cut_off(&store, &dir, "child");
+        }
+        crate::inbox::drain_steer_messages(&dir, "lead").unwrap();
+        store.recover_stale_runs(None).unwrap();
+        resume_interrupted_runs(&store, &dir, now_ms());
+        assert_eq!(status_of(&store, "child"), RunStatus::Failed);
+        assert_eq!(messages().len(), 1);
+        assert!(messages()[0].body.contains("each of the 3 times"));
+        resume_interrupted_runs(&store, &dir, now_ms());
+        assert_eq!(messages().len(), 1, "it hears it once");
+
+        // Work that came to its end gives a run its tries back.
+        for status in [
+            RunStatus::Running,
+            RunStatus::Verifying,
+            RunStatus::Completed,
+        ] {
+            store
+                .transition_run_status("child", status, None, None)
+                .unwrap();
+        }
+        assert_eq!(store.resumes("child").unwrap(), (true, 0));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn what_somebody_stopped_never_goes_on() {
+        type Stop = fn(&SqliteStore, &Path);
+        let stops: [(&str, Stop); 6] = [
+            ("the user stopped it", |store, _| {
+                store.note_cancel("child").unwrap()
+            }),
+            ("Alpha stopped it", |store, _| {
+                store.note_stopped_by("child", StoppedBy::Alpha).unwrap()
+            }),
+            ("the user stopped its lead", |store, _| {
+                store.note_cancel("lead").unwrap()
+            }),
+            ("a workflow led it", |store, _| {
+                store.note_turn("child", false).unwrap()
+            }),
+            ("its lead is gone", |store, _| {
+                store.delete_run_rows("lead").unwrap();
+            }),
+            ("its folder is gone", |store, dir| {
+                store.set_last_exec_dir("child", &dir.join("no")).unwrap()
+            }),
+        ];
+        for (why, stop) in stops {
+            let (dir, store) = cut_off_pair();
+            stop(&store, &dir);
+            store.recover_stale_runs(None).unwrap();
+            resume_interrupted_runs(&store, &dir, now_ms());
+            assert_eq!(status_of(&store, "child"), RunStatus::Failed, "{why}");
+            assert!(store.runs_to_resume(i64::MAX).unwrap().is_empty(), "{why}");
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_used_up_subscription_lets_a_session_go_on_when_it_resets() {
+        let (dir, store) = cut_off_pair();
+        let text = "and check the links".to_owned();
+        store
+            .append_event("lead", 1, "user", &AgentEvent::TextDelta { text })
+            .unwrap();
+        let reset = now_ms() + 3_600_000;
+        assert!(store.wait_until("lead", reset, Some("limit")).unwrap());
+        // The wait belongs to the database, so a new daemon finds it. What else the session gets
+        // in the meantime does not start it early.
+        store.recover_stale_runs(None).unwrap();
+        resume_interrupted_runs(&store, &dir, now_ms());
+        let broker = Arc::new(Mutex::new(Broker::new()));
+        let child = store.get_run("child").unwrap().unwrap();
+        assert_eq!(child.status, RunStatus::Waiting);
+        crate::inbox::enqueue_message(
+            &dir,
+            "lead",
+            "note",
+            crate::inbox::DeliveryLane::Steer,
+            "a subagent is done",
+            true,
+            1,
+        )
+        .unwrap();
+        let never = |_: &Path, _: &Arc<Mutex<Broker>>, _: &str, _: String, _: bool| {
+            panic!("the limit still holds")
+        };
+        assert!(!wake_run_with_pending_notices_with(&dir, &broker, "lead", never).unwrap());
+
+        let started = std::cell::RefCell::new(Vec::new());
+        let start = |id: &str| {
+            started.borrow_mut().push(id.to_owned());
+            Ok(())
+        };
+        resume_waiting_runs_with(&dir, &broker, reset - 1, start).unwrap();
+        assert!(!started.borrow().contains(&"lead".to_owned()));
+        started.borrow_mut().clear();
+        store.stop_waiting("child", StoppedBy::User).unwrap();
+        resume_waiting_runs_with(&dir, &broker, reset + 2 * 60_000, start).unwrap();
+        assert_eq!(*started.borrow(), ["lead"]);
+        let messages = crate::inbox::load_inbox(&dir, "lead").unwrap().messages;
+        assert!(messages.iter().any(|m| m.body.contains("check the links")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The files of the user are not the copy that the run worked in.
+    #[test]
+    fn a_waiting_run_never_goes_on_in_another_folder() {
+        for is_there in [false, true] {
+            let (dir, store) = cut_off_pair();
+            let copy = dir.join("copy");
+            if is_there {
+                fs::create_dir_all(&copy).unwrap();
+            }
+            // Its worktree is no longer on record, so the project would be the next best folder.
+            for id in ["lead", "child"] {
+                store.clear_worktree(id).unwrap();
+            }
+            store.set_last_exec_dir("child", &copy).unwrap();
+            assert!(store.wait_until("child", 1, Some("limit")).unwrap());
+            store
+                .update_run_status("lead", RunStatus::Completed, None, None)
+                .unwrap();
+            let broker = Arc::new(Mutex::new(Broker::new()));
+            // Its notice would start a turn of the lead.
+            broker.lock().unwrap().active_runs.insert("lead".into());
+            resume_waiting_runs(&dir, &broker);
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !status_of(&store, "child").is_terminal() {
+                assert!(Instant::now() < deadline, "{is_there}");
+                thread::sleep(Duration::from_millis(20));
+            }
+            let child = store.get_run("child").unwrap().unwrap();
+            assert_eq!(child.status, RunStatus::Failed);
+            let error = child.error.unwrap();
+            assert!(error.contains("folder"), "{error}");
+            assert_eq!(child.session_id.as_deref(), Some("session-child"));
+            let told = crate::inbox::load_inbox(&dir, "lead").unwrap().messages;
+            assert!(told.iter().any(|m| m.body.contains(&error)), "{told:?}");
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_session_is_not_merged_while_a_subagent_waits_in_its_copy() {
+        let (dir, store) = cut_off_pair();
+        let lead = store.get_run("lead").unwrap().unwrap();
+        let copy = lead.worktree_path.clone().unwrap();
+        let objection = || crate::diff_review::merge_objection(&dir, &lead);
+        store.set_last_exec_dir("child", &copy).unwrap();
+        assert_eq!(objection(), None);
+        assert!(store.wait_until("child", i64::MAX, Some("limit")).unwrap());
+        assert!(objection().unwrap().contains("waits"));
+        store.stop_waiting("child", StoppedBy::User).unwrap();
+        assert_eq!(objection(), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Every way to stop a lead whose subagent, and the subagent of that one, wait for a limit.
+    #[test]
+    fn stopping_a_lead_stops_the_subagents_that_wait() {
+        for lead_status in [RunStatus::Running, RunStatus::Waiting, RunStatus::Completed] {
+            let (dir, store) = cut_off_pair();
+            let mut below = sample_run("below", &dir);
+            below.status = RunStatus::Running;
+            below.parent_run_id = Some("child".to_owned());
+            store.insert_run(&below).unwrap();
+            cut_off(&store, &dir, "below");
+            let reset = now_ms() + 3_600_000;
+            assert!(store.wait_until("below", reset, Some("limit")).unwrap());
+            assert!(store.wait_until("child", reset, Some("limit")).unwrap());
+            let broker = Arc::new(Mutex::new(Broker::new()));
+            let flag = Arc::new(AtomicBool::new(false));
+            match lead_status {
+                RunStatus::Waiting => {
+                    assert!(store.wait_until("lead", reset, Some("limit")).unwrap());
+                }
+                RunStatus::Running => {
+                    let mut b = broker.lock().unwrap();
+                    b.active_cancels.insert("lead".into(), Arc::clone(&flag));
+                    b.active_runs.insert("lead".into());
+                }
+                _ => store
+                    .update_run_status("lead", RunStatus::Completed, None, None)
+                    .unwrap(),
+            }
+
+            execute_cancel(&dir, &broker, "lead").unwrap();
+            for id in ["child", "below"] {
+                let run = store.get_run(id).unwrap().unwrap();
+                assert_eq!(run.status, RunStatus::Cancelled, "{lead_status:?} {id}");
+                assert_eq!(run.end.unwrap().stopped_by, StoppedBy::User);
+            }
+            // The news about them starts no turn of a lead that the user has just stopped.
+            let woken = crate::inbox::list_wake_on_restart_runs(&dir).unwrap();
+            assert!(!woken.contains(&"lead".to_owned()), "{lead_status:?}");
+
+            // The user goes on with the lead. That brings none of them back.
+            store
+                .update_run_status("lead", RunStatus::Running, None, None)
+                .unwrap();
+            let never = |id: &str| panic!("{id} starts again");
+            resume_waiting_runs_with(&dir, &broker, i64::MAX, never).unwrap();
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_subagent_of_a_stopped_lead_neither_waits_nor_starts() {
+        let (dir, store) = cut_off_pair();
+        let reset = now_ms() + 3_600_000;
+        // The lead has not noticed yet that the user stopped it.
+        store.note_cancel("lead").unwrap();
+        assert!(!store.wait_until("child", reset, Some("limit")).unwrap());
+
+        // A run that waits already, whose lead was stopped where nobody looked for it.
+        store
+            .update_run_status("lead", RunStatus::Completed, None, None)
+            .unwrap();
+        assert!(store.wait_until("child", reset, Some("limit")).unwrap());
+        store
+            .update_run_status("lead", RunStatus::Cancelled, None, None)
+            .unwrap();
+        let broker = Arc::new(Mutex::new(Broker::new()));
+        let never = |id: &str| panic!("{id} starts again");
+        resume_waiting_runs_with(&dir, &broker, i64::MAX, never).unwrap();
+        assert_eq!(status_of(&store, "child"), RunStatus::Cancelled);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_waiting_run_can_be_stopped_and_stays_stopped() {
+        let (dir, store) = cut_off_pair();
+        store.recover_stale_runs(None).unwrap();
+        resume_interrupted_runs(&store, &dir, now_ms());
+        let broker = Arc::new(Mutex::new(Broker::new()));
+        execute_cancel(&dir, &broker, "child").unwrap();
+        let child = store.get_run("child").unwrap().unwrap();
+        assert_eq!(child.status, RunStatus::Cancelled);
+        assert_eq!(child.end.unwrap().stopped_by, StoppedBy::User);
+        assert_eq!(child.waits_until_ms, None);
+        assert!(store.runs_to_resume(i64::MAX).unwrap().is_empty());
+        assert!(execute_cancel(&dir, &broker, "child").is_err());
+        store.recover_stale_runs(None).unwrap();
+        resume_interrupted_runs(&store, &dir, now_ms());
+        assert_eq!(status_of(&store, "child"), RunStatus::Cancelled);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     fn sample_run(id: &str, project_root: &Path) -> RunRecord {
         RunRecord {
             routing: None,
@@ -6799,6 +7381,8 @@ mod tests {
             session_id: None,
             compacted_context: None,
             context_used: None,
+            end: None,
+            waits_until_ms: None,
             created_at_ms: 0,
             updated_at_ms: 0,
             summary: None,

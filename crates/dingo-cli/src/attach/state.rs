@@ -717,6 +717,12 @@ impl AttachState {
             RunStatus::Completed => ("done".to_owned(), Ink::Good),
             RunStatus::Failed => ("stopped by a problem".to_owned(), Ink::Bad),
             RunStatus::Cancelled => ("stopped".to_owned(), Ink::Mute),
+            RunStatus::Waiting => {
+                // 2026-12-27T15:00:00+03:00
+                let until = run.waits_until_ms.map(dingo_core::clock::iso8601_at);
+                let until = until.map(|at| format!("waits until {}", at[5..16].replace('T', " ")));
+                (until.unwrap_or_else(|| "waits".to_owned()), Ink::Wait)
+            }
             _ => ("waiting to start".to_owned(), Ink::Mute),
         }
     }
@@ -1707,6 +1713,8 @@ impl AttachState {
                         session_id: None,
                         compacted_context: None,
                         context_used: None,
+                        end: None,
+                        waits_until_ms: None,
                         created_at_ms: dingo_core::store::now_ms(),
                         updated_at_ms: dingo_core::store::now_ms(),
                         summary: None,

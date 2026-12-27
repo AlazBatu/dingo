@@ -715,6 +715,8 @@ mod tests {
             session_id: None,
             compacted_context: None,
             context_used: None,
+            end: None,
+            waits_until_ms: None,
             created_at_ms: 1_000,
             updated_at_ms: 2_000,
             summary: None,

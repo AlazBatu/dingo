@@ -198,6 +198,7 @@ fn by_status(
         _ => AdapterError::ProcessFailed {
             binary: id.name().to_owned(),
             exit_code: (status > 0).then_some(i32::from(status)),
+            signal: None,
             stderr: message,
         },
     }

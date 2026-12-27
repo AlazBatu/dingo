@@ -19,13 +19,14 @@ use crate::workspace::{MergePolicy, VerificationResult};
 pub mod board;
 pub mod decisions;
 pub mod endpoints;
+pub mod ends;
 pub mod identity;
 pub mod old_names;
 pub mod profiles;
 pub mod rooms;
 pub mod routines;
 pub mod scoped;
-const CURRENT_SCHEMA_VERSION: i32 = 25;
+const CURRENT_SCHEMA_VERSION: i32 = 26;
 
 /// Stored where versions up to 0.1.0-beta.1 look for the commit to reset the work tree to.
 /// Those would move the user's branch and delete untracked files, so this is no name git can
@@ -242,7 +243,7 @@ CREATE INDEX IF NOT EXISTS idx_runtime_requests_run
     ON runtime_requests(run_id, created_at_ms DESC);
 "#;
 
-const RUN_SELECT_COLS: &str = "id, parent_run_id, role_name, project_root, prompt, provider, watchdog, status, merge_policy, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, session_id, compacted_context, created_at_ms, updated_at_ms, summary, error, worktree_path, branch_name, base_branch, name, routing_json, bot_id, bot_revision_id, project_id, trigger, context_used";
+const RUN_SELECT_COLS: &str = "id, parent_run_id, role_name, project_root, prompt, provider, watchdog, status, merge_policy, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, session_id, compacted_context, created_at_ms, updated_at_ms, summary, error, worktree_path, branch_name, base_branch, name, routing_json, bot_id, bot_revision_id, project_id, trigger, context_used, ended_at_ms, exit_code, signal, last_error, stopped_by, waits_until_ms";
 
 const MEMORY_SELECT_COLS: &str = "m.id, m.project_root, m.run_id, m.kind, m.title, m.body, m.tags_json, m.files_json, m.pinned, m.created_at_ms, m.updated_at_ms, m.bot_id, m.source";
 const CURATED_MEMORY: &str = "m.kind != 'handoff' AND m.source NOT IN ('auto_lesson','archived')";
@@ -360,6 +361,12 @@ pub struct RunRecord {
     /// or when the next turn starts a fresh provider session.
     #[serde(default)]
     pub context_used: Option<u64>,
+    /// Why the last turn broke off. `None` when it did not, or nobody recorded it.
+    #[serde(default)]
+    pub end: Option<ends::RunEnd>,
+    /// When Dingo lets the run go on by itself. Only while it is [`RunStatus::Waiting`].
+    #[serde(default)]
+    pub waits_until_ms: Option<i64>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
     pub summary: Option<String>,
@@ -982,7 +989,7 @@ impl SqliteStore {
                 r#"
                 SELECT id FROM runs
                 WHERE id <> ?2
-                  AND status IN ('queued', 'running', 'verifying', 'reviewing')
+                  AND status IN ('queued', 'running', 'verifying', 'reviewing', 'waiting')
                   AND (last_exec_dir = ?1 OR (last_exec_dir IS NULL AND parent_run_id = ?2))
                 LIMIT 1
                 "#,
@@ -1100,6 +1107,7 @@ impl SqliteStore {
         if changed == 0 {
             return Err(StoreError::RunNotFound(run_id.to_owned()));
         }
+        ends::follow_status(&conn, run_id, status, error)?;
         if summary.is_some() {
             refresh_run_fts_by_id(&conn, run_id);
         }
@@ -1362,7 +1370,7 @@ impl SqliteStore {
              WHERE id = ?1 AND status IN ('queued', 'running', 'verifying', 'reviewing')",
             [run_id],
         )?;
-        Ok(())
+        self.note_stopped_by(run_id, ends::StoppedBy::User)
     }
 
     /// When the run last showed that it was working.
@@ -1415,6 +1423,7 @@ impl SqliteStore {
             items
         };
 
+        let last_daemon = self.data_dir().and_then(crate::orphans::last_daemon);
         let mut recovered = Vec::new();
         for (run_id, pid_opt, heartbeat_opt) in candidates {
             let pid_u32 = pid_opt.and_then(|p| u32::try_from(p).ok());
@@ -1447,6 +1456,12 @@ impl SqliteStore {
                 "#,
                 params![run_id, reason, now],
             )?;
+            let by = if dead_pid && pid_u32 == last_daemon {
+                ends::StoppedBy::DaemonShutdown
+            } else {
+                ends::StoppedBy::Unknown
+            };
+            ends::lost(&tx, &run_id, by)?;
             append_event_conn(
                 &tx,
                 &run_id,
@@ -1485,6 +1500,7 @@ impl SqliteStore {
                     updated_at_ms = ?3 WHERE id = ?1",
                 params![run_id, NEVER_STARTED, now],
             )?;
+            ends::lost(&tx, &run_id, ends::StoppedBy::Unknown)?;
             let message = NEVER_STARTED.to_owned();
             append_event_conn(&tx, &run_id, 0, "system", &AgentEvent::Failed { message })?;
             recovered.push(run_id);
@@ -2364,6 +2380,8 @@ impl SqliteStore {
             session_id: None,
             compacted_context,
             context_used: None,
+            end: None,
+            waits_until_ms: None,
             created_at_ms: now,
             updated_at_ms: now,
             summary: Some(format!("Forked from {short_src}")),
@@ -2526,7 +2544,7 @@ impl SqliteStore {
         let conn = self.lock_conn()?;
         Ok(conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM runs WHERE parent_run_id = ?1
-                 AND status IN ('queued', 'running', 'verifying', 'reviewing'))",
+                 AND status IN ('queued', 'running', 'verifying', 'reviewing', 'waiting'))",
             [run_id],
             |row| row.get(0),
         )?)
@@ -2579,6 +2597,12 @@ impl SqliteStore {
                 "#,
                 params![updated_at_ms, id],
             )?;
+            let by = if pid.is_some() && pid == last_daemon {
+                ends::StoppedBy::DaemonShutdown
+            } else {
+                ends::StoppedBy::Unknown
+            };
+            ends::lost(&conn, &id, by)?;
         }
         let _ = conn.execute("DELETE FROM follow_receipts WHERE accepted = 0", []);
         Ok(count)
@@ -3007,8 +3031,9 @@ fn insert_run_conn(conn: &Connection, record: &RunRecord) -> Result<(), StoreErr
             id, parent_run_id, role_name, project_root, prompt, provider, watchdog, status, merge_policy,
             input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, session_id, compacted_context,
             created_at_ms, updated_at_ms, summary, error,
-            worktree_path, branch_name, base_branch, name, routing_json, bot_id, bot_revision_id, project_id, trigger, context_used
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)
+            worktree_path, branch_name, base_branch, name, routing_json, bot_id, bot_revision_id, project_id, trigger, context_used,
+            ended_at_ms, exit_code, signal, last_error, stopped_by, waits_until_ms
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35)
         "#,
         params![
             record.id,
@@ -3043,6 +3068,12 @@ fn insert_run_conn(conn: &Connection, record: &RunRecord) -> Result<(), StoreErr
             record.project_id,
             record.trigger,
             record.context_used,
+            record.end.as_ref().map(|end| end.at_ms),
+            record.end.as_ref().and_then(|end| end.exit_code),
+            record.end.as_ref().and_then(|end| end.signal),
+            record.end.as_ref().and_then(|end| end.last_error.as_deref()),
+            record.end.as_ref().map(|end| end.stopped_by.as_str()),
+            record.waits_until_ms,
         ],
     )?;
     sync_run_fts(
@@ -4328,6 +4359,16 @@ fn migrate_schema(conn: &mut Connection) -> Result<(), StoreError> {
     if version < 25 {
         set_user_version(&tx, 25)?;
     }
+    if version < 26 {
+        let columns = table_columns(&tx, "runs")?;
+        for column in ends::COLUMNS {
+            let name = column.split(' ').next().unwrap_or(column);
+            if !columns.contains(name) {
+                tx.execute(&format!("ALTER TABLE runs ADD COLUMN {column}"), [])?;
+            }
+        }
+        set_user_version(&tx, 26)?;
+    }
     // Tells an older version which one can read this database.
     tx.execute("DELETE FROM schema_writer", [])?;
     tx.execute(
@@ -4537,6 +4578,8 @@ fn map_run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
         project_id: row.get(26)?,
         trigger: row.get(27)?,
         context_used: row.get(28)?,
+        end: ends::from_row(row, 29)?,
+        waits_until_ms: row.get(34)?,
         routing: row
             .get::<_, Option<String>>(23)?
             .map(|json| serde_json::from_str(&json))
@@ -4856,6 +4899,8 @@ pub(crate) mod tests {
             session_id: None,
             compacted_context: None,
             context_used: None,
+            end: None,
+            waits_until_ms: None,
             created_at_ms,
             updated_at_ms: created_at_ms,
             summary: None,

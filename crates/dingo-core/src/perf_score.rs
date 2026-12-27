@@ -152,7 +152,8 @@ impl GroupAccumulator {
             RunStatus::Queued
             | RunStatus::Running
             | RunStatus::Verifying
-            | RunStatus::Reviewing => {}
+            | RunStatus::Reviewing
+            | RunStatus::Waiting => {}
         }
         self.durations_ms.push(duration_ms);
         self.total_duration_ms = self
@@ -303,6 +304,8 @@ mod tests {
             session_id: None,
             compacted_context: None,
             context_used: None,
+            end: None,
+            waits_until_ms: None,
             created_at_ms,
             updated_at_ms,
             summary: None,

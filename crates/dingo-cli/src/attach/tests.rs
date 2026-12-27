@@ -1136,6 +1136,8 @@ fn test_run_record(id: &str) -> RunRecord {
         session_id: None,
         compacted_context: None,
         context_used: None,
+        end: None,
+        waits_until_ms: None,
         created_at_ms: 0,
         updated_at_ms: 0,
         summary: None,

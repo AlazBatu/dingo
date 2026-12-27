@@ -79,6 +79,8 @@ pub enum RunStatus {
     Running,
     Verifying,
     Reviewing,
+    /// The turn broke off, and Dingo starts the next one by itself when its time comes.
+    Waiting,
     ReadyForMerge,
     Completed,
     Failed,
@@ -93,6 +95,7 @@ impl RunStatus {
             Self::Running => "running",
             Self::Verifying => "verifying",
             Self::Reviewing => "reviewing",
+            Self::Waiting => "waiting",
             Self::ReadyForMerge => "ready_for_merge",
             Self::Completed => "completed",
             Self::Failed => "failed",
@@ -107,8 +110,9 @@ impl RunStatus {
             (Self::Queued, Self::Running | Self::Failed | Self::Cancelled)
                 | (
                     Self::Running,
-                    Self::Verifying | Self::Failed | Self::Cancelled
+                    Self::Verifying | Self::Waiting | Self::Failed | Self::Cancelled
                 )
+                | (Self::Failed, Self::Waiting)
                 | (
                     Self::Verifying,
                     Self::Reviewing
@@ -125,6 +129,10 @@ impl RunStatus {
                         | Self::Running
                         | Self::Failed
                         | Self::Cancelled,
+                )
+                | (
+                    Self::Waiting,
+                    Self::Running | Self::Failed | Self::Cancelled,
                 )
                 | (
                     Self::ReadyForMerge,
@@ -148,6 +156,17 @@ impl RunStatus {
                 from: self,
                 to: next,
             })
+        }
+    }
+
+    /// Whether the run still works on its task or goes on with it later, so that its session and
+    /// its folder have to stay.
+    pub const fn is_unfinished(self) -> bool {
+        match self {
+            Self::Queued | Self::Running | Self::Verifying | Self::Reviewing | Self::Waiting => {
+                true
+            }
+            Self::ReadyForMerge | Self::Completed | Self::Failed | Self::Cancelled => false,
         }
     }
 
@@ -179,6 +198,7 @@ impl FromStr for RunStatus {
             "running" => Ok(Self::Running),
             "verifying" => Ok(Self::Verifying),
             "reviewing" => Ok(Self::Reviewing),
+            "waiting" => Ok(Self::Waiting),
             "ready_for_merge" => Ok(Self::ReadyForMerge),
             "completed" => Ok(Self::Completed),
             "failed" => Ok(Self::Failed),
@@ -451,6 +471,12 @@ pub enum EngineError {
 
     #[error("this run asked for a worktree of its own, which needs Git: {}, or start the run without one", .0.explain())]
     NoWorktree(NoRepo),
+
+    #[error(
+        "this run cannot go on by itself, since it no longer has the folder it worked in: {}",
+        .0.display()
+    )]
+    FolderGone(PathBuf),
 
     #[error("invalid run status transition from {from:?} to {to:?}")]
     InvalidTransition { from: RunStatus, to: RunStatus },
@@ -928,6 +954,11 @@ impl<'a> RunContext<'a> {
         if to.is_terminal() || to == RunStatus::ReadyForMerge {
             self.close_turn(to);
         }
+        // Goals and workflows raise the flag for a run without naming it.
+        if to == RunStatus::Cancelled && self.is_cancelled() {
+            let by = crate::store::ends::StoppedBy::User;
+            let _ = self.store.note_stopped_by(self.run_id, by);
+        }
         // Checked against the persisted status so a stale in-memory `from` can never overwrite
         // a status written elsewhere.
         self.store
@@ -938,6 +969,44 @@ impl<'a> RunContext<'a> {
             max_attempts: self.max_attempts,
         });
         Ok(to)
+    }
+
+    /// Records how the agent ended, for the status that follows.
+    fn note_end(&self, err: &AdapterError, cli: ProviderId, shown: &str) {
+        let (code, signal) = match err {
+            // The agents behind an API have the status of an answer in this place.
+            AdapterError::ProcessFailed {
+                exit_code, signal, ..
+            } if cli.provider().program().is_some() => (*exit_code, *signal),
+            _ => (None, None),
+        };
+        let said = match err {
+            AdapterError::ProcessFailed { stderr, .. } if !stderr.trim().is_empty() => stderr,
+            _ => shown,
+        };
+        let _ = self.store.note_end(self.run_id, code, signal, said);
+        if matches!(err, AdapterError::TimedOut { .. }) {
+            let by = crate::store::ends::StoppedBy::TimeLimit;
+            let _ = self.store.note_stopped_by(self.run_id, by);
+        }
+    }
+
+    /// Lets the run wait until its subscription works again. `false` when it cannot, and fails:
+    /// nobody would start it again, or it has waited too often without finishing anything.
+    fn wait_for_the_limit(&mut self, until_ms: i64, error: &str) -> Result<bool, EngineError> {
+        // Somebody in a room waits for this answer now.
+        let is_room = matches!(self.actor.trigger.as_deref(), Some("room" | "room_chat"));
+        if self.is_cancelled() || is_room {
+            return Ok(false);
+        }
+        let error = crate::security::redact_secrets(error);
+        if !self.store.wait_until(self.run_id, until_ms, Some(&error))? {
+            return Ok(false);
+        }
+        // The work is not finished, so its hooks wait for the turn that finishes it.
+        self.turn_end.hook_dir = None;
+        self.close_turn(RunStatus::Waiting);
+        Ok(true)
     }
 
     /// Runs the `on_finish` hooks and ends the record of the turn, once.
@@ -966,6 +1035,7 @@ impl<'a> RunContext<'a> {
                 output_text: String::new(),
                 summary: None,
                 error: Some("cancelled by user".to_owned()),
+                limit_resets_at: None,
             });
         }
 
@@ -1014,6 +1084,7 @@ impl<'a> RunContext<'a> {
                     output_text: String::new(),
                     summary: None,
                     error: Some(text),
+                    limit_resets_at: None,
                 });
             }
         }
@@ -1034,6 +1105,7 @@ impl<'a> RunContext<'a> {
                         output_text: String::new(),
                         summary: None,
                         error: Some("cancelled by user".to_owned()),
+                        limit_resets_at: None,
                     });
                 }
 
@@ -1248,6 +1320,7 @@ impl<'a> RunContext<'a> {
                             output_text,
                             summary: final_summary,
                             error: Some("cancelled by user".to_owned()),
+                            limit_resets_at: None,
                         });
                     }
                     return Ok(AgentPhaseResult {
@@ -1264,6 +1337,7 @@ impl<'a> RunContext<'a> {
                                         .map_or(true, |changes| changes.trim().is_empty())
                                 })
                         }),
+                        limit_resets_at: None,
                     });
                 };
 
@@ -1273,11 +1347,15 @@ impl<'a> RunContext<'a> {
                         output_text,
                         summary: final_summary,
                         error: Some("cancelled by user".to_owned()),
+                        limit_resets_at: None,
                     });
                 }
 
-                let is_refused = matches!(err, AdapterError::NotApproved(_));
-                if err.is_retryable() || is_refused {
+                let retry_is_useless = matches!(
+                    err,
+                    AdapterError::NotApproved(_) | AdapterError::UsageLimit { .. }
+                );
+                if err.is_retryable() || retry_is_useless {
                     let has_fallbacks = !fallbacks.is_empty();
                     let skip_retry_for_long_rate_limit = has_fallbacks
                         && matches!(
@@ -1290,7 +1368,7 @@ impl<'a> RunContext<'a> {
 
                     if retry_idx < self.adapter_retry_max
                         && !skip_retry_for_long_rate_limit
-                        && !is_refused
+                        && !retry_is_useless
                     {
                         let delay = compute_retry_delay(
                             &err,
@@ -1312,6 +1390,7 @@ impl<'a> RunContext<'a> {
                                 output_text,
                                 summary: final_summary,
                                 error: Some("cancelled by user".to_owned()),
+                                limit_resets_at: None,
                             });
                         }
                         if crate::role_id_for_name(role) != "watchdog" && self.session_id.is_some()
@@ -1393,10 +1472,19 @@ impl<'a> RunContext<'a> {
                     });
                     message
                 };
+                self.note_end(&err, current_kind, &msg);
+                // Another backend has no part of the session, so there is nothing to go on with.
+                let limit_resets_at = match err {
+                    AdapterError::UsageLimit { resets_at_ms, .. } if owned_fallback.is_none() => {
+                        Some(resets_at_ms)
+                    }
+                    _ => None,
+                };
                 return Ok(AgentPhaseResult {
                     output_text,
                     summary: final_summary,
                     error: Some(msg),
+                    limit_resets_at,
                 });
             }
 
@@ -1407,6 +1495,7 @@ impl<'a> RunContext<'a> {
             output_text: String::new(),
             summary: None,
             error: Some("adapter retry loop exited unexpectedly".to_owned()),
+            limit_resets_at: None,
         })
     }
 }
@@ -1469,6 +1558,8 @@ struct AgentPhaseResult {
     output_text: String,
     summary: Option<String>,
     error: Option<String>,
+    /// When the subscription that ended this turn works again.
+    limit_resets_at: Option<i64>,
 }
 
 struct LoopParams<'a> {
@@ -1768,6 +1859,20 @@ fn run_execution_loop_inner(
             final_summary = provider_res.summary.clone();
         }
 
+        if let (Some(until), Some(err_msg)) = (provider_res.limit_resets_at, &provider_res.error) {
+            if ctx.wait_for_the_limit(until, err_msg)? {
+                (ctx.on_progress)(RunProgress::StatusChanged {
+                    status: RunStatus::Waiting,
+                    attempt,
+                    max_attempts: ctx.max_attempts,
+                });
+                return Ok(LoopOutcome {
+                    status: RunStatus::Waiting,
+                    final_summary,
+                    ready_for_merge: false,
+                });
+            }
+        }
         if let Some(err_msg) = provider_res.error {
             let (terminal, err_msg) = if ctx.is_cancelled() || err_msg == "cancelled by user" {
                 (RunStatus::Cancelled, err_msg)
@@ -3265,6 +3370,8 @@ pub fn create_queued_run(
         session_id: None,
         compacted_context: None,
         context_used: None,
+        end: None,
+        waits_until_ms: None,
         created_at_ms,
         updated_at_ms: created_at_ms,
         summary: None,
@@ -3313,6 +3420,7 @@ pub fn execute_queued_run_with_routing(
         profile.limit(&mut policy);
     }
     let run_id = initial.id.clone();
+    store.note_turn(&run_id, options.approval_handler.is_some())?;
     let read_only = is_read_only_role(&options.role_name)
         || policy.mode == crate::permissions::PermissionMode::ReadOnly;
     let is_direct_mode = read_only || is_direct_role(&options.role_name);
@@ -3572,6 +3680,11 @@ pub fn execute_queued_run_with_routing(
     };
 
     drop(writer);
+    if outcome.status == RunStatus::Waiting {
+        return Ok(store
+            .get_run(&run_id)?
+            .ok_or_else(|| StoreError::RunNotFound(run_id.clone()))?);
+    }
     if let Err(err) = finalize_run(
         &mut ctx,
         &config,
@@ -3907,6 +4020,14 @@ pub fn continue_run(
             from: e.from,
             to: e.to,
         })?;
+    // Only a message of the user lets a stopped run go on. It can be stopped while it starts.
+    if run.status == RunStatus::Cancelled && options.follow_up_prompt.trim().is_empty() {
+        return Err(EngineError::InvalidTransition {
+            from: run.status,
+            to: RunStatus::Running,
+        });
+    }
+    store.note_turn(&run.id, options.approval_handler.is_some())?;
 
     let mut policy = options.permission_policy.clone();
     if let Some(profile) = store.begin_bot_turn(&mut run, false)? {
@@ -3987,6 +4108,17 @@ pub fn continue_run(
         .map(|h| crate::workspace::lock_writer(&h.worktree_path))
         .transpose()?;
     let previous_exec_dir = store.last_exec_dir(&run.id)?;
+    // The user has not asked for this turn, so it must not move to the user's own files. A lead can
+    // still move from there to the worktree of its session.
+    if run.status == RunStatus::Waiting && options.follow_up_prompt.trim().is_empty() {
+        if let Some(previous) = previous_exec_dir.as_deref().filter(|previous| {
+            !previous.is_dir()
+                || (same_exec_dir(&exec_dir, &run.project_root)
+                    && !same_exec_dir(previous, &run.project_root))
+        }) {
+            return Err(EngineError::FolderGone(previous.to_path_buf()));
+        }
+    }
     // The first subagent creates the session's worktree, so a lead moves there with its next
     // turn. Codex takes a thread along to another directory.
     let moves_with_its_session = run.provider == ProviderId::CODEX
@@ -4111,6 +4243,9 @@ pub fn continue_run(
             .to_owned();
     }
     let user_follow_up = user_follow_up.as_str();
+    if !user_follow_up.is_empty() {
+        store.forget_resumes(&run.id)?;
+    }
     let notice_text = pending_notices
         .iter()
         .map(|message| message.body.trim())
@@ -4264,6 +4399,11 @@ pub fn continue_run(
     };
 
     drop(writer);
+    if outcome.status == RunStatus::Waiting {
+        return Ok(store
+            .get_run(&run.id)?
+            .ok_or_else(|| StoreError::RunNotFound(run.id.clone()))?);
+    }
     if let Err(err) = finalize_run(
         &mut ctx,
         &config,
@@ -4537,6 +4677,8 @@ mod tests {
                     session_id: None,
                     compacted_context: None,
                     context_used: None,
+                    end: None,
+                    waits_until_ms: None,
                     created_at_ms: now_ms(),
                     updated_at_ms: now_ms(),
                     summary: None,
@@ -4583,6 +4725,9 @@ mod tests {
         assert!(RunStatus::Failed.is_terminal());
         assert!(RunStatus::Cancelled.is_terminal());
         assert!(!RunStatus::Running.is_terminal());
+        assert!(!RunStatus::Waiting.is_terminal());
+        assert!(RunStatus::Waiting.can_transition_to(RunStatus::Cancelled));
+        assert!(!RunStatus::Completed.can_transition_to(RunStatus::Waiting));
     }
 
     #[test]
@@ -6411,6 +6556,7 @@ mod tests {
             Err(AdapterError::ProcessFailed {
                 binary: "api".to_owned(),
                 exit_code: Some(400),
+                signal: None,
                 stderr: "bad schema".to_owned(),
             })
         }
@@ -6898,6 +7044,8 @@ mod tests {
             session_id: None,
             compacted_context: None,
             context_used: None,
+            end: None,
+            waits_until_ms: None,
             created_at_ms: now,
             updated_at_ms: now,
             summary: None,
@@ -7575,6 +7723,8 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
                 session_id: None,
                 compacted_context: None,
                 context_used: None,
+                end: None,
+                waits_until_ms: None,
                 created_at_ms: now_ms(),
                 updated_at_ms: now_ms(),
                 summary: None,
@@ -7637,6 +7787,29 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
             *retry_adapter.seen_sessions.borrow(),
             vec![None, Some("sess-preserve-me".to_owned())]
         );
+
+        // Trying a used-up subscription again is useless. The run hears when it works again.
+        struct UsedUp(RefCell<u32>);
+        impl CliAdapter for UsedUp {
+            fn kind(&self) -> ProviderId {
+                ProviderId::OPENCODE
+            }
+            fn run(
+                &self,
+                _: &AdapterRequest,
+                _: &mut dyn FnMut(AgentEvent),
+            ) -> Result<(), AdapterError> {
+                *self.0.borrow_mut() += 1;
+                Err(AdapterError::UsageLimit {
+                    resets_at_ms: 77,
+                    message: "session limit".to_owned(),
+                })
+            }
+        }
+        let used_up = UsedUp(RefCell::new(0));
+        let res = ctx.run_agent("hunter", &used_up, &req, None, None).unwrap();
+        assert_eq!(res.limit_resets_at, Some(77));
+        assert_eq!(*used_up.0.borrow(), 1);
 
         drop(ctx);
 
@@ -7737,9 +7910,15 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
             .session_id
             .is_none());
         assert_eq!(fb_res.output_text, "Completed via antigravity");
+        // An approved fallback comes before waiting.
+        let res = ctx_fb
+            .run_agent("hunter", &used_up, &delta_req, Some("FULL"), None)
+            .unwrap();
+        assert_eq!(res.output_text, "Completed via antigravity");
+        assert_eq!((res.error, res.limit_resets_at), (None, None));
         drop(ctx_fb);
         let captured = captured_fallback_prompts.lock().unwrap();
-        assert_eq!(captured.len(), 1);
+        assert_eq!(captured.len(), 2);
         assert_eq!(captured[0].0, ProviderId::ANTIGRAVITY);
         assert_eq!(captured[0].1, "FULL TASK + feedback");
         assert!(progress_fb.iter().any(|p| matches!(
@@ -8093,6 +8272,8 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
             session_id: Some("sess-1".to_owned()),
             compacted_context: None,
             context_used: None,
+            end: None,
+            waits_until_ms: None,
             created_at_ms: now,
             updated_at_ms: now,
             summary: None,
@@ -8351,6 +8532,8 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
                 session_id: None,
                 compacted_context: None,
                 context_used: None,
+                end: None,
+                waits_until_ms: None,
                 created_at_ms: now_ms(),
                 updated_at_ms: now_ms(),
                 summary: None,
