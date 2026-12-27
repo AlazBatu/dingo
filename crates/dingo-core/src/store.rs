@@ -27,7 +27,24 @@ pub mod profiles;
 pub mod rooms;
 pub mod routines;
 pub mod scoped;
-const CURRENT_SCHEMA_VERSION: i32 = 27;
+const CURRENT_SCHEMA_VERSION: i32 = 28;
+
+/// What the agent knew when messages were taken back, for as long as they can come back.
+const TAKEN_BACK_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS taken_back (
+    run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    seq INTEGER NOT NULL,
+    turn INTEGER NOT NULL,
+    provider TEXT NOT NULL,
+    exec_dir TEXT,
+    session_id TEXT,
+    context_used INTEGER,
+    compacted_context TEXT,
+    summary TEXT,
+    error TEXT,
+    conversations TEXT NOT NULL,
+    PRIMARY KEY (run_id, seq)
+);
+";
 
 /// Stored where versions up to 0.1.0-beta.1 look for the commit to reset the work tree to.
 /// Those would move the user's branch and delete untracked files, so this is no name git can
@@ -1619,8 +1636,8 @@ impl SqliteStore {
         append_event_conn(&conn, run_id, seq, role, event)
     }
 
-    /// Preserve raw events for audit, but atomically advance the active transcript
-    /// and discard any provider state that contains the abandoned suffix.
+    /// Preserve raw events for audit, but atomically advance the active transcript and set
+    /// aside any provider state that contains the abandoned suffix.
     pub(crate) fn record_message_rewind(
         &self,
         run_id: &str,
@@ -1631,32 +1648,78 @@ impl SqliteStore {
     ) -> Result<(), StoreError> {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO taken_back
+             SELECT id, ?2, ?3, provider, last_exec_dir, session_id, context_used, compacted_context, summary, error,
+                (SELECT json_group_object(role, messages_json) FROM run_conversations WHERE run_id=?1)
+             FROM runs WHERE id=?1",
+            params![run_id, last_seq + 1, turn],
+        )?;
         let changed = tx.execute(
             "UPDATE runs SET session_id=NULL, context_used=NULL, compacted_context=NULLIF(?2,''), summary=NULL, error=NULL, updated_at_ms=?3
              WHERE id=?1 AND (SELECT COALESCE(MAX(seq),-1) FROM events WHERE run_id=?1)=?4",
             params![run_id,context,now_ms(),last_seq])?;
         if changed != 1 {
             return Err(StoreError::InvalidData(
-                "Conversation changed. Refresh before undoing.".into(),
+                "Something new came into this chat. Read it, then try again.".into(),
             ));
         }
         tx.execute("DELETE FROM run_conversations WHERE run_id=?1", [run_id])?;
-        // A later edit must never restore a checkpoint on the abandoned branch.
-        let deleted =
-            delete_checkpoints_where(&tx, "run_id = ?1 AND turn_seq >= ?2", params![run_id, turn])?;
-        append_event_conn(
-            &tx,
-            run_id,
-            last_seq + 1,
-            "system",
-            &AgentEvent::Completed {
-                summary: Some(marker.to_owned()),
-            },
+        // Only the newest undo can be undone.
+        tx.execute(
+            "DELETE FROM taken_back WHERE run_id=?1 AND seq<>?2",
+            params![run_id, last_seq + 1],
         )?;
-        tx.commit()?;
-        drop(conn);
-        delete_checkpoint_refs(&deleted);
-        Ok(())
+        end_transcript(tx, run_id, last_seq + 1, marker, turn)
+    }
+
+    /// Takes back [`Self::record_message_rewind`], which wrote the event `marker`: the messages
+    /// count again, and the agent goes on in the session it had. Only the provider that issued a
+    /// session can go on with it, and only in the same directory; when either has changed since,
+    /// the agent gets `digest` instead. `false` when the messages are gone.
+    pub(crate) fn record_messages_back(
+        &self,
+        run_id: &str,
+        marker: i64,
+        last_seq: i64,
+        digest: &str,
+    ) -> Result<bool, StoreError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let found: Option<(u32, bool)> = tx
+            .query_row(
+                "SELECT kept.turn, kept.provider = runs.provider AND kept.exec_dir IS runs.last_exec_dir
+                 FROM taken_back AS kept JOIN runs ON runs.id = kept.run_id
+                 WHERE kept.run_id=?1 AND kept.seq=?2
+                 AND (SELECT COALESCE(MAX(seq),-1) FROM events WHERE run_id=?1)=?3",
+                params![run_id, marker, last_seq],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((turn, same_session)) = found else {
+            return Ok(false);
+        };
+        tx.execute(
+            "UPDATE runs SET (session_id, context_used, compacted_context, summary, error) =
+                (SELECT iif(?3, session_id, NULL), iif(?3, context_used, NULL),
+                    iif(?3, compacted_context, NULLIF(?4, '')), summary, error
+                 FROM taken_back WHERE run_id=?1),
+                updated_at_ms=?2
+             WHERE id=?1",
+            params![run_id, now_ms(), same_session, digest],
+        )?;
+        tx.execute("DELETE FROM run_conversations WHERE run_id=?1", [run_id])?;
+        tx.execute(
+            "INSERT INTO run_conversations (run_id, role, messages_json, updated_at_ms)
+             SELECT ?1, kept.key, kept.value, ?2
+             FROM taken_back, json_each(taken_back.conversations) AS kept
+             WHERE taken_back.run_id=?1 AND ?3",
+            params![run_id, now_ms(), same_session],
+        )?;
+        tx.execute("DELETE FROM taken_back WHERE run_id=?1", [run_id])?;
+        let mark = format!("{}{marker}]", crate::engine::BROUGHT_BACK);
+        end_transcript(tx, run_id, last_seq + 1, &mark, turn)?;
+        Ok(true)
     }
 
     /// Persists the result of a deterministic verification command.
@@ -4524,6 +4587,10 @@ fn migrate_schema(conn: &mut Connection) -> Result<(), StoreError> {
         }
         set_user_version(&tx, 27)?;
     }
+    if version < 28 {
+        tx.execute_batch(TAKEN_BACK_SCHEMA)?;
+        set_user_version(&tx, 28)?;
+    }
     // Tells an older version which one can read this database.
     tx.execute("DELETE FROM schema_writer", [])?;
     tx.execute(
@@ -4785,6 +4852,30 @@ fn opened_before(path: &Path) -> bool {
     opened_databases().contains(path)
 }
 
+/// Writes the marker that changes what is in the conversation. A later edit must never restore
+/// a checkpoint on the abandoned branch, which begins with `turn`.
+fn end_transcript(
+    tx: rusqlite::Transaction<'_>,
+    run_id: &str,
+    seq: i64,
+    marker: &str,
+    turn: u32,
+) -> Result<(), StoreError> {
+    let abandoned = "run_id = ?1 AND turn_seq >= ?2";
+    let deleted = delete_checkpoints_where(&tx, abandoned, params![run_id, turn])?;
+    let summary = Some(marker.to_owned());
+    append_event_conn(
+        &tx,
+        run_id,
+        seq,
+        "system",
+        &AgentEvent::Completed { summary },
+    )?;
+    tx.commit()?;
+    delete_checkpoint_refs(&deleted);
+    Ok(())
+}
+
 /// A deleted checkpoint row's git ref and the project whose repository holds it.
 pub struct DeletedCheckpoint {
     project_root: PathBuf,
@@ -4895,43 +4986,109 @@ pub(crate) mod tests {
                 )
                 .unwrap();
         }
-        let undo = |target, last, cp| crate::rewind::rewind_message(&store, &run, target, last, cp);
-        assert!(undo(1, 1, None).is_err());
-        assert!(undo(1, 2, Some(123)).is_err());
-        assert!(undo(0, 2, None).is_err());
-        undo(1, 2, None).unwrap();
-        let ctx = store
-            .get_run(&run.id)
-            .unwrap()
-            .unwrap()
-            .compacted_context
+        let own = ["replacement ".to_owned()];
+        let undo = |target, seen| {
+            crate::rewind::Messages::find(&store, &run, target, seen, &own)?
+                .take_back(&store, &run, false)
+        };
+        let now = || store.get_run(&run.id).unwrap().unwrap();
+        let said = || -> Vec<i64> {
+            let events = store.list_events(&run.id).unwrap();
+            crate::engine::active_transcript(events)
+                .1
+                .iter()
+                .map(|e| e.seq)
+                .collect()
+        };
+        assert!(undo(0, 2).is_err(), "a message of the agent");
+        assert!(
+            undo(1, 0).is_err(),
+            "words of the user that nobody has seen here"
+        );
+        // The agent went on since the user last looked: that goes with the message.
+        store.set_session_id(&run.id, "thread-1").unwrap();
+        store
+            .save_conversation_history(&run.id, "hunter", "[1]")
             .unwrap();
+        assert_eq!(undo(1, 1).unwrap(), 3);
+        let ctx = now().compacted_context.unwrap();
         assert!(
             ctx.contains("first reply")
                 && !ctx.contains("old request")
                 && !ctx.contains("old answer")
         );
-        assert!(undo(1, 3, None).is_err());
-        store
-            .append_event(
-                &run.id,
-                4,
-                "user",
-                &AgentEvent::TextDelta {
-                    text: "replacement".into(),
-                },
-            )
-            .unwrap();
-        undo(4, 4, None).unwrap();
-        undo(-1, 5, None).unwrap();
-        assert!(store
-            .get_run(&run.id)
-            .unwrap()
-            .unwrap()
-            .compacted_context
-            .is_none());
-        assert!(undo(-1, 6, None).is_err());
-        assert_eq!(store.list_events(&run.id).unwrap().len(), 7);
+        assert_eq!((now().session_id, said()), (None, vec![0]));
+        assert!(undo(1, 3).is_err());
+        let replace = |seq| {
+            let text = "replacement".into();
+            store
+                .append_event(&run.id, seq, "user", &AgentEvent::TextDelta { text })
+                .unwrap();
+        };
+        replace(4);
+        assert_eq!(said(), [0, 4]);
+
+        // Taken back again, everything is as it was, also what the agent knew.
+        let back = |marker| crate::rewind::bring_back(&store, &run, marker);
+        assert!(back(2).is_err());
+        back(3).unwrap();
+        assert_eq!(said(), [0, 1, 2]);
+        assert_eq!(now().session_id.as_deref(), Some("thread-1"));
+        assert_eq!(now().compacted_context, None);
+        assert_eq!(
+            store
+                .load_conversation_history(&run.id, "hunter")
+                .unwrap()
+                .as_deref(),
+            Some("[1]")
+        );
+        assert!(back(3).is_err(), "once");
+
+        // Another provider, or the same one in another directory, cannot go on in that session.
+        // The agent is told what was said instead.
+        let elsewhere = |change: &dyn Fn()| {
+            let last = store.list_events(&run.id).unwrap().last().unwrap().seq;
+            store.set_session_id(&run.id, "thread-1").unwrap();
+            store
+                .save_conversation_history(&run.id, "hunter", "[1]")
+                .unwrap();
+            let marker = undo(1, last).unwrap();
+            change();
+            store.set_session_id(&run.id, "thread-2").unwrap();
+            back(marker).unwrap();
+            assert_eq!(said(), [0, 1, 2]);
+            assert_eq!(now().session_id, None);
+            let history = store.load_conversation_history(&run.id, "hunter");
+            assert_eq!(history.unwrap(), None);
+            let told = now().compacted_context.unwrap();
+            for text in ["first reply", "old request", "old answer"] {
+                assert!(told.contains(text), "{told}");
+            }
+        };
+        let provider = now().provider;
+        elsewhere(&|| {
+            let other = ProviderId::CODEX;
+            assert_ne!(other, provider);
+            assert!(crate::engine::switch_run_backend(&store, &run.id, other, None).unwrap());
+        });
+        assert_eq!(now().provider, ProviderId::CODEX);
+        elsewhere(&|| {
+            store
+                .set_last_exec_dir(&run.id, Path::new("/elsewhere"))
+                .unwrap()
+        });
+        let next = store.list_events(&run.id).unwrap().last().unwrap().seq + 1;
+
+        // Only the newest undo comes back.
+        assert_eq!(undo(1, next - 1).unwrap(), next);
+        replace(next + 1);
+        // The page has not heard yet that this one was recorded, but the user has sent it.
+        assert_eq!(undo(-1, next).unwrap(), next + 2);
+        assert!(now().compacted_context.is_none());
+        assert!(undo(-1, next + 2).is_err());
+        assert!(back(next).is_err());
+        back(next + 2).unwrap();
+        assert_eq!(said(), [0, next + 1]);
     }
 
     #[test]

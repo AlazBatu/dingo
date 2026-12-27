@@ -37,6 +37,7 @@ pub const LOAD: &str = "load";
 pub const COMPACT: &str = "compact";
 pub const NOTIFY: &str = "notify";
 pub const RESUME: &str = "resume";
+pub const LEAVING: &str = "leaving";
 
 /// What the list of [`ASSUMPTIONS`] is called wherever a person reads it.
 pub const DECIDED: &str = "Decided without asking you";
@@ -155,6 +156,13 @@ pub const FEATURES: &[FeatureDef] = &[
         id: RESUME,
         title: "Go on after a restart",
         about: "When Dingo closes in the middle of a task, the session goes on as soon as Dingo runs again.",
+        switch: true,
+        options: &[],
+    },
+    FeatureDef {
+        id: LEAVING,
+        title: "Say what leaves the chat",
+        about: "One line under a message you edit or undo, about the messages below it.",
         switch: true,
         options: &[],
     },

@@ -171,7 +171,10 @@ class WorkflowTests(unittest.TestCase):
             any("crates/dingo-cli/tests/workspace.py" in run for run in runs)
         )
         joined = " ".join(walk_strings(web))
-        self.assertIn("playwright install --with-deps chromium", joined)
+        self.assertIn("playwright install --with-deps ${{ matrix.engine }}", joined)
+        engines = {(one["os"], one["engine"]) for one in web["strategy"]["matrix"]["include"]}
+        self.assertLessEqual({("macos-latest", "webkit"), ("ubuntu-latest", "webkit")}, engines)
+        self.assertIn("chromium", {engine for _, engine in engines})
 
     def test_ci_has_no_secrets_and_runs_helper_tests(self):
         joined = " ".join(walk_strings(self.ci))

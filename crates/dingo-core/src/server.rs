@@ -33,6 +33,7 @@ use crate::permissions::{
     ApprovalCallback, ApprovalRequest, ControlPaths, PermissionDecision, PermissionMode,
 };
 use crate::quota::{collect_quota_snapshot, QuotaSnapshot};
+use crate::rewind::told;
 use crate::skill_learning::run_due_idle_explore;
 use crate::stacked::Stacked;
 use crate::store::ends::{StoppedBy, MAX_RESUMES, RESUMED};
@@ -128,6 +129,20 @@ fn default_protocol_version() -> u32 {
     PROTOCOL_VERSION
 }
 
+/// What [`ClientRequest::TakeBack`] asks for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TakeBack {
+    pub run_id: String,
+    pub before_seq: i64,
+    /// The newest event the user has seen.
+    pub seen_seq: i64,
+    /// Messages the user has sent that were not among those events yet.
+    pub own: Vec<String>,
+    pub restore_files: bool,
+    pub prompt: Option<String>,
+    pub no_review: bool,
+}
+
 /// Client-to-daemon NDJSON commands sent over `dingo.sock`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -207,11 +222,13 @@ pub enum ClientRequest {
     Compact {
         run_id: String,
     },
-    RewindMessage {
+    /// Takes the message `before_seq` and everything after it out of the conversation, and
+    /// sends `prompt` in its place. A turn under way is stopped first.
+    TakeBack(TakeBack),
+    /// Brings back what the newest [`Self::TakeBack`] took. A turn under way is stopped first.
+    BringBack {
         run_id: String,
-        before_seq: i64,
-        last_seq: i64,
-        checkpoint_id: Option<i64>,
+        marker: i64,
     },
     Rewind {
         run_id: String,
@@ -465,6 +482,11 @@ pub enum ServerMessage {
         run_id: String,
         commit_sha: String,
         label: String,
+    },
+    /// Messages left the conversation or came back. `marker` is what brings them back.
+    ConversationChanged {
+        run_id: String,
+        marker: Option<i64>,
     },
     Cancelled {
         run_id: String,
@@ -1812,22 +1834,13 @@ fn handle_client(
                     );
                 }
             }
-            ClientRequest::RewindMessage {
-                run_id,
-                before_seq,
-                last_seq,
-                checkpoint_id,
-            } => {
-                let result = execute_rewind(data_dir, broker, &run_id, |store, run| {
-                    crate::rewind::rewind_message(store, run, before_seq, last_seq, checkpoint_id)
-                });
-                if let Err(message) = result {
-                    send_reply(
-                        &mut writer,
-                        req_id.as_deref(),
-                        &ServerMessage::Error { message },
-                    );
-                }
+            ClientRequest::TakeBack(ask) => {
+                let changed = execute_take_back(data_dir, broker, &ask);
+                reply_conversation_changed(data_dir, broker, &mut writer, &req_id, changed);
+            }
+            ClientRequest::BringBack { run_id, marker } => {
+                let changed = execute_bring_back(data_dir, broker, &run_id, marker);
+                reply_conversation_changed(data_dir, broker, &mut writer, &req_id, changed);
             }
             ClientRequest::Rewind {
                 run_id,
@@ -4376,16 +4389,58 @@ fn spawn_follow_run(
             run.status.as_str()
         ));
     }
+    let config =
+        ProjectConfig::load_for_new_run(&run.project_root, data_dir).map_err(|e| e.to_string())?;
+    // Atomically verify the run is idle and reserve capacity BEFORE mutating the DB
+    // (such as clearing session_id in `switch_run_backend`).
+    let guard = ActiveRunGuard::try_reserve_existing(
+        Arc::clone(broker),
+        run.id.clone(),
+        Arc::new(AtomicBool::new(false)),
+        config.defaults.effective_max_concurrent_runs(),
+    )?;
+    prepare_follow(
+        data_dir, broker, store, run, config, guard, prompt, no_review,
+    )?
+    .start(None);
+    Ok(())
+}
 
+/// A provider, and the model and effort to ask it for.
+type Backend = (ProviderId, Option<String>, Option<EffortLevel>);
+
+/// A turn that has all it needs, so that nothing but the turn itself can fail any more.
+struct NextTurn {
+    data_dir: PathBuf,
+    broker: Arc<Mutex<Broker>>,
+    store: SqliteStore,
+    run_id: String,
+    agent: Backend,
+    watchdog: Option<Backend>,
+    timeouts: crate::config::TimeoutsConfig,
+    options: ContinueOptions,
+    guard: ActiveRunGuard,
+}
+
+/// Prepares the next turn of `run`, which `guard` has reserved.
+#[allow(clippy::too_many_arguments)]
+fn prepare_follow(
+    data_dir: &Path,
+    broker: &Arc<Mutex<Broker>>,
+    store: SqliteStore,
+    run: RunRecord,
+    config: ProjectConfig,
+    guard: ActiveRunGuard,
+    prompt: String,
+    no_review: bool,
+) -> Result<NextTurn, String> {
+    let cancel_flag = Arc::clone(&guard.cancel_flag);
     let mut policy = load_role_permission_policy(&run.project_root, data_dir, &run.role_name);
     let role_limit = role_mode_limit(&run.project_root, &run.role_name);
     let (role_overrides, compact_override, live_effort) = {
         let b = broker
             .lock()
             .map_err(|_| "broker lock poisoned".to_owned())?;
-        if b.active_runs.contains(&run.id) {
-            return Err(format!("run '{}' is already active", run.id));
-        }
         b.apply_policy(&mut policy, role_limit);
         (
             b.role_overrides.clone(),
@@ -4393,18 +4448,6 @@ fn spawn_follow_run(
             b.effort_override,
         )
     };
-
-    let config =
-        ProjectConfig::load_for_new_run(&run.project_root, data_dir).map_err(|e| e.to_string())?;
-    let cancel_flag = Arc::new(AtomicBool::new(false));
-    // Atomically verify the run is idle and reserve capacity BEFORE mutating the DB
-    // (such as clearing session_id in `switch_run_backend`).
-    let guard = ActiveRunGuard::try_reserve_existing(
-        Arc::clone(broker),
-        run.id.clone(),
-        Arc::clone(&cancel_flag),
-        config.defaults.effective_max_concurrent_runs(),
-    )?;
 
     let active_watchdog = if no_review { None } else { run.watchdog };
     // Role defaults only select new sessions. Old rows retain the provider owning their CLI session.
@@ -4476,39 +4519,53 @@ fn spawn_follow_run(
         approval_handler: Some(approval_handler),
     };
 
-    let run_id = run.id.clone();
-    let provider_kind = role_provider;
-    let thread_data_dir = data_dir.to_path_buf();
-    let thread_broker = Arc::clone(broker);
+    let watchdog = options
+        .watchdog
+        .map(|kind| (kind, watchdog_model, watchdog_effort));
+    Ok(NextTurn {
+        data_dir: data_dir.to_path_buf(),
+        broker: Arc::clone(broker),
+        store,
+        run_id: run.id,
+        agent: (role_provider, provider_model, provider_effort),
+        watchdog,
+        timeouts: config.timeouts,
+        options,
+        guard,
+    })
+}
 
-    thread::spawn(move || {
-        let _active_guard = guard;
-        let thread_store = match SqliteStore::open(&thread_data_dir.join("state.db")) {
-            Ok(s) => s,
-            Err(err) => {
-                if let Ok(mut b) = thread_broker.lock() {
-                    b.broadcast(&ServerMessage::Error {
-                        message: err.to_string(),
-                    });
-                }
-                return;
-            }
-        };
+impl NextTurn {
+    /// Starts it. `replaces` is the marker of the messages its own takes the place of: when it
+    /// ends before its message is in the conversation, they come back, and the receiver hears why.
+    fn start(self, replaces: Option<i64>) -> mpsc::Receiver<String> {
+        let (failed, failure) = mpsc::channel();
+        thread::spawn(move || self.run(replaces, &failed));
+        failure
+    }
 
-        let provider_adapter = crate::adapter::adapter_for_with_effort(
-            provider_kind,
-            provider_model.as_deref(),
-            provider_effort,
-            &config.timeouts,
-        );
-        let watchdog_adapter = options
-            .watchdog
-            .map(|k| adapter_for_with_model_effort(k, watchdog_model.as_deref(), watchdog_effort));
+    fn run(self, replaces: Option<i64>, failed: &mpsc::Sender<String>) {
+        let Self {
+            data_dir: thread_data_dir,
+            broker: thread_broker,
+            store: thread_store,
+            run_id,
+            agent: (kind, model, effort),
+            watchdog,
+            timeouts,
+            options,
+            guard,
+        } = self;
+        let provider =
+            crate::adapter::adapter_for_with_effort(kind, model.as_deref(), effort, &timeouts);
+        let watchdog = watchdog.map(|(kind, model, effort)| {
+            adapter_for_with_model_effort(kind, model.as_deref(), effort)
+        });
         let res = continue_run(
             &thread_store,
             &run_id,
-            provider_adapter.as_ref(),
-            watchdog_adapter.as_deref(),
+            provider.as_ref(),
+            watchdog.as_deref(),
             &options,
             &mut |progress| {
                 if let Ok(mut b) = thread_broker.lock() {
@@ -4520,7 +4577,21 @@ fn spawn_follow_run(
             },
         );
 
-        drop(_active_guard);
+        if let (Err(err), Some(marker)) = (&res, replaces) {
+            let back = thread_store
+                .get_run(&run_id)
+                .map_err(crate::engine::EngineError::from)
+                .and_then(|run| match run {
+                    Some(run) => crate::rewind::bring_back_unreplaced(&thread_store, &run, marker),
+                    None => Ok(false),
+                });
+            match back {
+                Ok(true) => _ = failed.send(told(err)),
+                Ok(false) => {}
+                Err(lost) => _ = failed.send(format!("{} {}", told(err), told(&lost))),
+            }
+        }
+        drop(guard);
 
         match res {
             Ok(updated) => {
@@ -4565,9 +4636,7 @@ fn spawn_follow_run(
                 );
             }
         }
-    });
-
-    Ok(())
+    }
 }
 
 fn execute_merge(
@@ -5247,6 +5316,162 @@ fn execute_rewind(
     }
 
     Ok(())
+}
+
+/// How long a turn may take to stop before a change of its conversation is given up.
+const STOP_WAIT: Duration = Duration::from_secs(30);
+
+/// Stops the turn of a run, if one is under way, and keeps the next one out until the guard is
+/// dropped.
+fn stop_and_reserve(
+    data_dir: &Path,
+    broker: &Arc<Mutex<Broker>>,
+    run_id: &str,
+) -> Result<ActiveRunGuard, String> {
+    let deadline = Instant::now() + STOP_WAIT;
+    loop {
+        let under_way = broker
+            .lock()
+            .map_err(|_| "broker lock poisoned".to_owned())?
+            .active_cancels
+            .get(run_id)
+            .cloned();
+        match under_way {
+            None => {
+                let reserved = ActiveRunGuard::try_reserve_existing(
+                    Arc::clone(broker),
+                    run_id.to_owned(),
+                    Arc::new(AtomicBool::new(false)),
+                    usize::MAX,
+                );
+                if let Ok(guard) = reserved {
+                    return Ok(guard);
+                }
+            }
+            // It can have ended since the look, and that is as good.
+            Some(stop) if !stop.load(Ordering::Relaxed) => {
+                let _ = execute_cancel(data_dir, broker, run_id);
+            }
+            Some(_) => {}
+        }
+        if Instant::now() >= deadline {
+            return Err(
+                "The agent did not stop in time, so the chat is unchanged. Try again in a moment."
+                    .to_owned(),
+            );
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn session_to_change(data_dir: &Path, run_id: &str) -> Result<(SqliteStore, RunRecord), String> {
+    let store = SqliteStore::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
+    let run = store
+        .find_run_by_prefix(run_id)
+        .map_err(|e| e.to_string())?
+        .ok_or("This session no longer exists.")?;
+    Ok((store, run))
+}
+
+/// How long the new message may take to get into the conversation before the answer goes out.
+const BEGIN_WAIT: Duration = Duration::from_secs(10);
+
+/// Everything that can refuse the request is asked before the turn is stopped, and again when
+/// nothing can change any more. The new turn is ready before anything is taken back, and when it
+/// ends before it has begun, the old messages come back.
+fn execute_take_back(
+    data_dir: &Path,
+    broker: &Arc<Mutex<Broker>>,
+    ask: &TakeBack,
+) -> Result<(String, Option<i64>), String> {
+    let (store, run) = session_to_change(data_dir, &ask.run_id)?;
+    let find = |run: &RunRecord| {
+        crate::rewind::Messages::find(&store, run, ask.before_seq, ask.seen_seq, &ask.own)
+            .map_err(|e| told(&e))
+    };
+    find(&run)?;
+    let config =
+        ProjectConfig::load_for_new_run(&run.project_root, data_dir).map_err(|e| e.to_string())?;
+
+    let guard = stop_and_reserve(data_dir, broker, &run.id)?;
+    let (own_store, run) = session_to_change(data_dir, &run.id)?;
+    let take_back = |run: &RunRecord| {
+        find(run)?
+            .take_back(&store, run, ask.restore_files)
+            .map_err(|e| told(&e))
+    };
+    let kept = |marker: i64| (!ask.restore_files).then_some(marker);
+    let Some(prompt) = ask.prompt.clone() else {
+        let marker = take_back(&run)?;
+        return Ok((run.id, kept(marker)));
+    };
+    let id = run.id.clone();
+    let turn = prepare_follow(
+        data_dir,
+        broker,
+        own_store,
+        run,
+        config,
+        guard,
+        prompt,
+        ask.no_review,
+    )?;
+    let (_, run) = session_to_change(data_dir, &id)?;
+    let marker = take_back(&run)?;
+    let failure = turn.start(Some(marker));
+    let deadline = Instant::now() + BEGIN_WAIT;
+    loop {
+        match failure.recv_timeout(Duration::from_millis(50)) {
+            Ok(why) => {
+                let files = match ask.restore_files {
+                    true => " Their file changes stay undone.",
+                    false => "",
+                };
+                return Err(format!(
+                    "The new message could not start, so the old ones are back.{files} {why}"
+                ));
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let since = store.list_events_after(&id, marker).unwrap_or_default();
+                if crate::rewind::is_replaced(&since, marker) || Instant::now() >= deadline {
+                    break;
+                }
+            }
+        }
+    }
+    Ok((id, kept(marker)))
+}
+
+fn execute_bring_back(
+    data_dir: &Path,
+    broker: &Arc<Mutex<Broker>>,
+    run_id: &str,
+    marker: i64,
+) -> Result<(String, Option<i64>), String> {
+    let (store, run) = session_to_change(data_dir, run_id)?;
+    let _guard = stop_and_reserve(data_dir, broker, &run.id)?;
+    let (_, run) = session_to_change(data_dir, &run.id)?;
+    crate::rewind::bring_back(&store, &run, marker).map_err(|e| told(&e))?;
+    Ok((run.id, None))
+}
+
+fn reply_conversation_changed(
+    data_dir: &Path,
+    broker: &Arc<Mutex<Broker>>,
+    writer: &mut ClientWriter,
+    req_id: &Option<String>,
+    changed: Result<(String, Option<i64>), String>,
+) {
+    let reply = match changed {
+        Ok((run_id, marker)) => ServerMessage::ConversationChanged { run_id, marker },
+        Err(message) => ServerMessage::Error { message },
+    };
+    send_reply(writer, req_id.as_deref(), &reply);
+    let snapshot = build_snapshot(data_dir, 50, broker);
+    if let Ok(mut b) = broker.lock() {
+        b.broadcast(&snapshot);
+    }
 }
 
 fn execute_compact(
@@ -7374,13 +7599,150 @@ mod tests {
 
         let lead = store.get_run("lead").unwrap().unwrap();
         let last = store.list_events("lead").unwrap().last().unwrap().seq;
-        crate::rewind::rewind_message(&store, &lead, last, last, None).unwrap();
+        let undone = crate::rewind::Messages::find(&store, &lead, last, last, &[]).unwrap();
+        undone.take_back(&store, &lead, false).unwrap();
         assert_eq!(status_of(&store, "lead"), RunStatus::Cancelled);
         assert!(store.runs_to_resume(i64::MAX).unwrap().is_empty());
         assert!(waiting("lead").is_empty(), "{:?}", waiting("lead"));
         let lead = store.get_run("lead").unwrap().unwrap();
         assert!(!resume_message(&store, &lead).contains("delete the old reports"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The turn stops by itself once it is asked to, and nothing is lost when a step fails.
+    #[test]
+    fn a_message_is_taken_back_while_the_agent_works() {
+        let (dir, store) = cut_off_pair();
+        let say = |role: &str, text: &str| {
+            let text = text.to_owned();
+            store
+                .append_event("lead", 0, role, &AgentEvent::TextDelta { text })
+                .unwrap();
+        };
+        say("user", "delete the old reports");
+        let asked = store.list_events("lead").unwrap().last().unwrap().seq;
+        let broker = Arc::new(Mutex::new(Broker::new()));
+        let work = || {
+            let stop = Arc::new(AtomicBool::new(false));
+            let turn = ActiveRunGuard::try_reserve_existing(
+                Arc::clone(&broker),
+                "lead".to_owned(),
+                Arc::clone(&stop),
+                usize::MAX,
+            )
+            .unwrap();
+            thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                drop(turn);
+            })
+        };
+        let said = || {
+            let (_, active) = crate::engine::active_transcript(store.list_events("lead").unwrap());
+            active.iter().any(|e| e.seq == asked)
+        };
+        let ask = |before_seq, prompt: Option<&str>| {
+            let ask = TakeBack {
+                run_id: "lead".to_owned(),
+                before_seq,
+                seen_seq: asked,
+                own: Vec::new(),
+                restore_files: false,
+                prompt: prompt.map(str::to_owned),
+                no_review: true,
+            };
+            execute_take_back(&dir, &broker, &ask)
+        };
+
+        // A request that cannot work stops nobody.
+        let turn = work();
+        let err = ask(asked + 40, None).unwrap_err();
+        assert_eq!(err, "This message is no longer in the chat.");
+        assert!(!turn.is_finished());
+
+        say("hunter", "said since the user looked");
+        let (_, marker) = ask(asked, None).unwrap();
+        turn.join().unwrap();
+        assert!(!said());
+        assert!(broker.lock().unwrap().active_runs.is_empty());
+
+        // The same for the way back.
+        let turn = work();
+        execute_bring_back(&dir, &broker, "lead", marker.unwrap()).unwrap();
+        turn.join().unwrap();
+        assert!(said());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Whether the new turn cannot be prepared or ends before its message is in the chat, and
+    /// whether or not the files were to be put back: the old messages are there.
+    #[test]
+    fn messages_are_not_lost_when_the_new_one_cannot_start() {
+        for (restore_files, ends_early) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let (dir, store) = cut_off_pair();
+            let repo = dir.join("files");
+            fs::create_dir(&repo).unwrap();
+            init_test_repo(&repo);
+            let file = repo.join("report.txt");
+            fs::write(&file, "before").unwrap();
+            let run = store.get_run("child").unwrap().unwrap();
+            let writes = crate::rewind::Writes::UserCheckout;
+            // The prompt of the run is the first message.
+            let turn = crate::rewind::TurnRecorder::start(&store, &repo, &run.id, Some(2), writes);
+            let text = "delete the old reports".to_owned();
+            store
+                .append_event("child", 0, "user", &AgentEvent::TextDelta { text })
+                .unwrap();
+            let asked = store.list_events("child").unwrap().last().unwrap().seq;
+            fs::write(&file, "after").unwrap();
+            drop(turn.expect("record the turn"));
+            store.stop_waiting("child", StoppedBy::User).unwrap();
+
+            let db = rusqlite::Connection::open(dir.join("state.db")).unwrap();
+            if ends_early {
+                // The lead works in a worktree that the subagent is not in.
+                let copy = dir.join("copy");
+                fs::create_dir(&copy).unwrap();
+                db.execute(
+                    "UPDATE runs SET worktree_path = ?1 WHERE id = 'lead'",
+                    [copy.display().to_string()],
+                )
+                .unwrap();
+            } else {
+                db.execute("UPDATE runs SET bot_id = 'nobody' WHERE id = 'child'", [])
+                    .unwrap();
+            }
+            let broker = Arc::new(Mutex::new(Broker::new()));
+            let ask = TakeBack {
+                run_id: "child".to_owned(),
+                before_seq: asked,
+                seen_seq: asked,
+                own: Vec::new(),
+                restore_files,
+                prompt: Some("keep them".to_owned()),
+                no_review: true,
+            };
+            let case = format!("files: {restore_files}, early end: {ends_early}");
+            let err = execute_take_back(&dir, &broker, &ask).expect_err(&case);
+            assert_eq!(
+                err.contains("stay undone"),
+                restore_files && ends_early,
+                "{err}"
+            );
+            let (_, active) = crate::engine::active_transcript(store.list_events("child").unwrap());
+            assert!(active.iter().any(|e| e.seq == asked), "{case}: {err}");
+            let run = store.get_run("child").unwrap().unwrap();
+            assert_eq!(run.session_id.as_deref(), Some("session-child"), "{case}");
+            // Nothing was touched when the turn could not even be prepared.
+            let left = fs::read_to_string(&file).unwrap();
+            let undone = restore_files && ends_early;
+            assert_eq!(left, if undone { "before" } else { "after" }, "{case}");
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

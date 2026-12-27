@@ -50,6 +50,37 @@ pub(super) fn listed<'p>(paths: impl IntoIterator<Item = &'p RepoPath>) -> Strin
     out
 }
 
+/// The files that undoing the turns in `ends` would put back, newest turn first. `open` is the
+/// snapshot before a turn that still runs. An error means that the undo would be refused.
+pub(super) fn changed_files(
+    dir: &Path,
+    ends: &[String],
+    open: Option<&str>,
+) -> Result<Vec<String>, WorkspaceError> {
+    let git = Git::at(dir);
+    let mut turns = Vec::new();
+    for end in ends {
+        turns.extend(recorded_turns(git, end)?);
+    }
+    refuse_unclear_turns(git, &turns)?;
+    let mut paths: BTreeSet<String> = turns
+        .iter()
+        .flat_map(|turn| turn.changes.keys())
+        .map(|path| String::from_utf8_lossy(path).into_owned())
+        .collect();
+    if let Some(start) = open {
+        let quiet = ["-c", "core.quotePath=false"];
+        let list = |args: &[&str]| git.lines(&[&quiet, args].concat());
+        let known = list(&["ls-tree", "-r", "--name-only", "--full-tree", start])?;
+        let new = list(&["ls-files", "--others", "--exclude-standard"])?;
+        // An untracked file is in the snapshot, but not in the index that `diff` looks at.
+        let differs = list(&["diff", "--name-only", "--no-ext-diff", start])?;
+        paths.extend(differs.difference(&new).cloned());
+        paths.extend(new.difference(&known).cloned());
+    }
+    Ok(paths.into_iter().collect())
+}
+
 /// A work tree no turn or merge of Dingo works in while this is held.
 pub(crate) struct LockedWorkTree {
     dir: PathBuf,
