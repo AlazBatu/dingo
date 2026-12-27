@@ -1,12 +1,12 @@
 //! Finds real values in free text: first those that the vault knows, then patterns.
 
-use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::LazyLock;
 
 use regex::Regex;
 
-use crate::fold::{self, Word};
+use crate::apart::{self, Touch};
+use crate::fold;
 use crate::pseudonym::{EMAIL, IBAN, PHONE, TCKN};
 
 /// A part of a text that must not stay.
@@ -17,137 +17,203 @@ pub struct Span {
 }
 
 struct Known {
-    words: Vec<String>,
-    /// What stands before the first word and after the last, such as the last point of `A.Ş.`
+    label: String,
+    /// What stands before the first letter and after the last, such as the last point of `A.Ş.`
     before: String,
     after: String,
-    label: String,
+    long: bool,
+    number: bool,
+    /// The last letter is the soft one that it has before a vowel: `Arçeliğ` in `Arçeliği`.
+    soft: bool,
 }
 
-/// The values of a vault, ready for a search that forgives capitals, accents, the signs between
-/// words and Turkish endings.
+/// The values that start with the same letters.
 #[derive(Default)]
-pub struct Finder {
+struct Node {
+    next: Vec<(char, u32)>,
     known: Vec<Known>,
-    by_first_word: HashMap<String, Vec<usize>>,
 }
 
-/// Most signs between two words of one name.
-const GAP: usize = 4;
+/// The values of a vault as a tree of their letters, ready for a search that forgives capitals,
+/// accents, signs and Turkish endings.
+pub struct Finder(Vec<Node>);
+
+impl Default for Finder {
+    fn default() -> Self {
+        Self(vec![Node::default()])
+    }
+}
 
 impl Finder {
     /// Whether the value can be searched for. A short one would be found everywhere.
     pub fn add(&mut self, value: &str, label: &str) -> bool {
         let words = fold::words(value);
         let letters: String = words.iter().map(|word| word.folded.as_str()).collect();
-        let least = if letters.bytes().all(|byte| byte.is_ascii_digit()) {
-            5
-        } else {
-            3
-        };
         let (Some(first), Some(last)) = (words.first(), words.last()) else {
             return false;
         };
-        if letters.chars().count() < least {
+        let number = apart::is_number(&letters);
+        if letters.chars().count() < if number { 5 } else { 3 } {
             return false;
         }
-        let entry = self.by_first_word.entry(first.folded.clone());
-        entry.or_default().push(self.known.len());
-        self.known.push(Known {
-            before: value[..first.range.start].to_owned(),
-            after: value[last.range.end..].to_owned(),
-            words: words.into_iter().map(|word| word.folded).collect(),
-            label: label.to_owned(),
-        });
+        let mut add = |letters: &str, soft: bool| {
+            let known = Known {
+                label: label.to_owned(),
+                before: value[..first.range.start].to_owned(),
+                after: value[last.range.end..].to_owned(),
+                long: apart::is_long(letters),
+                number,
+                soft,
+            };
+            self.node(letters).known.push(known);
+        };
+        add(&letters, false);
+        if let Some(letters) = soften(&letters) {
+            add(&letters, true);
+        }
         true
     }
 
-    /// Parts of `text` that are a known value, in order and without overlap.
+    fn node(&mut self, letters: &str) -> &mut Node {
+        let mut at = 0;
+        for letter in letters.chars() {
+            at = self.child(at, letter).unwrap_or_else(|| {
+                let new = self.0.len();
+                self.0.push(Node::default());
+                self.0[at].next.push((letter, new as u32));
+                new
+            });
+        }
+        &mut self.0[at]
+    }
+
+    fn child(&self, at: usize, letter: char) -> Option<usize> {
+        let mut next = self.0[at].next.iter();
+        next.find(|(other, _)| *other == letter)
+            .map(|(_, at)| *at as usize)
+    }
+
+    /// Parts of `text` that are a known value, in order and without overlap. A part takes in the
+    /// letters that touch the value, but not a Turkish ending.
     pub fn find(&self, text: &str) -> Vec<Span> {
         let mut spans: Vec<Span> = Vec::new();
-        if self.known.is_empty() {
-            return spans;
-        }
-        let words = fold::words(text);
-        let mut at = 0;
-        while at < words.len() {
-            let found = self
-                .candidates(&words[at].folded)
-                .filter_map(|known| Some((matches(known, text, &words[at..])?, known)))
-                .max_by_key(|((range, _), _)| range.end);
-            if let Some(((range, count), known)) = found {
-                spans.push(Span {
-                    range,
-                    label: known.label.clone(),
-                });
-                at += count;
-            } else {
-                at += 1;
+        let mut end = 0;
+        // What touches a value is only added when all are found: in `AliAyşe Yılmaz` it is a name.
+        let mut touching = Vec::new();
+        for (at, c) in text.char_indices() {
+            if at < end || !c.is_alphanumeric() {
+                continue;
+            }
+            let is_apart = || apart::touch(text, at) == Touch::Apart;
+            if let Some((span, more)) = self.starting(text, at, &is_apart) {
+                end = span.range.end;
+                touching.push(more);
+                spans.push(span);
             }
         }
-        spans
+        for (span, more) in spans.iter_mut().zip(touching) {
+            span.range.end += more;
+        }
+        join(spans, Vec::new())
     }
 
-    fn candidates<'a>(&'a self, word: &'a str) -> impl Iterator<Item = &'a Known> {
-        // The first word is also the last one of a name with one word, and can have an ending.
-        let ends = word.char_indices().map(|(at, c)| at + c.len_utf8());
-        let starts = ends.map(|end| &word[..end]);
-        let hard = starts
-            .clone()
-            .filter_map(|start| harden(start).map(std::borrow::Cow::Owned));
-        starts
-            .map(std::borrow::Cow::Borrowed)
-            .chain(hard)
-            .filter_map(|start| self.by_first_word.get(start.as_ref()))
-            .flatten()
-            .map(|&at| &self.known[at])
+    /// The longest value whose first letter is at `start`, and how much after it belongs to it.
+    fn starting(
+        &self,
+        text: &str,
+        start: usize,
+        is_apart: &dyn Fn() -> bool,
+    ) -> Option<(Span, usize)> {
+        let mut found: Option<(Span, usize)> = None;
+        let mut node = 0;
+        let mut last_end = start;
+        let mut one_number = true;
+        for (at, c) in text[start..].char_indices() {
+            if !c.is_alphanumeric() {
+                continue;
+            }
+            let at = start + at;
+            for letter in fold::plain(c) {
+                let Some(next) = self.child(node, letter) else {
+                    return found;
+                };
+                node = next;
+            }
+            one_number &= at == last_end || apart::joins_digits(&text[last_end..at]);
+            last_end = at + c.len_utf8();
+            for known in &self.0[node].known {
+                if known.number && !known.long && !one_number {
+                    continue;
+                }
+                let Some((end, more)) = self.end(known, text, start, last_end, is_apart) else {
+                    continue;
+                };
+                if found.as_ref().is_none_or(|(span, _)| span.range.end <= end) {
+                    let before = text[..start].ends_with(&known.before);
+                    let before = if before { known.before.len() } else { 0 };
+                    let range = start - before..end;
+                    let label = known.label.clone();
+                    found = Some((Span { range, label }, more));
+                }
+            }
+        }
+        found
     }
-}
 
-/// The range of `known` at the start of `words`, and how many words it takes.
-fn matches(known: &Known, text: &str, words: &[Word]) -> Option<(Range<usize>, usize)> {
-    let words = words.get(..known.words.len())?;
-    let gaps = words
-        .windows(2)
-        .all(|pair| text[pair[0].range.end..pair[1].range.start].chars().count() <= GAP);
-    let (last, first) = words.split_last()?;
-    let (known_last, known_first) = known.words.split_last()?;
-    let same = first
-        .iter()
-        .zip(known_first)
-        .all(|(word, known)| word.folded == *known);
-    if !gaps || !same {
-        return None;
-    }
-    let letters = known_last.chars().count();
-    let mut end = fold::end_of_letters(text, last, letters);
-    if last.folded != *known_last {
-        let start: String = last.folded.chars().take(letters).collect();
-        let ending = &last.folded[start.len()..];
-        let softened = harden(&start).as_ref() == Some(known_last)
-            && ending.starts_with(['a', 'e', 'i', 'o', 'u']);
-        if letters < 3 || !(start == *known_last || softened) || !ENDING.is_match(ending) {
+    /// Where the value ends if the letters from `start` to `end`, which are all of `known`, are the
+    /// value there. The second number is as in [`Finder::starting`].
+    fn end(
+        &self,
+        known: &Known,
+        text: &str,
+        start: usize,
+        end: usize,
+        is_apart: &dyn Fn() -> bool,
+    ) -> Option<(usize, usize)> {
+        let end = end + run(&text[end..], fold::is_silent);
+        let rest = &text[end..][..run(&text[end..], fold::in_word)];
+        if known.soft && !fold::loose(rest).starts_with(['a', 'e', 'i', 'o', 'u']) {
             return None;
         }
-    } else if text[end..].starts_with(&known.after) {
-        end += known.after.len();
+        let touch = apart::touch(text, end);
+        let ends = touch == Touch::Apart;
+        let has_ending = || {
+            // `TelAliDan`: a capital starts a word of its own.
+            !(ends && rest.starts_with(char::is_uppercase))
+                && ENDING.is_match(&fold::loose(rest))
+                // What looks like an ending can be the next name.
+                && self.starting(text, end, &|| true).is_none()
+        };
+        let starts_with_capital = text[start..].starts_with(char::is_uppercase);
+        let counts = known.long
+            || is_apart()
+                && !(known.number && touch == Touch::Number)
+                && (ends && !known.soft || starts_with_capital && has_ending());
+        if !counts {
+            return None;
+        }
+        if rest.is_empty() {
+            let after = text[end..].starts_with(&known.after);
+            return Some((end + if after { known.after.len() } else { 0 }, 0));
+        }
+        Some((end, if has_ending() { 0 } else { rest.len() }))
     }
-    let mut start = words[0].range.start;
-    if text[..start].ends_with(&known.before) {
-        start -= known.before.len();
-    }
-    Some((start..end, words.len()))
 }
 
-/// `Arçeliğ` in `Arçeliği` is `Arçelik`: the last letter is soft before a vowel.
-fn harden(start: &str) -> Option<String> {
-    let hard = match start.chars().last()? {
-        'g' => 'k',
-        'b' => 'p',
-        'd' => 't',
+/// How many bytes at the start of `text` fit.
+fn run(text: &str, fits: impl Fn(char) -> bool) -> usize {
+    text.len() - text.trim_start_matches(fits).len()
+}
+
+/// `arcelik` as it is written before a vowel: `arcelig`.
+fn soften(letters: &str) -> Option<String> {
+    let soft = match letters.chars().last()? {
+        'k' => 'g',
+        'p' => 'b',
+        't' => 'd',
         _ => return None,
     };
-    Some(format!("{}{hard}", &start[..start.len() - 1]))
+    Some(format!("{}{soft}", &letters[..letters.len() - 1]))
 }
 
 /// Turkish endings without accents, for names that are written without an apostrophe.
@@ -423,7 +489,12 @@ mod tests {
         ] {
             assert_eq!(found(&finder, text), [name], "{text}");
         }
-        assert_eq!(found(&finder, "Kayacık Kayseri Arçelikon"), [""; 0]);
+        assert_eq!(found(&finder, "Kayacık Kayseri kayalardan"), [""; 0]);
+        // It has six letters or more, so whatever touches it is hidden with it.
+        assert_eq!(
+            found(&finder, "Arçelikon Telarçelikten"),
+            ["Arçelikon", "arçelik"]
+        );
     }
 
     #[test]

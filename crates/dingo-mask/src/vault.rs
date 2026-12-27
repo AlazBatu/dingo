@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::detect::Finder;
 use crate::key::{random_bytes, to_hex, Key, KeySource};
+use crate::leak::{Care, Search};
 use crate::number::Factor;
 use crate::pseudonym::{Found, Labels};
 use crate::{files, fold, Error, Result};
@@ -314,13 +315,36 @@ impl Vault {
     /// they are more than a name.
     pub(crate) fn finder(&self, shown: &HashSet<String>) -> Finder {
         let mut finder = Finder::default();
-        for entry in &self.contents.entries {
-            let is_shown = || shown.contains(&fold::same_value_key(&entry.value));
-            if entry.named || is_distinct(&entry.value) && !is_shown() {
+        for (entry, care) in self.cared_for(shown) {
+            if care == Care::Hide {
                 finder.add(&entry.value, &entry.label);
             }
         }
         finder
+    }
+
+    /// The last check of a copy, for the same values and for those that are only counted.
+    pub(crate) fn search(&self, shown: &HashSet<String>) -> Search {
+        let values = self.cared_for(shown);
+        Search::new(values.map(|(entry, care)| (entry.value.as_str(), care)))
+    }
+
+    fn cared_for<'a>(
+        &'a self,
+        shown: &'a HashSet<String>,
+    ) -> impl Iterator<Item = (&'a Entry, Care)> {
+        self.contents.entries.iter().filter_map(|entry| {
+            if entry.named {
+                return Some((entry, Care::Hide));
+            }
+            let is_shown = shown.contains(&fold::same_value_key(&entry.value));
+            let care = if is_distinct(&entry.value) {
+                Care::Hide
+            } else {
+                Care::Count
+            };
+            (!is_shown).then_some((entry, care))
+        })
     }
 
     /// Whether the key is in `text`.

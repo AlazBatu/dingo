@@ -176,6 +176,20 @@ fn show_masked(report: &Report) -> ExitCode {
             println!("  {file}: {what}");
         }
     }
+    if !report.left.is_empty() {
+        println!("Read these before you share them. Places that may show a value, and stayed:");
+        for left in &report.left {
+            let reasons = [
+                (left.inside, "inside other words"),
+                (left.tiny, "too short"),
+                (left.unnamed, "from places without a rule"),
+            ];
+            let reasons = reasons.iter().filter(|(count, _)| *count > 0);
+            let reasons = reasons.map(|(count, what)| format!("{count} {what}"));
+            let reasons = reasons.collect::<Vec<_>>().join(", ");
+            println!("  {}: {reasons}", left.file);
+        }
+    }
     if report.free_text > 0 {
         println!(
             "Read the {} text files before you share them: only names that the vault knows are \
