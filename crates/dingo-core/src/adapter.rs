@@ -811,7 +811,7 @@ fn check_codex_profile(
     working_dir: &std::path::Path,
 ) -> Result<(), AdapterError> {
     let mut cmd = agent_command(binary)?;
-    for value in crate::sandbox::codex_profile(data_dir, false, None)
+    for value in crate::sandbox::codex_profile(data_dir, working_dir, false, None)
         .map_err(AdapterError::ExecutionFailed)?
     {
         cmd.arg("-c").arg(value);

@@ -749,6 +749,86 @@ pub fn landlock_writable_paths(
     paths
 }
 
+/// Rules that keep a sandboxed CLI from writing what decides about its rights at a later start:
+/// the files that [`crate::permissions`] asks about, in the project it works in and in `home`.
+/// Dingo's question does not reach a CLI's own shell, so here the write fails.
+///
+/// Only the top of the project counts. Packages below it bring files with the same names, and an
+/// install has to write those. `~/.claude.json` stays open: Claude Code keeps its sessions there.
+/// Landlock cannot take a path back out of a writable folder, so Linux has no such rules.
+#[cfg(target_os = "macos")]
+fn rights_rules(roots: &[PathBuf], home: Option<&Path>) -> String {
+    const CLAUDE: &str = r"\.claude(/settings[^/]*\.json|/hooks(/.*)?)";
+    const CODEX: &str = r"\.codex(/config\.toml|/hooks\.json|/(hooks|rules)(/.*)?)";
+    const GIT: &str = r"(/hooks(/.*)?|/config|/config\.worktree)";
+    let deny = |folder: &Path, names: &str| {
+        let folder = any_case(&regex_of(folder));
+        let rule = format!("(regex #\"^{folder}{}$\")", any_case(names));
+        // A second name for the file would be free of the rule for the first.
+        format!("(deny file-write* {rule})\n(deny file-link {rule})\n")
+    };
+    let mut rules = String::new();
+    for root in roots.iter().map(|root| canonicalize(root)) {
+        // The folders themselves too: one could be moved away, changed and put back.
+        rules += &deny(&root, r"/\.mcp\.json");
+        rules += &deny(&root, r"/\.dingo(/.*)?");
+        rules += &deny(&root, &format!("/{CLAUDE}?"));
+        rules += &deny(&root, &format!("/{CODEX}?"));
+        // Without a repository `git init` has to work.
+        if let Some(git) = git_folder(&root) {
+            rules += &deny(&root, r"/\.git");
+            rules += &deny(&git, GIT);
+        }
+        let itself = escape_path_str(&root.to_string_lossy());
+        rules += &format!("(deny file-write-unlink (literal \"{itself}\"))\n");
+    }
+    if let Some(home) = home.map(canonicalize) {
+        for (folder, names) in [(".claude", CLAUDE), (".codex", CODEX)] {
+            // A CLI makes its own folder at its first start.
+            let optional = if home.join(folder).exists() { "?" } else { "" };
+            rules += &deny(&home, &format!("/{names}{optional}"));
+        }
+        rules += &deny(&home, r"/\.dingo(/.*)?");
+    }
+    rules
+}
+
+/// The folder with the hooks and the configuration of the repository at `root`, which for a
+/// linked worktree is that of the main checkout. `None` without a repository.
+#[cfg(target_os = "macos")]
+fn git_folder(root: &Path) -> Option<PathBuf> {
+    let own = root.join(".git");
+    let common = crate::workspace::run_git(root, &["rev-parse", "--git-common-dir"]);
+    let shared = common.map_or(own.clone(), |dir| canonicalize(&root.join(dir)));
+    own.exists().then_some(shared)
+}
+
+/// `path` as a pattern that matches only itself. A quote would end the pattern.
+#[cfg(target_os = "macos")]
+fn regex_of(path: &Path) -> String {
+    let mut out = String::new();
+    for c in path.to_string_lossy().chars() {
+        match c {
+            '"' => out.push('.'),
+            c if c.is_ascii_punctuation() && !matches!(c, '/' | '-' | '_') => out.extend(['\\', c]),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// The pattern with each letter in both cases, since the disk of a Mac does not tell them apart.
+#[cfg(target_os = "macos")]
+fn any_case(pattern: &str) -> String {
+    let both = |c: char| match c {
+        c if c.is_ascii_alphabetic() => {
+            format!("[{}{}]", c.to_ascii_lowercase(), c.to_ascii_uppercase())
+        }
+        c => c.to_string(),
+    };
+    pattern.chars().map(both).collect()
+}
+
 /// Returns per-vendor CLI state/config/cache directories that external CLI subprocesses
 /// need write access to when running inside an OS sandbox.
 pub fn cli_state_writable_paths(home: &Path, binary: &str) -> Vec<PathBuf> {
@@ -769,6 +849,7 @@ pub(crate) const CODEX_PROFILE: &str = "dingo-run";
 #[cfg(target_os = "macos")]
 pub(crate) fn codex_profile(
     data_dir: &Path,
+    workspace_root: &Path,
     may_write: bool,
     build_cache: Option<PathBuf>,
 ) -> Result<[String; 2], String> {
@@ -781,6 +862,12 @@ pub(crate) fn codex_profile(
         let build_cache = build_cache.or_else(env_cargo_target_dir);
         for path in cfg.extra_writable.iter().chain(&caches).chain(&build_cache) {
             files.insert(canonicalize(path), "write");
+        }
+    }
+    if may_write && cfg.mode != SandboxMode::Off {
+        // What `rights_rules` keeps from the other CLIs and Codex does not protect by itself.
+        for name in [".mcp.json", ".claude", ".dingo"] {
+            files.insert(canonicalize(workspace_root).join(name), "read");
         }
     }
     for path in database_files(data_dir)? {
@@ -919,7 +1006,8 @@ pub fn sandbox_external_cli_command(
         .get_args()
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
-    let (wrapped_prog, wrapped_args) = try_wrap_command_with_denied_exec(
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+    let (wrapped_prog, mut wrapped_args) = try_wrap_command_with_denied_exec(
         mode,
         SandboxNetwork::Allow,
         workspace_root,
@@ -928,6 +1016,17 @@ pub fn sandbox_external_cli_command(
         &args,
         &[],
     )?;
+
+    // The profile follows `-p`. With the sandbox off, the CLI's own question to the user counts.
+    #[cfg(target_os = "macos")]
+    if let (true, Some(profile)) = (mode != SandboxMode::Off, wrapped_args.get_mut(1)) {
+        let mut roots = vec![workspace_root.to_path_buf()];
+        // The user may have opened a whole repository, such as the one of a worktree.
+        let opened = writable.iter().filter(|root| root.join(".git").exists());
+        roots.extend(opened.cloned());
+        let home = crate::config::user_home_dir();
+        profile.push_str(&rights_rules(&roots, home.as_deref()));
+    }
 
     if wrapped_prog != program {
         let mut rebuilt = std::process::Command::new(wrapped_prog);
@@ -1203,7 +1302,7 @@ mod tests {
         std::fs::create_dir_all(&extra).unwrap();
         let profile = |mode, may_write| {
             let _sandbox = enter_sandbox(mode, vec![extra.clone()], SandboxNetwork::Allow);
-            let text = codex_profile(&data, may_write, Some(data.join("target")))
+            let text = codex_profile(&data, &data, may_write, Some(data.join("target")))
                 .unwrap()
                 .join("\n");
             let parsed: toml::Table = text.parse().unwrap();
@@ -1217,6 +1316,11 @@ mod tests {
         assert_eq!(writes["filesystem"][&extra].as_str(), Some("write"));
         let target = data.join("target").to_str().unwrap().to_owned();
         assert_eq!(writes["filesystem"][&target].as_str(), Some("write"));
+        let rights = canonicalize(&data).join(".mcp.json");
+        let rights = rights.to_str().unwrap();
+        assert!(writes["filesystem"].get(rights).is_none());
+        let confined = profile(SandboxMode::WorkspaceWrite, true);
+        assert_eq!(confined["filesystem"][rights].as_str(), Some("read"));
         for reads in [
             profile(SandboxMode::Off, false),
             profile(SandboxMode::ReadOnly, true),
@@ -1229,6 +1333,92 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_rules_for_rights_name_the_right_files_and_compile() {
+        let base = std::env::temp_dir().join(format!("dingo (rights)+{}", uuid::Uuid::new_v4()));
+        let (root, home) = (base.join("my \"proj\""), base.join("home"));
+        for dir in [&root, &home.join(".claude")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let rules_now = || rights_rules(std::slice::from_ref(&root), Some(&home));
+        let denied = |rules: &str, path: &Path| {
+            rules
+                .lines()
+                .filter_map(|rule| {
+                    rule.strip_prefix("(deny file-write* (regex #\"")?
+                        .strip_suffix("\"))")
+                })
+                .any(|rule| {
+                    regex::Regex::new(rule)
+                        .unwrap()
+                        .is_match(path.to_str().unwrap())
+                })
+        };
+        let (real_root, real_home) = (canonicalize(&root), canonicalize(&home));
+
+        // Before there is a repository, `git init` works. So does the first start of Codex.
+        let rules = rules_now();
+        for open in [".git", ".git/config", ".git/hooks/pre-commit.sample"] {
+            assert!(!denied(&rules, &real_root.join(open)), "{open}");
+        }
+        assert!(!denied(&rules, &real_home.join(".codex")));
+        assert!(denied(&rules, &real_home.join(".codex/config.toml")));
+
+        crate::workspace::run_git(&root, &["init", "-q"]).unwrap();
+        let rules = rules_now();
+        for file in [
+            ".mcp.json",
+            ".MCP.json",
+            ".claude",
+            ".claude/settings.json",
+            ".Claude/Settings.local.json",
+            ".claude/hooks/a/b.sh",
+            ".codex/config.toml",
+            ".codex/hooks.json",
+            ".codex/rules/default.rules",
+            ".dingo/config.toml",
+            ".git",
+            ".git/config",
+            ".git/hooks",
+            ".git/hooks/pre-commit",
+        ] {
+            assert!(denied(&rules, &real_root.join(file)), "{file}");
+        }
+        for file in [
+            "",
+            "src/lib.rs",
+            "node_modules/x/.claude/settings.json",
+            "xmcp.json",
+            ".claude/agents/a.md",
+            ".gitignore",
+            ".git/index.lock",
+            ".git/config.lock",
+            ".git/HEAD",
+            ".git/refs/heads/hooks",
+            ".git/worktrees/x/HEAD",
+        ] {
+            assert!(!denied(&rules, &real_root.join(file)), "{file}");
+        }
+        assert!(denied(&rules, &real_home.join(".claude/settings.json")));
+        for file in [
+            ".claude.json",
+            ".claude/projects/x/session.jsonl",
+            ".codex/sessions/a",
+        ] {
+            assert!(!denied(&rules, &real_home.join(file)), "{file}");
+        }
+
+        // 65 is a profile that does not compile. Inside another sandbox a good one ends with 71.
+        let profile = format!("(version 1)\n(allow default)\n{rules}");
+        let tried = std::process::Command::new(SANDBOX_EXEC)
+            .args(["-p", &profile, "/usr/bin/true"])
+            .output()
+            .unwrap();
+        assert!(matches!(tried.status.code(), Some(0 | 71)), "{tried:?}");
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

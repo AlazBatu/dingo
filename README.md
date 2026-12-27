@@ -243,6 +243,7 @@ Your own settings live in `~/.dingo` and need no approval. A repository's file o
 
 - **Scripts are not covered.** Approving `./scripts/check.sh` approves that command, not the file. The file can change later, and in a worktree run the copy that runs is one the agent can edit. The same goes for files outside the listed folders that a vendor CLI's settings start or load.
 - **Agents cannot approve or revoke.** `dingo trust approve` and `dingo trust revoke` are refused inside a Dingo run. Dingo looks at `DINGO_RUN_ID` and at the programs above the command, so unsetting the variable does not help. One gap remains: a process that detached itself, so that the one that started it has ended, no longer shows where it came from. To limit where an agent's shell can write, set `sandbox = "workspace_write"` in `~/.dingo/config.toml` (macOS and Linux).
+- **Files that give rights ask first.** Before an agent writes to `.mcp.json`, to the settings and hooks of Claude Code and Codex, to `.git/hooks` or to `.dingo`, Dingo asks you, in the project and in your home folder. `.git/config` stays closed. With **Full access** nothing asks. Dingo judges a shell command by its text, so a script that writes such a file by itself is not noticed. With that sandbox on, Claude Code, OpenCode, agy and Codex cannot write these files on macOS at all. `git push -u` and `git branch -m` then report that they cannot write `.git/config`. On Linux the sandbox cannot close single files in a folder that is open.
 
 ### What agents may do
 
