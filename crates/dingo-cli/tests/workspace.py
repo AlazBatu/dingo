@@ -6248,6 +6248,137 @@ def test_sent_message_travels_from_the_box():
     assert not problems, problems
 
 
+def test_sent_message_when_the_answer_fails():
+    """A lost answer never sends a message twice, never holds up the next one, and a stop never hides one."""
+    saved, count, problems = [dict(r) for r in runs], len(events), []
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+
+        def chat(status):
+            """A session, what it was sent, what it has recorded, and what waits in its inbox."""
+            runs[:] = [dict(r) for r in saved]
+            runs[1]["status"] = status
+            page = browser.new_page(viewport={"width": 1360, "height": 860}, reduced_motion="reduce")
+            page.set_default_timeout(4000)
+            page.on("pageerror", lambda e: problems.append(str(e)))
+            held, sent, recorded, inbox = [], [], [], []
+
+            def handler(route):
+                url = route.request.url
+                path = url.split("?")[0]
+                if path.endswith(("/follow", "/steer")):
+                    body = route.request.post_data_json
+                    sent.append((path.rsplit("/", 1)[1], body.get("prompt") or body["body"], body.get("message_id") or body["id"]))
+                    return held.append(route)
+                if path.endswith("/zephyr/inbox"):
+                    return route.fulfill(json=dict(messages=[dict(id=one) for one in inbox]))
+                if path.endswith("/events"):
+                    after = int(url.split("after=")[1].split("&")[0]) if "after=" in url else -1
+                    return route.fulfill(json=dict(events=[e for e in events + recorded if e["seq"] > after], truncated=False))
+                respond(route)
+
+            def record(text):
+                recorded.append(dict(seq=count + 1 + len(recorded), role="user", created_at_ms=NOW, event=dict(type="text_delta", text=text)))
+                news()
+
+            def news(**change):
+                runs[1].update(updated_at_ms=runs[1]["updated_at_ms"] + 1, **change)
+                refresh(page)
+                page.wait_for_timeout(250)
+
+            def send(text):
+                page.fill("#main-input", text)
+                page.press("#main-input", "Enter")
+                page.wait_for_timeout(150)
+
+            def fail():
+                held.pop().fulfill(status=500, json=dict(error="the answer was lost"))
+                page.wait_for_timeout(250)
+
+            page.route("**/*", handler)
+            page.goto(PRIVATE_LINK)
+            expect(page.locator("#run-files button")).to_have_count(2)
+            page.wait_for_timeout(200)
+            page.bubble = lambda text: page.locator("#timeline .msg-user", has_text=text)
+            return page, held, sent, inbox, record, news, send, fail
+
+        # Recorded first, then the answer is lost: it arrived, and the next message goes out.
+        page, held, sent, inbox, record, news, send, fail = chat("completed")
+        send("First one")
+        record("First one")
+        fail()
+        expect(page.bubble("First one")).to_have_count(1)
+        expect(page.bubble("First one").locator(".msg-wait")).to_have_count(0)
+        send("Second one")
+        assert [text for _, text, _ in sent] == ["First one", "Second one"], sent
+        page.close()
+
+        # The same for a working agent, in both orders. When it rests, nothing goes a second time.
+        for recorded_first in (True, False):
+            page, held, sent, inbox, record, news, send, fail = chat("running")
+            send("Use tabs")
+            for step in ((lambda: record("Use tabs")), fail)[::1 if recorded_first else -1]:
+                step()
+            news(status="completed")
+            expect(page.bubble("Use tabs")).to_have_count(1)
+            expect(page.bubble("Use tabs").locator(".msg-wait")).to_have_count(0)
+            assert len(sent) == 1, sent
+            page.close()
+
+        # Nobody knows whether it arrived: trying again looks first, and sends the same ID.
+        for arrived in (True, False):
+            page, held, sent, inbox, record, news, send, fail = chat("running")
+            send("Use tabs")
+            fail()
+            expect(page.bubble("Use tabs")).to_contain_text("Not confirmed")
+            if arrived:
+                inbox.append(sent[0][2])
+            page.bubble("Use tabs").get_by_role("button", name="Try again").click()
+            page.wait_for_timeout(300)
+            expect(page.bubble("Use tabs")).to_contain_text("finishes the current step")
+            assert len(sent) == (1 if arrived else 2) and len(set(sent)) == 1, sent
+            page.close()
+
+        # A stopped agent keeps what it has not read, for as long as it takes, also after a reload.
+        page, held, sent, inbox, record, news, send, fail = chat("running")
+        send("Use tabs")
+        inbox.append("later-" + sent[0][2])
+        held.pop().fulfill(json=dict(ok=True))
+        news(status="cancelled")
+        # Minutes pass.
+        page.evaluate("const now = Date.now; Date.now = () => now() + 120000")
+        for _ in range(3):
+            news()
+        expect(page.bubble("Use tabs")).to_contain_text("Goes with your next message")
+        page.reload()
+        expect(page.bubble("Use tabs")).to_contain_text("Goes with your next message")
+        # The next message takes it along.
+        send("Go on")
+        held.pop().fulfill(json=dict(ok=True))
+        inbox.clear()
+        record("Go on")
+        record("Use tabs")
+        for text in ("Go on", "Use tabs"):
+            expect(page.bubble(text)).to_have_count(1)
+            expect(page.bubble(text).locator(".msg-wait")).to_have_count(0)
+        page.close()
+
+        # Read, but the chat never recorded it: it does not wait for ever.
+        page, held, sent, inbox, record, news, send, fail = chat("running")
+        send("Use tabs")
+        held.pop().fulfill(json=dict(ok=True))
+        news(status="cancelled")
+        page.wait_for_timeout(300)
+        page.evaluate("const now = Date.now; Date.now = () => now() + 120000")
+        news()
+        news()
+        expect(page.bubble("Use tabs")).to_have_count(0)
+        browser.close()
+    runs[:] = saved
+    forget_requests()
+    assert not problems, problems
+
+
 if __name__ == "__main__":
     test_public_role_names()
     test_readable_text()
@@ -6255,4 +6386,5 @@ if __name__ == "__main__":
     test_chat_stays_at_the_end()
     test_sent_message_has_its_place_at_once()
     test_sent_message_travels_from_the_box()
+    test_sent_message_when_the_answer_fails()
     test_workspace()
