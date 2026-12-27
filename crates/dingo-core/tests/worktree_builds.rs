@@ -321,7 +321,7 @@ fn what_an_agent_can_write_never_decides_what_the_sandbox_opens() {
     std::env::set_var("CARGO_TARGET_DIR", &target);
     let one = project.worktree("one").worktree_path;
     let own = target.join("dingo-worktrees/one");
-    assert_eq!(opened(&project, &one), [own.clone()]);
+    assert_eq!(opened(&project, &one), std::slice::from_ref(&own));
     // A command in the sandbox may not create the folder around it.
     assert!(own.is_dir());
     let victim = project.folder.join("victim");
