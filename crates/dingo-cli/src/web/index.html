@@ -1084,12 +1084,15 @@
     .waiting-list { gap: 32px; } #waiting-list { width: 100%; } #waiting-list > .settings-row-desc { margin: 0 0 -16px; }
     .waiting-group h2 { margin: 0 0 8px; color: var(--text); font-size: var(--t5); font-weight: 600; }
     .waiting-group h2 small { margin-left: 6px; color: var(--faint); font-size: var(--t2); font-weight: 400; font-variant-numeric: tabular-nums; }
-    .waiting-row { display: flex; align-items: flex-start; gap: 8px 16px; padding: 14px 0; border-top: 1px solid var(--line); }
-    .waiting-row > div:first-child { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+    .waiting-row { display: flex; align-items: flex-start; gap: 8px 16px; padding: 14px 0; border-top: 1px solid var(--line); flex-wrap: wrap; }
+    /* The buttons stand beside the text while it keeps 240 px, and below it otherwise. */
+    .waiting-row > div:first-child { flex: 1 1 240px; min-width: 0; overflow-wrap: anywhere; }
+    .waiting-row.long > div { flex-basis: 100%; }
     .waiting-row strong { color: var(--text); font-size: var(--t4); font-weight: 500; }
     .waiting-row p { margin: 4px 0 0; color: var(--text-2); }
     .waiting-row small { display: block; margin-top: 4px; color: var(--faint); font-size: var(--t2); }
-    .waiting-acts { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
+    .waiting-acts { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
+    .waiting-acts > .btn-secondary { flex-shrink: 1; min-width: 0; height: auto; min-height: var(--ctl); padding-block: 5px; white-space: normal; text-align: left; overflow-wrap: anywhere; }
     .waiting-row form { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
     .waiting-row form input { flex: 1 1 220px; min-width: 0; }
     .waiting-empty { max-width: 46ch; margin: 12vh auto 0; text-align: center; }
@@ -1097,7 +1100,7 @@
     .waiting-empty p { margin: 8px 0 0; color: var(--muted); text-wrap: pretty; }
     .run-decisions { display: flex; flex-direction: column; gap: 16px; max-width: 760px; margin: 24px auto 28px; }
     .run-decisions:empty, .run-decisions[hidden] { display: none; }
-    .decision { padding: 18px 20px 16px; border-radius: var(--r3); background: var(--card); box-shadow: var(--shadow-card); }
+    .decision { padding: 18px 20px 16px; overflow-wrap: anywhere; border-radius: var(--r3); background: var(--card); box-shadow: var(--shadow-card); }
     .waiting-group .decision + .decision { margin-top: 12px; }
     .decision-from { margin: 0; color: var(--muted); font-size: var(--t2); }
     .decision h3 { margin: 4px 0 0; font-size: var(--t5); font-weight: 600; text-wrap: balance; }
@@ -4969,8 +4972,8 @@
       acts.append(plainButton('quiet-btn', a.instead ? 'Something else' : 'Change', function () { decisionDrafts[d.id] = decisionDrafts[d.id] || ''; correct(true); }));
       if (d.id in decisionDrafts) correct(false);
       acts.append(plainButton('quiet-btn', 'Fine', function () { replyDecision(d, { action: 'accept' }, 'Kept', row); }));
-      if (where === 'page' && a.instead) { text.append(acts); acts.style.justifyContent = 'flex-start'; acts.style.marginTop = '10px'; row.append(text); }
-      else row.append(text, acts);
+      row.classList.toggle('long', !!a.instead);
+      row.append(text, acts);
       return row;
     }
 
