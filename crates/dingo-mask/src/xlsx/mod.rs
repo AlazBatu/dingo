@@ -14,6 +14,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
+use crate::leak::Numbers;
 use crate::number::Style;
 use crate::pseudonym::{COLUMN, LINK, NAME, PERSON, SHEET, TABLE, VALUE};
 use crate::rules::{header_key, Rules};
@@ -813,8 +814,9 @@ fn recalculate(workbook: &Xml<'_>, edits: &mut Edits) {
 pub(crate) struct Place {
     pub part: String,
     pub text: String,
-    /// Whether numbers in it can be a value.
-    pub numbers: bool,
+    pub numbers: Numbers,
+    /// It looks like a color or an identifier, which has the letters of short names by chance.
+    pub is_id: bool,
     /// Whether a user wrote it, so that places with a short value are worth a look.
     pub counts: bool,
 }
@@ -827,12 +829,18 @@ pub(crate) fn places(bytes: &[u8]) -> Result<Vec<Place>, Refusal> {
             return Err(Refusal::new("it has a part that dingo-mask does not know"));
         };
         let xml = Xml::parse(text)?;
-        let mut add = |text: &str, numbers: bool, counts: bool| {
+        let mut add = |text: &str, numbers: Numbers, counts: bool| {
             if text.contains(char::is_alphanumeric) && !formula::is_generic(text) {
+                let is_number = crate::number::is_number(text.trim(), Style::Xml);
                 places.push(Place {
                     part: part.name.clone(),
                     text: text.to_owned(),
-                    numbers: numbers && !crate::number::is_number(text.trim(), Style::Xml),
+                    numbers: match numbers {
+                        // The rule of the cell left it or changed it.
+                        Numbers::All if is_number => Numbers::None,
+                        numbers => numbers,
+                    },
+                    is_id: numbers == Numbers::Long && is_id(text),
                     counts,
                 });
             }
@@ -851,22 +859,23 @@ pub(crate) fn places(bytes: &[u8]) -> Result<Vec<Place>, Refusal> {
                         let value = xml.decoded(&attr.value)?;
                         match listed(element, &attr.name) {
                             Some(What::Formula) => {
-                                add(&formula::without_places(&value), false, true);
+                                add(&formula::without_places(&value), Numbers::None, true);
                             }
-                            Some(_) => add(&value, true, true),
-                            None if NAMING.contains(&attr.name.as_str()) => add(&value, true, true),
+                            Some(_) => add(&value, Numbers::All, true),
+                            None if NAMING.contains(&attr.name.as_str()) => {
+                                add(&value, Numbers::All, true);
+                            }
                             None if PLACES.contains(&attr.name.as_str()) => {
-                                add(&formula::without_places(&value), false, false);
+                                add(&formula::without_places(&value), Numbers::None, false);
                             }
-                            None if is_id(&value) => {}
-                            None => add(&value, false, false),
+                            None => add(&value, Numbers::Long, false),
                         }
                     }
                     if at >= whole && matches!(element, "si" | "is" | "p" | "text") {
                         let runs = Runs::below(&xml, at)?;
                         if !runs.text.is_empty() {
                             whole = xml.close(at);
-                            add(&runs.text, true, true);
+                            add(&runs.text, Numbers::All, true);
                         }
                     }
                 }
@@ -883,9 +892,10 @@ pub(crate) fn places(bytes: &[u8]) -> Result<Vec<Place>, Refusal> {
                         continue;
                     }
                     if is_formula {
-                        add(&formula::without_places(&text), false, true);
+                        add(&formula::without_places(&text), Numbers::None, true);
                     } else {
-                        add(&text, !own, !own && at >= whole);
+                        let numbers = if own { Numbers::None } else { Numbers::All };
+                        add(&text, numbers, !own && at >= whole);
                     }
                 }
                 Kind::Comment | Kind::Declaration => {}

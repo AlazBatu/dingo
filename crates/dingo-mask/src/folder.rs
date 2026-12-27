@@ -4,12 +4,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::leak::{Search, Seen, Text};
+use crate::leak::{Numbers, Search, Seen, Text};
 use crate::rules::Rules;
 use crate::turn::{Masker, Refusal, Turn, Unmasker};
 use crate::vault::Vault;
 use crate::xlsx::{self, Notes};
-use crate::{csv, files, Error, Result};
+use crate::{csv, decode, files, Error, Result};
 
 /// The name of the rules file, which is never copied.
 pub const RULES_FILE: &str = "dingo-mask.toml";
@@ -224,7 +224,7 @@ fn look_at_name(
     let (stem, ending) = path.split_at(path.len() - split_ending(name).1.len());
     let mut seen = Seen::default();
     for text in [stem, ending] {
-        seen += look(search, vault, text, true);
+        seen += look(search, vault, text, Numbers::All);
     }
     if seen.leaks > 0 {
         let why = Refusal::new("a real value is left in its name or its folders");
@@ -248,7 +248,12 @@ fn look_at(
     let mut seen = Seen::default();
     if matches!(Kind::of(parts), Some(Kind::Xlsx)) {
         for place in xlsx::places(bytes)? {
-            let mut found = look(search, vault, &place.text, place.numbers);
+            let mut found = Seen::default();
+            if !place.is_id {
+                found = look(search, vault, &place.text, place.numbers);
+            } else if search.is_value(&place.text) {
+                found.leaks = 1;
+            }
             if found.leaks > 0 {
                 return Err(Refusal(format!("a real value is left in {}", place.part)));
             }
@@ -263,10 +268,16 @@ fn look_at(
     if matches!(Kind::of(parts), Some(Kind::Csv)) {
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         for cell in csv::cells(text, &rules.table(&parts.join("/"), None))? {
-            seen += look(search, vault, &cell, !csv::is_number(&cell));
+            let is_number = csv::is_number(&cell);
+            let numbers = if is_number {
+                Numbers::None
+            } else {
+                Numbers::All
+            };
+            seen += look(search, vault, &cell, numbers);
         }
     } else {
-        seen += look(search, vault, text, true);
+        seen += look(search, vault, text, Numbers::All);
     }
     if seen.leaks > 0 {
         return Err(Refusal::new("a real value is left in its text"));
@@ -274,11 +285,18 @@ fn look_at(
     Ok(seen)
 }
 
-fn look(search: &mut Search, vault: &Vault, text: &str, numbers: bool) -> Seen {
-    let known = vault.labels().find(text).into_iter();
-    let known = known.filter(|found| vault.real(found).is_some());
-    let pseudonyms: Vec<_> = known.map(|found| found.range).collect();
-    search.look(&Text { text, numbers }, &pseudonyms)
+fn look(search: &mut Search, vault: &Vault, text: &str, numbers: Numbers) -> Seen {
+    let mut look = |text: &str| {
+        let known = vault.labels().find(text).into_iter();
+        let known = known.filter(|found| vault.real(found).is_some());
+        let pseudonyms: Vec<_> = known.map(|found| found.range).collect();
+        search.look(&Text { text, numbers }, &pseudonyms)
+    };
+    let mut seen = look(text);
+    if let Some(decoded) = decode::decoded(text) {
+        seen.leaks += look(&decoded).leaks;
+    }
+    seen
 }
 
 enum Kind {

@@ -51,6 +51,10 @@ pub struct Form {
     pub ordinary: bool,
     /// It has letters such as `ş`, so that `Sen` is not quite `Şen`.
     pub accents: bool,
+    /// It has one word only.
+    pub single: bool,
+    /// The letters are the ones that it has before a vowel: `Arçeliğ` in `Arçeliği`.
+    pub soft: bool,
 }
 
 impl Form {
@@ -59,11 +63,16 @@ impl Form {
             shape,
             ordinary: true,
             accents: false,
+            single: false,
+            soft: false,
         };
+        let mut count = 0;
         for word in words {
+            count += 1;
             form.ordinary &= is_loose_word(&fold::loose(word));
             form.accents |= !word.is_ascii();
         }
+        form.single = count == 1;
         form
     }
 
@@ -300,8 +309,14 @@ pub fn forms(value: &str, label: &str) -> Vec<(String, Form)> {
     if label != PERSON {
         if let Some((core, _)) = company(value) {
             let words = fold::words(core);
+            let last = words.last().map_or("", |word| &word.folded).to_owned();
             let words: Vec<_> = words.into_iter().map(|word| &core[word.range]).collect();
             add(Shape::Core, &words);
+            if let Some((letters, form)) = forms.first().cloned() {
+                let form = Form { soft: true, ..form };
+                let soft = before_vowel(&letters, &last).into_iter();
+                forms.extend(soft.map(|letters| (letters, form)));
+            }
         }
         return forms;
     }
@@ -349,6 +364,65 @@ pub fn forms(value: &str, label: &str) -> Vec<(String, Form)> {
     forms
 }
 
+/// Words that lose their last vowel before another one, folded: `şehir` and `şehri`.
+const DROPPING: [&str; 47] = [
+    "agiz", "akil", "alin", "asil", "beyin", "boyun", "burun", "cisim", "emir", "fikir", "gogus",
+    "gonul", "hapis", "hukum", "isim", "izin", "kabir", "kadir", "karin", "keyif", "kisim",
+    "metin", "meyil", "nabiz", "nehir", "nesil", "nesir", "nutuk", "ogul", "omur", "omuz", "ozur",
+    "resim", "ritim", "sabir", "sehir", "sekil", "seyir", "sukur", "tavir", "ufuk", "vakif",
+    "vakit", "zehir", "zihin", "zikir", "zulum",
+];
+
+/// Words that double their last letter before a vowel, as in `tıbbı`, `hakkı` and `reddi`.
+const DOUBLING: [(&str, &str); 18] = [
+    ("tip", "tibb"),
+    ("hak", "hakk"),
+    ("his", "hiss"),
+    ("sir", "sirr"),
+    ("hat", "hatt"),
+    ("ret", "redd"),
+    ("zit", "zidd"),
+    ("af", "aff"),
+    ("hac", "hacc"),
+    ("had", "hadd"),
+    ("hal", "hall"),
+    ("zam", "zamm"),
+    ("us", "uss"),
+    ("ser", "serr"),
+    ("rab", "rabb"),
+    ("hub", "hubb"),
+    ("mahal", "mahall"),
+    ("tib", "tibb"),
+];
+
+/// `nehir` as `nehr`, when the word ends like that.
+pub fn drop_vowel(word: &str) -> Option<String> {
+    let last = word.chars().next_back()?;
+    let start = word[..word.len() - last.len_utf8()].strip_suffix(['i', 'u'])?;
+    let is_vowel = |c: char| "aeiou".contains(c);
+    let before = start.chars().next_back().filter(|c| !is_vowel(*c))?;
+    let has_vowel = start[..start.len() - before.len_utf8()].contains(is_vowel);
+    (has_vowel && !is_vowel(last)).then(|| format!("{start}{last}"))
+}
+
+/// The letters of a value as they are before an ending with a vowel, where they are others:
+/// `arcelig` for `arcelik`, `nehr` for `nehir`, `tibb` for `tip`. `last` is its last word.
+pub fn before_vowel(letters: &str, last: &str) -> Vec<String> {
+    let start = letters.strip_suffix(last).unwrap_or("");
+    let mut all = Vec::new();
+    let hard_and_soft = [('k', 'g'), ('p', 'b'), ('t', 'd')];
+    all.extend(hard_and_soft.iter().find_map(|(hard, soft)| {
+        let start = letters.strip_suffix(*hard)?;
+        Some(format!("{start}{soft}"))
+    }));
+    if DROPPING.contains(&last) {
+        all.extend(drop_vowel(last).map(|word| format!("{start}{word}")));
+    }
+    let double = DOUBLING.iter().find(|(word, _)| *word == last);
+    all.extend(double.map(|(_, word)| format!("{start}{word}")));
+    all
+}
+
 /// The words in `range`, also where only a capital starts the next one.
 fn pieces(text: &str, range: Range<usize>) -> Vec<Range<usize>> {
     let mut pieces = Vec::new();
@@ -371,14 +445,22 @@ fn is_capital(text: &str, piece: &Range<usize>) -> bool {
 }
 
 fn is_loose_word(folded: &str) -> bool {
-    let is = |word: &str| WORDS.loose.contains(word) || PLACES.contains(word);
-    is(folded) || hard(folded).is_some_and(|word| is(&word))
+    WORDS.loose.contains(folded) || PLACES.contains(folded)
 }
 
 fn is_word(text: &str) -> bool {
     let word = fold::same_value_key(text);
     let is = |word: &str| WORDS.exact.contains(word);
-    is(&word) || hard(&word).is_some_and(|word| is(&word))
+    is(&word) || is_changed(text) || hard(&word).is_some_and(|word| is(&word))
+}
+
+/// Whether `text` is one of the words above as it is before a vowel.
+fn is_changed(text: &str) -> bool {
+    let word = fold::loose(text);
+    DOUBLING.iter().any(|(_, double)| *double == word)
+        || DROPPING
+            .iter()
+            .any(|known| drop_vowel(known).as_ref() == Some(&word))
 }
 
 /// `destek` for `desteğ`, which stands before a vowel.
@@ -534,7 +616,7 @@ pub fn read(form: Form, text: &str, range: Range<usize>) -> Reading {
         Shape::Core if !form.ordinary => Reading::Hide,
         Shape::Core if is_glued => {
             let word = &text[first.clone()];
-            if !is_loose_word(&fold::loose(word)) {
+            if !form.single {
                 // Several words without a space, as in an address.
                 return Reading::Hide;
             }

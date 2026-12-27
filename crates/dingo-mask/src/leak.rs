@@ -9,7 +9,7 @@ use icu_normalizer::DecomposingNormalizerBorrowed;
 
 use crate::alias::{self, Form, Reading, Shape};
 use crate::apart::{self, Touch};
-use crate::fold::is_silent;
+use crate::fold::{self, is_silent};
 
 /// Why a value is searched for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -24,8 +24,6 @@ pub enum Care {
 struct Value {
     letters: Vec<u8>,
     form: Form,
-    /// The last letter is soft, which only counts before a vowel.
-    soft: bool,
     care: Care,
     number: bool,
     long: bool,
@@ -67,8 +65,17 @@ impl std::ops::AddAssign for Seen {
 /// One text of a copy.
 pub struct Text<'a> {
     pub text: &'a str,
-    /// Whether numbers in it can be a value. The rules say so for cells that are a number.
-    pub numbers: bool,
+    pub numbers: Numbers,
+}
+
+/// Which numbers in a text can be a value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Numbers {
+    /// None: the rules say so for cells that are a number, and formulas count places.
+    None,
+    /// Only those with so many digits that they are not there by chance.
+    Long,
+    All,
 }
 
 /// All values, and the text that is searched now.
@@ -219,6 +226,14 @@ impl Search {
         seen
     }
 
+    /// Whether `text` is a value and nothing else.
+    pub fn is_value(&self, text: &str) -> bool {
+        let letters = letters_of(text);
+        let mut values = self.sorted[0].at_start(letters.as_bytes());
+        let is_whole = |value: &Value| value.letters.len() == letters.len() && !value.tiny;
+        values.any(|value| value.care == Care::Hide && !value.form.soft && is_whole(value))
+    }
+
     fn read(&mut self, text: &str, pseudonyms: &[Range<usize>]) {
         self.letters.clear();
         self.places.clear();
@@ -243,8 +258,47 @@ impl Search {
     }
 }
 
-/// The letters and digits in `c`, without accents, capitals and other looks: also of wide letters
-/// and of `ﬁ`.
+fn letters_of(text: &str) -> String {
+    let mut all = String::new();
+    text.chars()
+        .for_each(|c| letters(c, |letter| all.push(letter)));
+    all
+}
+
+/// The Latin letter that a letter of another alphabet looks like, or that the Turkish one became
+/// where its code page was read as the Western one: `Karataþ`, `Yýlmaz`.
+fn look_alike(c: char) -> char {
+    match c {
+        'ı' | 'ý' | 'Ý' | 'і' | 'І' | 'Ι' | 'ι' | 'ӏ' | 'Ӏ' => 'i',
+        'þ' | 'Þ' | 'ѕ' | 'Ѕ' => 's',
+        'ð' | 'Ð' | 'ɡ' => 'g',
+        'а' | 'А' | 'Α' | 'α' => 'a',
+        'В' | 'в' | 'Β' | 'β' => 'b',
+        'с' | 'С' | 'ϲ' => 'c',
+        'ԁ' | 'đ' | 'Đ' => 'd',
+        'е' | 'Е' | 'Ε' | 'ε' => 'e',
+        'Н' | 'һ' | 'Һ' | 'Η' | 'ħ' => 'h',
+        'ј' | 'Ј' => 'j',
+        'к' | 'К' | 'Κ' | 'κ' => 'k',
+        'ł' | 'Ł' => 'l',
+        'м' | 'М' | 'Μ' => 'm',
+        'Ν' | 'η' => 'n',
+        'о' | 'О' | 'Ο' | 'ο' | 'ø' | 'Ø' | 'ө' => 'o',
+        'р' | 'Р' | 'Ρ' | 'ρ' => 'p',
+        'ԛ' => 'q',
+        'т' | 'Т' | 'Τ' | 'τ' => 't',
+        'υ' | 'μ' => 'u',
+        'ν' => 'v',
+        'ԝ' => 'w',
+        'х' | 'Х' | 'Χ' | 'χ' => 'x',
+        'у' | 'У' | 'ү' | 'Ү' | 'Υ' | 'γ' => 'y',
+        'Ζ' | 'ζ' => 'z',
+        c => c,
+    }
+}
+
+/// The letters and digits in `c`, without accents, capitals and other looks: also of wide letters,
+/// of `ﬁ` and of letters of other alphabets that nobody can tell from Latin ones.
 fn letters(c: char, mut take: impl FnMut(char)) {
     if c.is_ascii() {
         if c.is_ascii_alphanumeric() {
@@ -252,12 +306,11 @@ fn letters(c: char, mut take: impl FnMut(char)) {
         }
         return;
     }
+    let c = look_alike(c);
     let parts = DecomposingNormalizerBorrowed::new_nfkd().normalize_iter(std::iter::once(c));
-    for letter in parts.flat_map(char::to_lowercase) {
-        match letter {
-            'ı' => take('i'),
-            letter if letter.is_alphanumeric() && !is_silent(letter) => take(letter),
-            _ => {}
+    for letter in parts.map(look_alike).flat_map(char::to_lowercase) {
+        if letter.is_alphanumeric() && !is_silent(letter) {
+            take(letter);
         }
     }
 }
@@ -265,33 +318,31 @@ fn letters(c: char, mut take: impl FnMut(char)) {
 impl Value {
     /// The value, and how it is written before a vowel.
     fn of(value: &str, care: Care) -> Vec<Self> {
-        let mut plain = String::new();
-        value
-            .chars()
-            .for_each(|c| letters(c, |letter| plain.push(letter)));
+        let plain = letters_of(value);
         let count = plain.chars().count();
         let number = apart::is_number(&plain);
         let (least, tiny) = if number { (3, 5) } else { (2, 3) };
         if count < least || care == Care::Count && count < tiny {
             return Vec::new();
         }
+        let form = Form::whole(value);
         let new = |letters: String, soft| Self {
-            form: Form::whole(value),
+            form: Form { soft, ..form },
             long: apart::is_long(&letters),
             letters: letters.into_bytes(),
-            soft,
             care,
             number,
             tiny: count < tiny,
         };
         let mut values = Vec::new();
         if count >= tiny {
-            let hard_and_soft = [('k', 'g'), ('p', 'b'), ('t', 'd')];
-            let soft = hard_and_soft.iter().find_map(|(hard, soft)| {
-                let start = plain.strip_suffix(*hard)?;
-                Some(format!("{start}{soft}"))
-            });
-            values.extend(soft.map(|soft| new(soft, true)));
+            let last = value.split(|c: char| !fold::in_word(c));
+            let last = last.map(letters_of).rfind(|word| !word.is_empty());
+            let last = last.unwrap_or_default();
+            let mut soft = alias::before_vowel(&plain, &last);
+            // The list of such words has gaps, and in a long value no other word looks like this.
+            soft.extend(alias::drop_vowel(&plain).filter(|letters| apart::is_long(letters)));
+            values.extend(soft.into_iter().map(|soft| new(soft, true)));
         }
         values.push(new(plain, false));
         values
@@ -304,7 +355,6 @@ impl Value {
             long: apart::is_long(&letters),
             letters: letters.into_bytes(),
             form,
-            soft: false,
             care: Care::Hide,
             number: false,
             tiny: false,
@@ -315,19 +365,7 @@ impl Value {
     fn at(&self, text: &Text<'_>, range: Range<usize>) -> Seen {
         let whole = text.text;
         let mut seen = Seen::default();
-        if self.form.shape != Shape::Whole {
-            match alias::read(self.form, whole, range) {
-                Reading::Hide => seen.leaks = 1,
-                Reading::Near | Reading::Count => seen.alone = 1,
-                Reading::No => {}
-            }
-            return seen;
-        }
-        if self.number && (!text.numbers || !self.long && !is_one_number(&whole[range.clone()])) {
-            return seen;
-        }
-        let end = apart::touch(whole, range.end);
-        if self.soft {
+        if self.form.soft {
             let next = whole[range.end..].chars().find(|c| !is_silent(*c));
             let mut vowel = false;
             if let Some(next) = next {
@@ -337,6 +375,23 @@ impl Value {
                 return seen;
             }
         }
+        if self.form.shape != Shape::Whole {
+            match alias::read(self.form, whole, range) {
+                Reading::Hide => seen.leaks = 1,
+                Reading::Near | Reading::Count => seen.alone = 1,
+                Reading::No => {}
+            }
+            return seen;
+        }
+        let is_shown = match text.numbers {
+            Numbers::None => true,
+            Numbers::Long => !self.long,
+            Numbers::All => !self.long && !is_one_number(&whole[range.clone()]),
+        };
+        if self.number && is_shown {
+            return seen;
+        }
+        let end = apart::touch(whole, range.end);
         let touches = [apart::touch(whole, range.start), end];
         let is_apart = touches == [Touch::Apart; 2];
         // `Depo 1` in `Depo 12` and 45000 in 145000 are other numbers.

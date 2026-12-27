@@ -290,6 +290,44 @@ fn ids_places_and_formats_of_a_workbook_are_no_names() {
     assert_eq!(desk.files("masked"), ["0.csv", "a.xlsx"]);
 }
 
+/// An attribute that is in no list of the formats, with a number or a code of the vault.
+#[test]
+fn a_number_or_a_code_in_an_unknown_attribute_refuses_the_workbook() {
+    let desk = Desk::new(RULES);
+    desk.write(
+        "real/0.csv",
+        "Yetkili;Maaş\nDede55;4500012345\nFadede;45000\nAda;1\nBE12AF99;2\n",
+    );
+    let cases = [
+        ("a", "4500012345", false),
+        ("b", "Dede55", false),
+        ("c", "fadede", false),
+        ("d", "be12af99", false),
+        // Sizes and colors hold short numbers and names by chance.
+        ("e", "45000", true),
+        ("f", "FF00ADA0", true),
+        ("g", "{00ECE0AA-1ADA-4000-9ECE-0123456789AB}", true),
+    ];
+    for (file, value, _) in cases {
+        let bytes = workbook("Sheet1", &["yok".to_owned()]);
+        let mut archive = ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, text) in unpack(&bytes) {
+            let text = text.replace("</worksheet>", &format!("<x own=\"{value}\"/></worksheet>"));
+            archive
+                .start_file(name, SimpleFileOptions::default())
+                .unwrap();
+            archive.write_all(text.as_bytes()).unwrap();
+        }
+        let bytes = archive.finish().unwrap().into_inner();
+        desk.write(&format!("real/{file}.xlsx"), bytes);
+    }
+    printed(&desk.run(&["mask", "real", "masked"]), 3);
+    let kept = cases.iter().filter(|(_, _, stays)| *stays);
+    let kept = kept.map(|(file, _, _)| format!("{file}.xlsx"));
+    let wanted: Vec<_> = ["0.csv".to_owned()].into_iter().chain(kept).collect();
+    assert_eq!(desk.files("masked"), wanted);
+}
+
 /// The digits of one that only looks like a pseudonym hold the next one, until they are replaced.
 #[test]
 fn text_that_looks_like_pseudonyms_in_a_row_comes_back() {
