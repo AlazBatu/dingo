@@ -1183,6 +1183,10 @@
     @media (hover: hover) { .stop-btn:not(:disabled):hover { background: var(--active); } }
     #dictate-btn[aria-pressed="true"], #room-dictate-btn[aria-pressed="true"] { background: var(--red-soft); color: var(--red); }
     #dictate-status, #room-dictate-status { white-space: nowrap; color: var(--muted); font-size: var(--t2); font-variant-numeric: tabular-nums; }
+    /* Lies exactly over the text box. The hidden copy of the typed text puts the words in their place. */
+    .live-words { position: absolute; overflow: hidden; color: var(--muted); white-space: pre-wrap; overflow-wrap: break-word; pointer-events: none; user-select: none; -webkit-user-select: none; }
+    .live-words > :first-child { visibility: hidden; }
+    .has-live-words::placeholder { color: transparent; }
     #room-compose .room-line #room-help { margin-right: auto; }
     .composer-soul-bar { display: flex; flex-wrap: wrap; gap: 6px; padding: 10px 14px 0; }
     .soul-pill { display: inline-flex; align-items: center; gap: 6px; height: var(--ctl-sm); padding: 0 4px 0 11px; border-radius: var(--rf); background: var(--fill); box-shadow: inset 0 0 0 1px var(--line); color: var(--text-2); font-size: var(--t2); }
@@ -11621,8 +11625,7 @@
       inp.value = learnPrompt(rawArgs);
       setActiveTab('chat');
       inp.focus();
-      inp.style.height = 'auto';
-      inp.style.height = Math.min(inp.scrollHeight, 220) + 'px';
+      growInput(inp);
       if (typeof updateSoulIndicator === 'function') updateSoulIndicator();
       if (typeof setComposerMode === 'function') setComposerMode();
       closeSlashPopup();
@@ -14619,11 +14622,14 @@
       promptHistoryIdx = -1;
       promptHistoryDraft = '';
     }
+    function growInput(input) {
+      input.style.height = 'auto';
+      input.style.height = Math.min(input.scrollHeight, 220) + 'px';
+    }
     function applyPromptHistoryValue(inp, value) {
       inp.value = value;
       inp.setSelectionRange(value.length, value.length);
-      inp.style.height = 'auto';
-      inp.style.height = Math.min(inp.scrollHeight, 220) + 'px';
+      growInput(inp);
       updateSoulIndicator();
       setComposerMode();
     }
@@ -17712,6 +17718,7 @@
       roomId = id; roomNotes = !!notes; roomCreating = false; currentRoom = null;
       roomReply = null; roomEl('reply').hidden = true;
       roomEl('text').value = roomDrafts.get(roomDraftKey()) || '';
+      roomEl('text').style.height = '';
       roomEl('create').hidden = roomEl('thread').hidden = true;
       refreshRooms(true);
     }
@@ -17813,7 +17820,7 @@
       apiPost('/api/rooms',payload).then(function (data) {
         if (serial !== roomSeq) return;
         if (payload.action === 'create') { switchRoom(data.room.id); return; }
-        if (payload.text && roomEl('text').value === payload.text) roomEl('text').value = '';
+        if (payload.text && roomEl('text').value === payload.text) { roomEl('text').value = ''; roomEl('text').style.height = ''; }
         roomReply = null; roomEl('reply').hidden = true; renderRoom(data.room);
       }).catch(function (e) { toast(e.message,'error'); }).finally(function () { roomBusy = false; });
     }
@@ -20818,12 +20825,9 @@
     }, { passive: true });
 
     /* Composer grows with its content. */
-    ['main-input', 'subagent-input'].forEach(function (id) {
+    ['main-input', 'subagent-input', 'room-text'].forEach(function (id) {
       var ta = document.getElementById(id);
-      function grow() {
-        ta.style.height = 'auto';
-        ta.style.height = Math.min(ta.scrollHeight, 220) + 'px';
-      }
+      function grow() { growInput(ta); }
       ta.addEventListener('input', grow);
       ta.addEventListener('keyup', function (e) { if (e.key === 'Enter') grow(); });
     });
@@ -21749,7 +21753,132 @@
       console.debug('Dictation\n' + dictationTimes);
     }
 
+    /* Shows words in a text box behind the typed text, without making them part of its value.
+       The box grows with them, and typing goes on as usual. */
+    function liveWords(input) {
+      var layer = el('div', 'live-words'), typed = el('span'), words = el('span'), said = '';
+      var look = getComputedStyle(input), padding = parseFloat(look.paddingBottom);
+      layer.setAttribute('aria-hidden', 'true');
+      ['fontFamily', 'fontSize', 'fontWeight', 'letterSpacing', 'lineHeight', 'paddingTop', 'paddingRight', 'paddingLeft'].forEach(function (name) {
+        layer.style[name] = look[name];
+      });
+      layer.append(typed, words);
+      input.after(layer);
+      input.classList.add('has-live-words');
+      function follow() { layer.scrollTop = input.scrollTop; }
+      function heightWith(text) {
+        words.textContent = text;
+        return layer.scrollHeight;
+      }
+      function draw() {
+        var atEnd = input.scrollHeight - input.scrollTop - input.clientHeight < 4, top = input.scrollTop;
+        typed.textContent = input.value + (input.value && !/\s$/.test(input.value) ? ' ' : '');
+        layer.style.width = input.clientWidth + 'px';
+        layer.style.height = '0';
+        // An empty line has no height without a character.
+        var alone = heightWith('\u200b'), together = heightWith(said || '\u200b');
+        input.style.paddingBottom = padding + together - alone + 'px';
+        growInput(input);
+        input.scrollTop = atEnd ? input.scrollHeight : top;
+        layer.style.top = input.offsetTop + 'px';
+        layer.style.left = input.offsetLeft + 'px';
+        layer.style.height = input.clientHeight + 'px';
+        follow();
+      }
+      input.addEventListener('input', draw);
+      input.addEventListener('scroll', follow);
+      window.addEventListener('resize', draw);
+      return {
+        show: function (text) { said = text; draw(); },
+        remove: function () {
+          input.removeEventListener('input', draw);
+          input.removeEventListener('scroll', follow);
+          window.removeEventListener('resize', draw);
+          layer.remove();
+          input.classList.remove('has-live-words');
+          input.style.paddingBottom = '';
+          growInput(input);
+        }
+      };
+    }
+
+    var LIVE_LANGUAGE_KEY = 'dingo.dictation.language';
+    function livePath(job, at) {
+      var lang = '';
+      try { lang = localStorage.getItem(LIVE_LANGUAGE_KEY) || ''; } catch (_) { /* The server takes the system language. */ }
+      return '/api/dictation/live?id=' + job.id + '&at=' + at + '&lang=' + encodeURIComponent(lang);
+    }
+
+    /* The speech model hears 16,000 samples a second. A plain average is enough for a preview. */
+    function liveSound(job) {
+      var live = job.live, step = job.ctx.sampleRate / 16000, end = live.from + live.waiting.length;
+      var pcm = new Int16Array(Math.max(0, Math.floor(end / step) - live.sent));
+      for (var i = 0; i < pcm.length; i++) {
+        var first = Math.floor((live.sent + i) * step) - live.from, last = Math.max(first + 1, Math.floor((live.sent + i + 1) * step) - live.from), sum = 0;
+        for (var j = first; j < last; j++) sum += live.waiting[j];
+        pcm[i] = Math.round(Math.max(-1, Math.min(1, sum / (last - first))) * 32767);
+      }
+      live.sent += pcm.length;
+      var used = Math.min(live.waiting.length, Math.floor(live.sent * step) - live.from);
+      live.waiting.splice(0, used);
+      live.from += used;
+      return pcm;
+    }
+
+    /* One request at a time. What is said meanwhile waits for the next one, so nothing is skipped. */
+    function feedLive(job, samples) {
+      var live = job.live;
+      if (live.over) return;
+      for (var i = 0; i < samples.length; i++) live.waiting.push(samples[i]);
+      if (live.busy || live.waiting.length < job.ctx.sampleRate / 4) return;
+      live.busy = apiFetch(livePath(job, live.sent ? 'next' : 'first'), {
+        method: 'POST', body: liveSound(job), headers: { 'Content-Type': 'application/octet-stream' }
+      }).then(function (response) { return response.json(); }).then(function (data) {
+        live.busy = null;
+        if (typeof data.text !== 'string') { live.over = true; return; }
+        if (dictation !== job || !data.text) return;
+        live.text = spokenText(job, data.text);
+        noteTime(job, 'First live words');
+        if (!live.words) live.words = liveWords(job.target.inputEl());
+        live.words.show(live.text);
+      }).catch(function () {
+        live.busy = null;
+        live.over = true;
+      });
+    }
+
+    function endLive(job) {
+      var live = job.live, begun = live.sent > 0;
+      live.over = true;
+      live.waiting = [];
+      if (!begun || live.ended) return;
+      live.ended = true;
+      Promise.resolve(live.busy).then(function () {
+        return apiFetch(livePath(job, 'last'), { method: 'POST' });
+      }).catch(function () { /* It ends by itself when nothing more arrives. */ });
+    }
+
+    function spokenText(job, text) {
+      return job.target.transformFn ? job.target.transformFn(text.trim()) : text.trim();
+    }
+
+    /* Puts the spoken text behind what the box holds by now. */
+    function writeSpoken(job, text) {
+      var input = job.target.inputEl();
+      if (!input || job.owner !== job.target.ownerFn()) return false;
+      if (job.live.words) job.live.words.remove();
+      job.live.words = null;
+      var next = input.value + (input.value && !/\s$/.test(input.value) ? ' ' : '') + text;
+      if (input.maxLength > 0 && next.length > input.maxLength) next = next.slice(0, input.maxLength);
+      input.value = next;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      input.focus();
+      input.setSelectionRange(input.value.length, input.value.length);
+      return true;
+    }
+
     function releaseMic(job) {
+      endLive(job);
       keepTimes(job);
       soundBack(job);
       clearInterval(job.timer);
@@ -21767,6 +21896,7 @@
       dictation = null;
       job.controller.abort();
       releaseMic(job);
+      if (job.live.words) job.live.words.remove();
       if (job.target && job.target.btn) job.target.btn.disabled = false;
       micState(job.target, false, job.target ? job.target.defaultLabel : 'Dictate message');
     }
@@ -21811,6 +21941,7 @@
     /* A device that is still starting, or muted, sends pure zeros. Nothing worth keeping is in them. */
     function samplesArrived(job, samples) {
       job.parts.push(samples);
+      feedLive(job, samples);
       if (job.heard) return;
       noteTime(job, 'First samples');
       if (!samples.some(function (sample) { return sample !== 0; })) return;
@@ -21856,19 +21987,14 @@
         var result = await response.json();
         if (dictation !== job) return;
         if (!response.ok || !result.text) throw new Error(result.error || 'Could not transcribe audio');
-        if (job.owner !== job.target.ownerFn()) return;
-        var input = job.target.inputEl();
-        if (!input) return;
-        var spoken = result.text.trim();
-        if (job.target.transformFn) spoken = job.target.transformFn(spoken);
-        var next = input.value + (input.value && !/\s$/.test(input.value) ? ' ' : '') + spoken;
-        if (input.maxLength > 0 && next.length > input.maxLength) next = next.slice(0, input.maxLength);
-        input.value = next;
-        input.dispatchEvent(new Event('input', { bubbles: true }));
-        input.focus();
-        input.setSelectionRange(input.value.length, input.value.length);
+        if (result.lang) {
+          try { localStorage.setItem(LIVE_LANGUAGE_KEY, result.lang); } catch (_) { /* storage may be unavailable */ }
+        }
+        writeSpoken(job, spokenText(job, result.text));
       } catch (error) {
-        if (dictation === job) toast(error.message || 'Could not transcribe audio', 'error');
+        if (dictation !== job) return;
+        if (job.live.text && writeSpoken(job, job.live.text)) toast('The final transcription failed, so Dingo kept the live words. Read them once more.', 'error');
+        else toast(error.message || 'Could not transcribe audio', 'error');
       } finally {
         if (dictation === job) cancelDictation();
       }
@@ -21882,7 +22008,8 @@
         }
         cancelDictation();
       }
-      var job = { target: target, owner: target.ownerFn(), parts: [], controller: new AbortController(), clicked: performance.now(), times: {} };
+      var job = { target: target, owner: target.ownerFn(), parts: [], controller: new AbortController(), clicked: performance.now(), times: {},
+        id: queueMessageId(), live: { waiting: [], from: 0, sent: 0, text: '' } };
       dictation = job;
       micState(target, false, 'Cancel, waiting for microphone', 'Waiting…');
       try {
@@ -21920,7 +22047,10 @@
     if (mic) mic.onclick = function () { toggleDictation(mainDictationTarget); };
     if (roomMic) roomMic.onclick = function () { toggleDictation(roomDictationTarget); };
     window.addEventListener('pagehide', function () {
-      // A page that closes does not live to see the answer that setQuiet waits for.
+      // A page that closes does not live to see an answer, so these do not wait for one.
+      if (dictation && dictation.live.sent) {
+        apiFetch(livePath(dictation, 'last'), { method: 'POST', keepalive: true }).catch(function () { /* It ends by itself. */ });
+      }
       if (dictation && dictation.quiet) {
         apiFetch('/api/dictation/quiet', {
           method: 'POST', keepalive: true, body: '{"on":false}', headers: { 'Content-Type': 'application/json' }
