@@ -255,16 +255,17 @@ pub struct ToolOutput {
 const MAX_TOOL_OUTPUT_BYTES: usize = 16 * 1024;
 const MAX_READ_FILE_BYTES: usize = 256 * 1024;
 
+/// Keeps the start and the end of a long output: a command that fails says why at the end. With
+/// its marker the result fits [`MAX_TOOL_OUTPUT_BYTES`], so nobody cuts it a second time.
 fn clip_output(text: &str) -> String {
+    const ROOM_FOR_MARKER: usize = 64;
     if text.len() <= MAX_TOOL_OUTPUT_BYTES {
         return text.to_owned();
     }
-    let mut end = MAX_TOOL_OUTPUT_BYTES;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    let clipped = &text[..end];
-    format!("{clipped}\n… [output truncated]")
+    let kept = MAX_TOOL_OUTPUT_BYTES - ROOM_FOR_MARKER;
+    let (head, tail) = crate::output_spill::split_head_tail(text, kept);
+    let hidden = text.len() - head.len() - tail.len();
+    format!("{head}\n… [{hidden} bytes left out here] …\n{tail}")
 }
 
 /// Resolves `path` against `working_dir` when relative, rejecting lexical and symlink escapes.
@@ -1680,15 +1681,16 @@ fn tool_bash(working_dir: &Path, input: &Value) -> Result<String, String> {
         text.push_str(out.stderr.trim());
     }
     let code = out.exit_code.unwrap_or(-1);
-    if code != 0 {
-        let hint = crate::sandbox::denial_hint(sandbox_cfg.mode, &text);
-        text.push_str(&format!("\n[exit {code}]"));
-        if let Some(hint) = hint {
-            text.push('\n');
-            text.push_str(hint);
-        }
+    if code == 0 {
+        return Ok(text);
     }
-    Ok(text)
+    let hint = crate::sandbox::denial_hint(sandbox_cfg.mode, &text);
+    text.push_str(&format!("\n[exit {code}]"));
+    if let Some(hint) = hint {
+        text.push('\n');
+        text.push_str(hint);
+    }
+    Err(text)
 }
 
 fn workspace_relative_slash(base: &Path, path: &Path) -> String {
@@ -5152,6 +5154,20 @@ mod tests {
 
         let fail = execute_tool(&dir.0, "bash", &json!({ "command": "exit 3" }));
         assert!(fail.output.contains("[exit 3]"));
+        assert!(fail.is_error);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_long_failure_keeps_its_first_and_its_last_lines() {
+        let dir = TempDirGuard::new("dingo-tools-bash-long");
+        let command = "echo FIRST; yes çıktı | head -n 4000; echo LAST_ERROR >&2; exit 3";
+        let out = execute_tool(&dir.0, "bash", &json!({ "command": command }));
+        assert!(out.is_error);
+        for part in ["FIRST", "bytes left out here", "LAST_ERROR", "[exit 3]"] {
+            assert!(out.output.contains(part), "{part}");
+        }
+        assert!(out.output.len() <= MAX_TOOL_OUTPUT_BYTES);
     }
 
     #[test]
@@ -5195,11 +5211,12 @@ mod tests {
 
     #[test]
     fn clips_large_outputs() {
-        let long = "a".repeat(MAX_TOOL_OUTPUT_BYTES + 10);
-        assert_eq!(
-            clip_output(&long).len(),
-            MAX_TOOL_OUTPUT_BYTES + "\n… [output truncated]".len()
-        );
+        let long = format!("start{}end", "ç".repeat(MAX_TOOL_OUTPUT_BYTES));
+        let clipped = clip_output(&long);
+        assert!(clipped.len() <= MAX_TOOL_OUTPUT_BYTES);
+        assert!(clipped.starts_with("startç") && clipped.ends_with("çend"));
+        let fits = "a".repeat(MAX_TOOL_OUTPUT_BYTES);
+        assert_eq!(clip_output(&fits), fits);
     }
 
     #[test]

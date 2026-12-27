@@ -199,7 +199,7 @@ fn invalid_input(message: String) -> io::Error {
 ///
 /// Boundaries are moved inward so the result stays valid UTF-8, and the tail never overlaps the
 /// head even for a budget smaller than one character.
-fn split_head_tail(content: &str, budget: usize) -> (&str, &str) {
+pub(crate) fn split_head_tail(content: &str, budget: usize) -> (&str, &str) {
     let head_budget = budget / 2;
     let tail_budget = budget - head_budget;
     let head_end = floor_char_boundary(content, head_budget);
