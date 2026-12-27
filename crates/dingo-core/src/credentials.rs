@@ -479,7 +479,13 @@ fn antigravity_sign_in(
     read: impl Fn(&str) -> Result<String, ProviderError>,
 ) -> Result<AntigravityTokens, ProviderError> {
     let parsed = |account| read(account).and_then(|raw| parse_agy_keychain_payload(&raw));
-    parsed("antigravity-unified").or_else(|_| parsed("antigravity"))
+    match parsed("antigravity-unified") {
+        // Only without a new entry: the old one may belong to another Google account.
+        Err(ProviderError::Keychain(why)) if why.contains("could not be found") => {
+            parsed("antigravity")
+        }
+        found => found,
+    }
 }
 
 /// Resolves the Antigravity bearer token from env, dingo cache, or the `agy` keychain entry.
@@ -736,7 +742,11 @@ mod tests {
             }})
             .to_string()
         };
-        let missing = || Err(ProviderError::Keychain("no such item".to_owned()));
+        let missing = || {
+            Err(ProviderError::Keychain(
+                "The specified item could not be found in the keychain.".to_owned(),
+            ))
+        };
         let new = || Ok(entry("new", "2026-12-27T08:05:51+03:00"));
         let old = || Ok(entry("old", "2026-12-26T08:05:51+03:00"));
 
@@ -757,6 +767,11 @@ mod tests {
         });
         assert_eq!(both.unwrap().access_token, "new");
         assert!(antigravity_sign_in(|_| missing()).is_err());
+        let locked = antigravity_sign_in(|a| match a {
+            "antigravity-unified" => Err(ProviderError::Keychain("no answer in time".to_owned())),
+            _ => old(),
+        });
+        assert!(locked.is_err());
     }
 
     fn ag_tokens(access: &str, refresh: &str, expires_at_ms: i64) -> AntigravityTokens {
