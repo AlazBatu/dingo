@@ -6315,11 +6315,13 @@ def test_edit_and_undo_in_the_chat():
         assert users.all_inner_texts() == said and not asked
         expect(users.filter(has_text=question).locator(".edit-text")).to_be_focused()
 
-        # Sent while the agent works: one request, no queue and no stop from here. The message travels and stands there at once.
+        # Sent while the agent works: one request, no queue and no stop from here. The message stands there at once, and a line runs to it from the box it was edited in.
         edit(question)
         field.fill("Try a clean restart")
+        edited_in = box.locator(".composer-card").bounding_box()
         field.press("Meta+Enter" if page.evaluate("navigator.platform").startswith("Mac") else "Control+Enter")
-        expect(page.locator(".flight")).to_have_count(1)
+        starts = page.wait_for_function(LINE_STARTS).json_value()
+        assert abs(starts[1] - edited_in["y"]) <= 1 and edited_in["x"] <= starts[0] <= edited_in["x"] + 30, (starts, edited_in)
         expect(users.last).to_contain_text("Try a clean restart")
         expect(get("#timeline")).not_to_contain_text(question)
         expect(get("#timeline")).not_to_contain_text("I go on.")
@@ -6330,6 +6332,7 @@ def test_edit_and_undo_in_the_chat():
         answers.pop().fulfill(status=409, json=dict(error="The agent did not stop in time, so the chat is unchanged. Try again in a moment."))
         expect(box.get_by_role("alert")).to_contain_text("did not stop in time")
         expect(field).to_have_value("Try a clean restart")
+        expect(page.locator(".send-line, .landing")).to_have_count(0)
         expect(get("#timeline")).to_contain_text("I go on.")
         expect(users).to_have_count(len(said) - 1)
         box.get_by_role("button", name="Send").click()
@@ -6839,90 +6842,159 @@ def test_a_chat_comes_to_rest_wherever_somebody_stops():
     assert not problems, problems
 
 
-def test_sent_message_travels_from_the_box():
-    """The message leaves the box in the first frame and lands in its place after about half a second."""
-    # One line per painted frame: what travels, the place it goes to, and the time since the key press.
-    watch = """() => { window.path = null;
+# Where the line of a sent message begins, on the page.
+LINE_STARTS = """() => { const path = document.querySelector('.send-line path'); if (!path) return null;
+    const zero = path.ownerSVGElement.getBoundingClientRect(), at = path.getPointAtLength(0); return [at.x + zero.left, at.y + zero.top]; }"""
+
+
+def test_a_line_draws_the_sent_message():
+    """A line runs from the message box to the place of the message and draws it there. The message is in the chat all the time."""
+    # One entry per painted frame: the box around both lines, how far the front has come, and the message.
+    watch = """(n) => { window.path = null; const again = window.box; window.box = n; if (again) return;
         addEventListener('keydown', e => { if (e.key === 'Enter' && !window.path) { window.path = []; window.t0 = performance.now(); } }, { capture: true });
-        const top = n => n ? Math.round(n.getBoundingClientRect().top * 10) / 10 : null;
+        const side = r => [r.left, r.top, r.right, r.bottom].map(v => Math.round(v * 10) / 10);
         const seen = new ResizeObserver(() => { if (!window.path) return;
-            const words = document.querySelector('.flight .msg-body');
-            path.push({ at: performance.now() - t0, flying: top(document.querySelector('.flight .bubble')),
-                        words: words && [words.getBoundingClientRect().left, words.getBoundingClientRect().top],
-                        place: top([...document.querySelectorAll('#timeline .msg-user .bubble')].pop()),
-                        hidden: !!document.querySelector('#timeline .landing') }); });
+            const line = document.querySelector('.send-line'), lines = line ? [...line.querySelectorAll('path')] : [];
+            const all = [...document.querySelectorAll(box.closest('main') ? '#timeline .msg-user' : '#subagent-timeline .msg-user')], message = all.pop();
+            const zero = line && line.getBoundingClientRect();
+            const dash = lines.length && (lines[0].getAttribute('stroke-dasharray') || '').split(/[ ,]+/).map(Number);
+            path.push({ at: performance.now() - t0, line: !!line,
+                lines: lines.map(n => { const r = n.getBBox(); return [r.x + zero.left, r.y + zero.top, r.x + r.width + zero.left, r.y + r.height + zero.top]; }),
+                front: dash ? dash.slice(0, -1).reduce((a, b) => a + b, 0) / lines[0].getTotalLength() : null,
+                place: side(message.querySelector('.bubble').getBoundingClientRect()), card: side(box.closest('.composer-card').getBoundingClientRect()),
+                text: message.innerText, hidden: message.matches('.landing'), look: Number(getComputedStyle(message.querySelector('.bubble')).opacity) }); });
         (function look() { seen.disconnect(); seen.observe(document.body); requestAnimationFrame(look); })(); }"""
-    saved, problems = [dict(r) for r in runs], []
+    quiet = ".send-line, .landing"
+    near = lambda a, b: all(abs(x - y) <= 1.5 for x, y in zip(a, b))
+    saved, problems, day = [dict(r) for r in runs], [], list(events)
     runs[1]["status"] = "verifying"
     with sync_playwright() as p:
         browser = launch(p)
 
-        def chat(**context):
-            page = browser.new_page(viewport={"width": 1360, "height": 760}, **context)
+        def chat(width=1360, theme="dark", **context):
+            page = browser.new_page(viewport={"width": width, "height": 760}, **context)
             page.set_default_timeout(4000)
             keep_errors(page, problems)
+            page.add_init_script(f"localStorage.setItem('dingo.theme', '{theme}')")
             page.route("**/*", respond)
             page.goto(PRIVATE_LINK)
             expect(page.locator("#run-files button")).to_have_count(2)
             page.wait_for_timeout(300)
             return page, page.locator("#main-input"), page.locator("#timeline .msg-user", has=page.locator(".msg-wait"))
 
+        def follow(page, box, text):
+            box.evaluate("(n, watch) => eval('(' + watch + ')')(n)", watch)
+            box.fill(text)
+            box.press("Enter")
+            page.wait_for_timeout(1900)
+            return page.evaluate("path")
+
+        def check(path, text):
+            """The way of a short message: from the box, around its place, and gone."""
+            assert path[0]["hidden"] and text in path[0]["text"], path[0]
+            drawn = [f for f in path if f["lines"]]
+            for f in drawn:
+                box, place, both = f["card"], f["place"], f["lines"]
+                assert len(both) == 2 and all(near([one[3]], [box[1]]) and near([one[0]], [min(box[0] + 20, place[0])]) for one in both), f
+                assert near([min(one[1] for one in both)], [place[1]]) and near([max(one[2] for one in both)], [max(box[2] - 20, place[2])]), f
+            # The place is taken once and nothing in the chat moves meanwhile.
+            assert all(near(f["place"], path[0]["place"]) for f in path), path
+            # The words come when the outline is nearly there, and the line goes.
+            shown = next(f["at"] for f in path if not f["hidden"])
+            gone = next(f["at"] for f in path if not f["line"] and f["at"] > shown)
+            assert 400 <= shown and gone <= 1800, (shown, gone)
+            fronts = [round(f["front"], 4) for f in drawn if f["front"] is not None]
+            assert fronts == sorted(fronts) and fronts[-1] >= .99, fronts
+            assert len(fronts) >= 8 and max(b - a for a, b in zip(fronts, fronts[1:])) < .5, fronts
+            assert path[-1]["look"] == 1
+
+        for width, theme in ((1360, "dark"), (768, "light"), (320, "dark")):
+            page, box, sent = chat(width, theme)
+            check(follow(page, box, "The first one"), "The first one")
+            # Nothing is left behind that runs.
+            expect(page.locator(quiet)).to_have_count(0)
+            assert not sent.evaluate("n => n.getAnimations({ subtree: true }).length")
+            page.close()
+
+        # Beside an open side panel, and to the agent in it.
         page, box, sent = chat()
-        page.evaluate(watch)
-        written = box.evaluate("""n => { const b = n.getBoundingClientRect(), c = getComputedStyle(n);
-            return [b.left + parseFloat(c.paddingLeft), b.top + parseFloat(c.paddingTop)]; }""")
-        box.fill("The first one")
-        box.press("Enter")
-        page.wait_for_timeout(900)
-        path = page.evaluate("path")
-        flight = [f for f in path if f["flying"] is not None]
-        assert path[0]["words"] and all(abs(a - b) <= 2 for a, b in zip(path[0]["words"], written)), (written, path[0])
-        tops = [f["flying"] for f in flight]
-        assert tops == sorted(tops, reverse=True), tops
-        assert abs(tops[-1] - flight[-1]["place"]) <= 2, flight[-1]
-        assert 380 <= flight[-1]["at"] <= 700, flight[-1]
-        # The place is taken once and nothing in the chat moves meanwhile. There is always one of the two to see.
-        places = {f["place"] for f in path}
-        assert max(places) - min(places) <= 1, places
-        assert all((f["flying"] is not None) == f["hidden"] for f in path)
+        page.click("#toggle-right-btn")
+        page.click("#panel-tab-agent")
+        expect(page.locator("#subagent-timeline .msg").first).to_be_visible()
+        page.wait_for_timeout(300)
+        check(follow(page, box, "Beside the panel"), "Beside the panel")
+        check(follow(page, page.locator("#subagent-input"), "To the side agent"), "To the side agent")
+        page.close()
+
+        # The first message of a new session, before the session exists.
+        page, box, sent = chat()
+        held = []
+        page.route("**/api/runs", lambda route: held.append(route) if route.request.method == "POST" else respond(route))
+        page.click("#new-session-btn")
+        page.wait_for_timeout(300)
+        path = follow(page, box, "A fresh start")
+        assert path[0]["hidden"] and any(f["line"] for f in path) and not path[-1]["hidden"] and path[-1]["look"] == 1
+        expect(page.locator(quiet)).to_have_count(0)
+        held.pop().abort()
+        page.close()
 
         # A chat of a whole day takes a moment to draw, and that moment is not taken from the way.
-        page.close()
-        day = list(events)
         events.extend(long_chat(60, events[-1]["seq"]))
         page, box, sent = chat()
-        page.evaluate(watch)
-        box.fill("The first one")
-        box.press("Enter")
-        page.wait_for_timeout(1500)
-        flight = [f for f in page.evaluate("path") if f["flying"] is not None]
-        whole = flight[0]["flying"] - flight[-1]["place"]
-        steps = [(a["flying"] - b["flying"]) / whole for a, b in zip(flight, flight[1:])]
-        assert whole > 60 and len(flight) >= 8 and max(steps) < 0.5, (whole, len(flight), max(steps))
+        check(follow(page, box, "The first one"), "The first one")
         page.close()
         events[:] = day
+
+        # A message taller than the chat stays open below, and the line leaves the message box alone.
         page, box, sent = chat()
-        box.fill("The first one")
-        box.press("Enter")
-        expect(page.locator(".flight, .landing")).to_have_count(0)
+        path = follow(page, box, "\n".join(f"line {i}" for i in range(60)))
+        for f in (f for f in path if f["lines"]):
+            assert len(f["lines"]) == 1 and near([f["lines"][0][1], f["lines"][0][3]], [f["place"][1], f["card"][1]]), f
+        assert path[-1]["look"] == 1
+        page.close()
+
+        # A picture in the message.
+        page, box, sent = chat()
+        page.set_input_files("#image-file", dict(name="a.png", mimeType="image/png", buffer=b"\x89PNG\r\n\x1a\n0000"))
+        expect(page.locator("#composer-attachments")).to_be_visible()
+        path = follow(page, box, box.input_value() + " Look at this")
+        assert path[0]["hidden"] and any(f["lines"] for f in path) and path[-1]["look"] == 1
 
         # A second message does not wait for the first, and typing goes on at once.
         for text in ("two", "three"):
             box.press_sequentially(text)
             box.press("Enter")
         box.press_sequentially("more")
-        assert page.locator(".flight").count() == 2
+        assert page.locator(".send-line").count() == 2
         expect(box).to_have_value("more")
-        expect(page.locator(".flight, .landing")).to_have_count(0)
+        expect(page.locator(quiet)).to_have_count(0)
         expect(sent).to_have_count(3)
         box.fill("")
 
-        # Somebody who reads further up goes to the end, where the message is.
+        # Somebody scrolls while it runs: the line keeps to its message, or gives way when that is out of sight.
+        slow = "() => { const next = requestAnimationFrame; window.requestAnimationFrame = f => window.held ? held.push(f) : next(f); }"
+        page.evaluate(slow)
+        box.fill("Scrolled away")
+        box.press("Enter")
+        page.wait_for_function("document.querySelector('.send-line path')")
+        page.evaluate("window.held = []")
+        page.wait_for_timeout(60)
+        step = "() => { const now = held; window.held = []; now.forEach(f => f(performance.now())); }"
+        page.evaluate("document.getElementById('chat-scroll').scrollTop = -60")
+        page.evaluate(step)
+        top, line = page.evaluate("""() => [[...document.querySelectorAll('#timeline .msg-user .bubble')].pop().getBoundingClientRect().top,
+            Math.min(...[...document.querySelectorAll('.send-line path')].map(n => n.getBoundingClientRect().top))]""")
+        assert abs(top - line) <= 2, (top, line)
         page.evaluate("document.getElementById('chat-scroll').scrollTop = -1e6")
+        page.evaluate(step)
+        expect(page.locator(quiet)).to_have_count(0)
+        page.evaluate("() => { const now = held; window.held = null; now.forEach(f => requestAnimationFrame(f)); }")
+
+        # Somebody who reads further up goes to the end, where the message is.
         expect(page.locator("#jump-latest-btn")).to_be_visible()
         box.fill("From above")
         box.press("Enter")
-        expect(page.locator(".flight, .landing")).to_have_count(0)
+        expect(page.locator(quiet)).to_have_count(0)
         expect(sent.last).to_be_in_viewport(ratio=1)
         expect(page.locator("#jump-latest-btn")).to_be_hidden()
 
@@ -6930,23 +7002,49 @@ def test_sent_message_travels_from_the_box():
         page.evaluate("""() => { const tall = document.getElementById('run-files'); tall.style.paddingBottom = '700px'; }""")
         box.fill("Above a question")
         box.press("Enter")
-        expect(page.locator(".flight, .landing")).to_have_count(0)
+        expect(page.locator(quiet)).to_have_count(0)
         expect(sent.last).to_be_in_viewport(ratio=1)
 
-        # A window in the background has no frames to travel in.
-        page.evaluate("Object.defineProperty(document, 'hidden', { get: () => true, configurable: true })")
+        # Another session is opened meanwhile: nothing there is hidden.
+        box.fill("And away")
+        box.press("Enter")
+        page.locator("#run-list").get_by_text("Vega", exact=True).click()
+        page.wait_for_timeout(100)
+        expect(page.locator(quiet)).to_have_count(0)
+        page.close()
+
+        # A window that goes to the background, one that gets no more frames, and one that was there before.
+        hide = "Object.defineProperty(document, 'hidden', { get: () => true, configurable: true })"
+        page, box, sent = chat()
+        box.fill("Seen at first")
+        box.press("Enter")
+        assert page.locator(".landing").count() == 1
+        page.evaluate(hide + "; document.dispatchEvent(new Event('visibilitychange'))")
+        assert page.locator(quiet).count() == 0
         box.fill("Unseen")
         box.press("Enter")
-        assert page.locator(".flight, .landing").count() == 0
-        expect(sent).to_have_count(6)
+        assert page.locator(quiet).count() == 0
+        page.evaluate("() => { delete document.hidden; window.requestAnimationFrame = () => 0; }")
+        box.fill("No frames")
+        box.press("Enter")
+        assert page.locator(".landing").count() == 1
+        expect(page.locator(quiet)).to_have_count(0)
+        expect(sent).to_have_count(3)
         page.close()
 
         page, box, sent = chat(reduced_motion="reduce")
         box.fill("Without motion")
         box.press("Enter")
-        assert page.locator(".flight, .landing").count() == 0
+        assert page.locator(quiet).count() == 0
         expect(sent).to_be_in_viewport(ratio=1)
+
+        # The color of the line is the accent as every theme can read it.
+        assert page.evaluate("""() => { const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+            svg.setAttribute('class', 'send-line'); svg.append(document.createElementNS(svg.namespaceURI, 'path')); document.body.append(svg);
+            const probe = document.createElement('i'); probe.style.color = 'var(--accent-text)'; document.body.append(probe);
+            return getComputedStyle(svg.firstChild).stroke === getComputedStyle(probe).color; }""")
         browser.close()
+    events[:] = day
     runs[:] = saved
     forget_requests()
     assert not problems, problems
