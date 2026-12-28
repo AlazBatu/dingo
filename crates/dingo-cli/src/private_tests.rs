@@ -820,3 +820,496 @@ fn deleting_in_the_terminal_deletes_the_copy() {
     assert!(desk.store.get_run("run-1").unwrap().is_none());
     assert!(desk.data().join("private-vault/folders").exists());
 }
+
+/// A real folder and a data folder with a key, before anything is prepared.
+struct PrepDesk {
+    base: PathBuf,
+    data: PathBuf,
+    real: PathBuf,
+}
+
+impl Drop for PrepDesk {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.base);
+    }
+}
+
+impl PrepDesk {
+    fn new(files: &[(&str, &str)]) -> Self {
+        let id = crate::new_uuid_v4();
+        let base = fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("dp-{}-{}", std::process::id(), &id[..8]));
+        for folder in ["data", "key", "real"] {
+            fs::create_dir_all(base.join(folder)).unwrap();
+        }
+        let key = base.join("key/key");
+        fs::write(&key, "0f".repeat(32)).unwrap();
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+        for (name, text) in files {
+            let path = base.join("real").join(name);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(path, text).unwrap();
+        }
+        let data = base.join("data");
+        let real = base.join("real");
+        let _ = PrivateWorkspaces::with_keys(&data, KeySource::File(key));
+        Self { base, data, real }
+    }
+
+    fn post(&self, path: &str, body: Value) -> Result<Value, String> {
+        local_request(&self.data, "POST", path, Some(&body))
+    }
+}
+
+fn has_name_in_data(folder: &Path, name: &[u8]) -> bool {
+    let Ok(entries) = fs::read_dir(folder) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.file_name().and_then(|one| one.to_str()) == Some("private-vault") {
+            continue;
+        }
+        let kind = entry.file_type().unwrap();
+        if kind.is_dir() {
+            if has_name_in_data(&path, name) {
+                return true;
+            }
+        } else if kind.is_file() {
+            let bytes = fs::read(&path).unwrap_or_default();
+            if bytes.windows(name.len()).any(|part| part == name) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// A daemon of the test that records Start requests and never runs an agent.
+fn start_capturing_daemon(
+    data_dir: &Path,
+) -> std::sync::mpsc::Receiver<dingo_core::server::ClientRequest> {
+    use std::io::{BufReader, Write as _};
+    use std::sync::mpsc;
+    use std::thread;
+
+    use dingo_core::server::{
+        socket_path, ClientEnvelope, ClientRequest, ServerEnvelope, ServerMessage, PROTOCOL_VERSION,
+    };
+    use dingo_core::transport::LocalListener;
+
+    let sock = socket_path(data_dir);
+    let _ = fs::remove_file(&sock);
+    let listener = LocalListener::bind(&sock).expect("bind fake daemon");
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || loop {
+        let Ok(stream) = listener.accept() else {
+            continue;
+        };
+        let tx = tx.clone();
+        thread::spawn(move || {
+            let Ok(read) = stream.try_clone() else {
+                return;
+            };
+            let mut writer = stream;
+            let reader = BufReader::new(read);
+            for line in reader.lines() {
+                let Ok(line) = line else { break };
+                let Ok(env) = serde_json::from_str::<ClientEnvelope>(line.trim()) else {
+                    continue;
+                };
+                let req_id = env.req_id.clone();
+                let message = match env.request {
+                    ClientRequest::Ping => ServerMessage::Pong,
+                    ClientRequest::Start { .. } => {
+                        let _ = tx.send(env.request);
+                        ServerMessage::Started {
+                            run_id: "run-private-1".into(),
+                        }
+                    }
+                    _ => ServerMessage::Error {
+                        message: "unsupported request".into(),
+                    },
+                };
+                let out = ServerEnvelope {
+                    req_id,
+                    protocol_version: PROTOCOL_VERSION,
+                    schema_version: dingo_core::adapter::EVENT_SCHEMA_VERSION.to_owned(),
+                    message,
+                };
+                if writeln!(writer, "{}", serde_json::to_string(&out).unwrap()).is_err() {
+                    break;
+                }
+                if writer.flush().is_err() {
+                    break;
+                }
+            }
+        });
+    });
+    rx
+}
+
+#[test]
+fn the_web_prepares_one_folder_answers_it_and_starts_only_when_ready() {
+    let desk = PrepDesk::new(&[
+        ("notlar.md", "Necdet Yılmaz aradı.\n"),
+        (
+            "liste.csv",
+            "Yetkili,Tutar,Not\nZeynep Tuna,1250,iyi\nKaan Uslutürk,980,iyi\n",
+        ),
+        ("adsız.csv", "Selin Aksoy,Vestel\nDeniz Kaya,Arçelik\n"),
+    ]);
+
+    let first = desk
+        .post("/api/private/prepare", json!({"folder": desk.real}))
+        .unwrap();
+    let session = first["session"].as_str().unwrap().to_owned();
+    assert_eq!(first["ready"], false, "{first}");
+    let work = PathBuf::from(first["work"].as_str().unwrap());
+    assert!(work.starts_with(desk.data.join("private").join(&session)));
+
+    let tables = first["unconfirmed_tables"].as_array().unwrap();
+    let files: Vec<_> = tables
+        .iter()
+        .map(|one| one["place"]["file"].as_str().unwrap())
+        .collect();
+    assert!(files.contains(&"liste.csv"), "{files:?}");
+    assert!(files.contains(&"adsız.csv"), "{files:?}");
+
+    // A money column is suggested hidden, not answered for the user.
+    let columns = first["columns"]["columns"].as_array().unwrap();
+    let tutar = columns
+        .iter()
+        .find(|one| one["name"] == "Tutar")
+        .expect("Tutar column");
+    assert_eq!(tutar["guess"], "money");
+    assert_eq!(tutar["default_holds"], "code");
+    assert!(tutar["places"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|place| place["answer"].is_null()));
+    // Nothing starts before the headers, columns and names are all answered.
+    let start = |private: &str, folder: &Path| {
+        desk.post(
+            "/api/runs",
+            json!({
+                "project_root": folder,
+                "private_session": private,
+                "prompt": "özetle",
+                "provider": "claude",
+            }),
+        )
+    };
+    let refused = start(&session, &desk.real).unwrap_err();
+    assert!(refused.contains("not ready"), "{refused}");
+    assert!(!refused.contains("Necdet"));
+
+    let unknown = start("sahte-oturum", &desk.real).unwrap_err();
+    assert!(unknown.contains("no private session"), "{unknown}");
+    assert!(!desk
+        .data
+        .join("private-vault/sessions/sahte-oturum.json")
+        .exists());
+
+    let wrong = desk
+        .post(
+            "/api/private/headers",
+            json!({"session": "sahte-oturum", "folder": desk.real, "tables": []}),
+        )
+        .unwrap_err();
+    assert!(wrong.contains("no private session"), "{wrong}");
+    assert!(!desk.data.join("private/sahte-oturum").exists());
+
+    let bad_table = desk
+        .post(
+            "/api/private/headers",
+            json!({
+                "session": session,
+                "folder": desk.real,
+                "tables": [{"file": "yok.csv", "sheet": null}],
+            }),
+        )
+        .unwrap_err();
+    assert!(bad_table.contains("not there"), "{bad_table}");
+    assert!(!bad_table.contains("Necdet"));
+
+    let after_headers = desk
+        .post(
+            "/api/private/headers",
+            json!({
+                "session": session,
+                "folder": desk.real,
+                "tables": [{"file": "liste.csv", "sheet": null}],
+            }),
+        )
+        .unwrap();
+    assert_eq!(after_headers["ready"], false);
+    let files: Vec<_> = after_headers["unconfirmed_tables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|one| one["place"]["file"].as_str().unwrap())
+        .collect();
+    assert_eq!(files, ["adsız.csv"]);
+
+    let after_hidden = desk
+        .post(
+            "/api/private/hidden",
+            json!({
+                "session": session,
+                "folder": desk.real,
+                "tables": [{"file": "adsız.csv", "sheet": null}],
+            }),
+        )
+        .unwrap();
+    assert!(after_hidden["unconfirmed_tables"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let open_columns: Vec<_> = after_hidden["open_columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|one| one.as_str().unwrap().to_owned())
+        .collect();
+    assert!(
+        open_columns.contains(&"Tutar".to_owned()),
+        "{open_columns:?}"
+    );
+    assert!(
+        !open_columns.contains(&"Selin".to_owned()),
+        "{open_columns:?}"
+    );
+
+    // Blurring by multiplication is not offered for amounts.
+    let blurred = desk
+        .post(
+            "/api/private/columns",
+            json!({
+                "session": session,
+                "folder": desk.real,
+                "answers": [{"column": "Tutar", "holds": "multiply"}],
+            }),
+        )
+        .unwrap_err();
+    assert!(blurred.contains("multiplication"), "{blurred}");
+    assert!(!blurred.contains("1250"));
+
+    let after_columns = desk
+        .post(
+            "/api/private/columns",
+            json!({
+                "session": session,
+                "folder": desk.real,
+                "answers": [
+                    {"column": "Yetkili", "holds": "person"},
+                    {"column": "Tutar", "holds": "code"},
+                    {"column": "Not", "holds": "keep"},
+                ],
+            }),
+        )
+        .unwrap();
+    assert_eq!(after_columns["ready"], false, "{after_columns}");
+    let columns = after_columns["columns"]["columns"].as_array().unwrap();
+    let tutar = columns.iter().find(|one| one["name"] == "Tutar").unwrap();
+    assert!(tutar["places"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|place| place["answer"] == "code"));
+
+    // The name list is still open, so starting stays refused.
+    let refused = start(&session, &desk.real).unwrap_err();
+    assert!(refused.contains("not ready"), "{refused}");
+
+    let open = after_columns["names"]["open"].as_array().unwrap();
+    let open_names: Vec<_> = open
+        .iter()
+        .map(|one| one["name"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(
+        open_names.iter().any(|one| one == "Necdet Yılmaz"),
+        "{open_names:?}"
+    );
+    let answers: Vec<_> = open
+        .iter()
+        .map(|one| {
+            let name = one["name"].as_str().unwrap();
+            let answer = match name {
+                "Necdet Yılmaz" => "person",
+                _ => "harmless",
+            };
+            json!({"name": name, "answer": answer})
+        })
+        .collect();
+    let ready = desk
+        .post(
+            "/api/private/names",
+            json!({"session": session, "folder": desk.real, "answers": answers}),
+        )
+        .unwrap();
+    assert_eq!(ready["ready"], true, "{ready}");
+
+    let notes = fs::read_to_string(work.join("notlar.md")).unwrap();
+    assert!(
+        !notes.contains("Necdet") && !notes.contains("Yılmaz"),
+        "{notes}"
+    );
+    let list = fs::read_to_string(work.join("liste.csv")).unwrap();
+    for hidden in ["Zeynep", "Tuna", "Kaan", "1250", "980"] {
+        assert!(!list.contains(hidden), "{list}");
+    }
+    let hidden_table = fs::read_to_string(work.join("adsız.csv")).unwrap();
+    for hidden in ["Selin", "Vestel", "Deniz", "Arçelik"] {
+        assert!(!hidden_table.contains(hidden), "{hidden_table}");
+    }
+
+    // The name list and the answers stay out of the data folder except the vault.
+    for name in [
+        "Necdet",
+        "Yılmaz",
+        "Zeynep",
+        "Tuna",
+        "Kaan",
+        "Uslutürk",
+        "Selin",
+        "Vestel",
+        "Deniz",
+        "Arçelik",
+    ] {
+        assert!(
+            !has_name_in_data(&desk.data, name.as_bytes()),
+            "{name} was written outside the vault"
+        );
+    }
+
+    // Another folder is not the folder of this session.
+    let other = desk.base.join("other");
+    fs::create_dir_all(&other).unwrap();
+    fs::write(other.join("x.txt"), "x\n").unwrap();
+    let wrong = desk
+        .post(
+            "/api/private/prepare",
+            json!({"session": session, "folder": other}),
+        )
+        .unwrap_err();
+    assert!(wrong.contains("another folder"), "{wrong}");
+    assert!(work.join("notlar.md").exists());
+    let wrong_start = start(&session, &other).unwrap_err();
+    assert!(wrong_start.contains("another folder"), "{wrong_start}");
+
+    // Only Claude Code, and only with a daemon that gets the masked copy.
+    let rx = start_capturing_daemon(&desk.data);
+    let wrong_agent = desk
+        .post(
+            "/api/runs",
+            json!({
+                "project_root": desk.real,
+                "private_session": session,
+                "prompt": "özetle",
+                "provider": "codex",
+            }),
+        )
+        .unwrap_err();
+    assert!(wrong_agent.contains("Claude Code"), "{wrong_agent}");
+    assert!(rx.try_recv().is_err());
+
+    let started = start(&session, &desk.real).unwrap();
+    assert_eq!(started["ok"], true, "{started}");
+    assert_eq!(started["run_id"], "run-private-1");
+    match rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap() {
+        dingo_core::server::ClientRequest::Start { project_root, .. } => {
+            assert_eq!(project_root, work);
+            assert_ne!(project_root, desk.real);
+        }
+        other => panic!("unexpected request: {other:?}"),
+    }
+}
+
+fn fake_run(id: &str, project_root: &Path) -> RunRecord {
+    let run = json!({"id":id,"role_name":"alpha","project_root":project_root,"prompt":"x",
+        "provider":ProviderId::CLAUDE,"watchdog":null,"status":"running","merge_policy":"manual_approval",
+        "input_tokens":0,"output_tokens":0,"cache_read_tokens":0,"cache_write_tokens":0,"session_id":null,
+        "compacted_context":null,"created_at_ms":1,"updated_at_ms":1,"summary":null,"error":null,
+        "worktree_path":null,"branch_name":null,"base_branch":null});
+    serde_json::from_value(run).unwrap()
+}
+
+#[test]
+fn a_prepared_session_can_be_deleted_until_a_chat_uses_it() {
+    let desk = PrepDesk::new(&[("notlar.md", "Zeynep Tuna aradı.\n")]);
+    let prepared = desk
+        .post("/api/private/prepare", json!({"folder": desk.real}))
+        .unwrap();
+    let session = prepared["session"].as_str().unwrap().to_owned();
+    let work = PathBuf::from(prepared["work"].as_str().unwrap());
+    let original = fs::read_to_string(desk.real.join("notlar.md")).unwrap();
+
+    let unknown = desk
+        .post("/api/private/delete", json!({"session": "sahte-oturum"}))
+        .unwrap_err();
+    assert!(unknown.contains("no private session"), "{unknown}");
+    assert!(work.exists());
+
+    let store = SqliteStore::open(&desk.data.join("state.db")).unwrap();
+    store.insert_run(&fake_run("run-p", &work)).unwrap();
+    let used = desk
+        .post("/api/private/delete", json!({"session": session}))
+        .unwrap_err();
+    assert!(used.contains("has a chat"), "{used}");
+    assert!(work.exists());
+
+    store.delete_run("run-p").unwrap();
+    let deleted = desk
+        .post("/api/private/delete", json!({"session": session}))
+        .unwrap();
+    assert_eq!(deleted["ok"], true, "{deleted}");
+    assert!(deleted["stays"].as_str().unwrap().contains("masked copy"));
+    assert!(!desk.data.join("private").join(&session).exists());
+    assert!(!desk
+        .data
+        .join("private-vault/sessions")
+        .join(format!("{session}.json"))
+        .exists());
+    assert_eq!(
+        fs::read_to_string(desk.real.join("notlar.md")).unwrap(),
+        original
+    );
+    assert!(desk.data.join("private-vault/folders").exists());
+}
+
+#[test]
+fn attachments_are_refused_for_private_sessions() {
+    let desk = Desk::new();
+    let refused = local_request(
+        &desk.data(),
+        "POST",
+        "/api/runs/run-1/attachments",
+        Some(&json!("not an image")),
+    )
+    .unwrap_err();
+    assert!(refused.contains("private session"), "{refused}");
+    assert!(!refused.contains(PERSON));
+    assert!(!desk.data().join("attachments/run-1").exists());
+
+    for path in [
+        "/api/attachments?private_session=any",
+        "/api/attachments?private=1",
+    ] {
+        let refused = local_request(&desk.data(), "POST", path, None).unwrap_err();
+        assert!(refused.contains("private session"), "{path}: {refused}");
+        assert!(!desk.data().join("attachments/draft").exists());
+    }
+    let ordinary = local_request(
+        &desk.data(),
+        "POST",
+        "/api/attachments",
+        Some(&json!("not an image")),
+    )
+    .unwrap_err();
+    assert!(!ordinary.contains("private session"), "{ordinary}");
+}

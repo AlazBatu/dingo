@@ -12,6 +12,7 @@ mod dictation_live;
 mod handover;
 mod meetings;
 mod page_run;
+mod private_sessions;
 mod rooms;
 mod sound;
 mod tts;
@@ -730,6 +731,30 @@ fn handle_connection(
             let (status, body) = api_run_attachment(data_dir, &run_id, &request.body_bytes);
             respond_json(&mut stream, status, &body);
         }
+        ("POST", Route::PrivatePrepare) => {
+            let (status, body) = private_sessions::prepare(data_dir, &request.body);
+            respond_json(&mut stream, status, &body);
+        }
+        ("POST", Route::PrivateHeaders) => {
+            let (status, body) = private_sessions::confirm_headers(data_dir, &request.body);
+            respond_json(&mut stream, status, &body);
+        }
+        ("POST", Route::PrivateColumns) => {
+            let (status, body) = private_sessions::answer_columns(data_dir, &request.body);
+            respond_json(&mut stream, status, &body);
+        }
+        ("POST", Route::PrivateHidden) => {
+            let (status, body) = private_sessions::leave_hidden(data_dir, &request.body);
+            respond_json(&mut stream, status, &body);
+        }
+        ("POST", Route::PrivateNames) => {
+            let (status, body) = private_sessions::answer_names(data_dir, &request.body);
+            respond_json(&mut stream, status, &body);
+        }
+        ("POST", Route::PrivateDelete) => {
+            let (status, body) = private_sessions::delete(data_dir, &request.body);
+            respond_json(&mut stream, status, &body);
+        }
         ("GET", Route::Dictation) => {
             respond_json(
                 &mut stream,
@@ -843,7 +868,8 @@ fn handle_connection(
             respond_json(&mut stream, status, &body);
         }
         ("POST", Route::DraftAttachment) => {
-            let (status, body) = api_draft_attachment(data_dir, &request.body_bytes);
+            let (status, body) =
+                api_draft_attachment(data_dir, &request.query, &request.body_bytes);
             respond_json(&mut stream, status, &body);
         }
         ("GET", Route::BrowserSettings) => {
@@ -1401,6 +1427,12 @@ enum Route {
     GoalRun,
     Approve(String),
     Attachments(String),
+    PrivatePrepare,
+    PrivateHeaders,
+    PrivateColumns,
+    PrivateHidden,
+    PrivateNames,
+    PrivateDelete,
     MicScript,
     Dictation,
     DictationQuiet,
@@ -1581,6 +1613,12 @@ static ROUTES: &[(&str, RouteBuilder)] = &[
     ("/api/meetings/bookmark", |_| Some(Route::MeetingBookmark)),
     ("/api/caffeinate", |_| Some(Route::Caffeinate)),
     ("/api/attachments", |_| Some(Route::DraftAttachment)),
+    ("/api/private/prepare", |_| Some(Route::PrivatePrepare)),
+    ("/api/private/headers", |_| Some(Route::PrivateHeaders)),
+    ("/api/private/columns", |_| Some(Route::PrivateColumns)),
+    ("/api/private/hidden", |_| Some(Route::PrivateHidden)),
+    ("/api/private/names", |_| Some(Route::PrivateNames)),
+    ("/api/private/delete", |_| Some(Route::PrivateDelete)),
     ("/api/memory/:id", |p| {
         Some(Route::MemoryDetail(p[0].parse().ok()?))
     }),
@@ -4046,18 +4084,31 @@ fn api_start_run(data_dir: &Path, body: &str) -> (u16, String) {
         .map(str::trim)
         .filter(|s| matches!(*s, "bot_chat" | "user"))
         .map(str::to_owned);
+    let private_session = match val.get("private_session") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(raw)) if !raw.trim().is_empty() => {
+            Some(raw.trim().to_owned())
+        }
+        Some(_) => return (400, json_error("private_session must be a session id")),
+    };
     let project_root = val
         .get("project_root")
         .and_then(|v| v.as_str())
         .filter(|s| !s.trim().is_empty())
         .map(expand_home)
         .unwrap_or_else(|| {
-            if trigger.as_deref() == Some("bot_chat") {
+            if trigger.as_deref() == Some("bot_chat") || private_session.is_some() {
                 PathBuf::new()
             } else {
                 current_cwd()
             }
         });
+    if private_session.is_some() && project_root.as_os_str().is_empty() {
+        return (
+            400,
+            json_error("project_root is required for a private session"),
+        );
+    }
     if !project_root.as_os_str().is_empty() && !project_root.is_dir() {
         let message = format!("Folder not found: {}", project_root.display());
         return (400, json_error(&message));
@@ -4110,6 +4161,32 @@ fn api_start_run(data_dir: &Path, body: &str) -> (u16, String) {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+
+    let mut project_root = project_root;
+    if let Some(session) = private_session.as_deref() {
+        if parent_run_id.is_some() {
+            return (
+                400,
+                json_error(
+                    "This cannot run in a private session: only you can write there, and nothing else gets to see it. Nothing was started.",
+                ),
+            );
+        }
+        if let Some(provider) = provider {
+            if provider != ProviderId::CLAUDE {
+                return (
+                    400,
+                    json_error(&format!(
+                        "A private session works only with Claude Code for now, and not with {provider}. Choose a model of Claude Code for it. Nothing was started."
+                    )),
+                );
+            }
+        }
+        match private_sessions::prepared_for_start(data_dir, session, &project_root) {
+            Ok(prepared) => project_root = prepared.work,
+            Err(err) => return err,
+        }
+    }
 
     let req = ClientRequest::Start {
         bot_id: val
@@ -6514,11 +6591,25 @@ fn api_run_attachment(data_dir: &Path, run_id: &str, bytes: &[u8]) -> (u16, Stri
         Ok(run) => run,
         Err(err) => return (404, json_error(&err)),
     };
+    if is_private(data_dir, &run.project_root) {
+        return (409, json_error(private_sessions::ATTACHMENTS_REFUSED));
+    }
     save_attachment(data_dir, &run.id, bytes)
 }
 
-/// Saves raw image bytes for the new-session draft (`/api/attachments`).
-fn api_draft_attachment(data_dir: &Path, bytes: &[u8]) -> (u16, String) {
+/// Saves raw image bytes for the new-session draft (`/api/attachments`). A draft for a private
+/// session says so in the query: `private_session=<id>` or `private=1`.
+fn api_draft_attachment(data_dir: &Path, query: &str, bytes: &[u8]) -> (u16, String) {
+    let private = query_param(query, "private_session").is_some()
+        || query_param(query, "private").is_some_and(|one| {
+            matches!(
+                one.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes"
+            )
+        });
+    if private {
+        return (409, json_error(private_sessions::ATTACHMENTS_REFUSED));
+    }
     save_attachment(data_dir, "draft", bytes)
 }
 
@@ -10910,6 +11001,27 @@ mod tests {
             "update_available must be bool"
         );
         assert!(body["checked_at"].is_number(), "checked_at must be number");
+    }
+
+    #[test]
+    fn private_routes_require_the_access_key() {
+        let dir = temp_data_dir("private-key");
+        let addr = start_server(&dir);
+        let host = format!("127.0.0.1:{}", addr.port());
+        for path in [
+            "/api/private/prepare",
+            "/api/private/headers",
+            "/api/private/columns",
+            "/api/private/hidden",
+            "/api/private/names",
+            "/api/private/delete",
+        ] {
+            let request = format!(
+                "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            );
+            let resp = send(addr, &request);
+            assert!(resp.starts_with("HTTP/1.1 401"), "{path}: {resp}");
+        }
     }
 
     #[test]
