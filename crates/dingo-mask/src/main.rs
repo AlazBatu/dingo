@@ -181,7 +181,7 @@ fn show_masked(report: &Report) -> ExitCode {
         println!(
             "Cells that can hold several names: {}. A part that looks like a department, a place or \
              a single letter was not searched for in the texts, nor were the names on both sides of \
-             an \"&\" or a \"ve\".",
+             an \"&\" or a \"ve\", or a name alone that has other words beside it.",
             report.not_searched
         );
     }

@@ -11,6 +11,7 @@ use regex::Regex;
 use crate::apart::{self, Touch};
 use crate::fold;
 use crate::pseudonym::{self, Part, PERSON};
+use crate::suspects;
 
 /// How a text can name a value. The order only says which form of one value counts where two fit the
 /// same letters. Whose name it is never depends on it: see [`crate::detect::Finder`].
@@ -288,7 +289,7 @@ static BETWEEN_SHORT_COMPANIES: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// What is left of a join at the edges of a company: `Vestel ve`, `ve Vestel`. `And Yapı` is a
-/// name.
+/// name. For the other words and the numbers there see [`name_in`].
 static EDGES: LazyLock<[Regex; 2]> = LazyLock::new(|| {
     const CAPITALS: &str = r"VE|VEYA|VEYAHUT|YAHUT|YA\s*DA|[İI]LE|AND|OR|UND|HEM";
     [
@@ -387,6 +388,7 @@ fn parts(value: &str) -> Vec<&str> {
     if !has_several_parts(value) {
         return vec![value];
     }
+    let in_capitals = has_capitals(value);
     let mut parts = Vec::new();
     // `Elif Karataş 0532 123 45 67`, `1. Can Öz / 2. Ece Su`
     let pieces = BETWEEN
@@ -398,7 +400,8 @@ fn parts(value: &str) -> Vec<&str> {
             .split([',', '\n'])
             .filter(|line| is_text(line))
             .collect();
-        let count = |line: &&str| name_words(line).len();
+        let count =
+            |line: &&str| name_words(&line[name_or_all(line, in_capitals, Beside::Other)]).len();
         let is_split = match lines[..] {
             [] => continue,
             [one] => {
@@ -439,6 +442,127 @@ fn full_names(part: &str) -> Vec<&str> {
     }
     names.push(&part[start..]);
     names
+}
+
+/// What a word or a run of digits beside a name says. A cell holds more than names and the signs
+/// between them, and nothing says where in it the rest stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Beside {
+    /// It belongs to the name, as far as its letters tell.
+    Name,
+    /// `2024` in `Vestel 2024` and `7` in `Grup 7`, `X`, and small letters that are no word.
+    Either,
+    /// `1.` and `%60`, `eski` and `yerine` beside capitals.
+    Other,
+}
+
+/// `in_capitals` says whether the cell has any.
+fn beside(part: &str, range: &Range<usize>, in_capitals: bool) -> Beside {
+    let text = &part[range.clone()];
+    let before = part[..range.start].chars().next_back();
+    let after = part[range.end..].chars().next();
+    let is_roman = after == Some('.') && text.chars().all(|c| "IVX".contains(c));
+    if is_digits(text) || is_roman && text.len() > 1 {
+        let is_listed =
+            after.is_some_and(|c| ".):%".contains(c)) || before.is_some_and(|c| "(%#".contains(c));
+        return if is_listed {
+            Beside::Other
+        } else {
+            Beside::Either
+        };
+    }
+    let is_lone = text.chars().count() == 1;
+    if in_capitals && is_small(text) {
+        // `McDonald's`, `e-Bebek`, `n11`
+        let is_glued = |c: char| c.is_numeric() || "-'’".contains(c);
+        let is_glued = before.into_iter().chain(after).any(is_glued);
+        let is_word = || suspects::is_word(text) && !suspects::is_name(text);
+        if !is_glued && (is_lone || is_word()) {
+            Beside::Other
+        } else {
+            Beside::Either
+        }
+    } else if is_lone {
+        Beside::Either
+    } else {
+        Beside::Name
+    }
+}
+
+fn is_digits(text: &str) -> bool {
+    text.chars().all(char::is_numeric)
+}
+
+/// The words of `part`, and those such as `Vestel2` in two. `3M` and `A101` are one.
+fn runs(part: &str) -> Vec<Range<usize>> {
+    let mut runs = Vec::new();
+    for word in fold::words(part) {
+        let text = &part[word.range.clone()];
+        let from = runs.len();
+        let mut start = 0;
+        let mut was_digit = None;
+        for (at, c) in text.char_indices().filter(|(_, c)| !fold::is_silent(*c)) {
+            let is_digit = Some(c.is_numeric());
+            if was_digit.is_some() && was_digit != is_digit {
+                runs.push(word.range.start + start..word.range.start + at);
+                start = at;
+            }
+            was_digit = is_digit;
+        }
+        runs.push(word.range.start + start..word.range.end);
+        let is_lone = |run: &Range<usize>| {
+            let text = &part[run.clone()];
+            text.chars().count() == 1 && !is_digits(text)
+        };
+        if runs[from..].iter().any(is_lone) {
+            runs.truncate(from);
+            runs.push(word.range);
+        }
+    }
+    runs
+}
+
+/// Where the name in `part` is, without what is `least` or more at both ends. A legal ending stays.
+/// There can be nothing else.
+fn name_in(part: &str, in_capitals: bool, least: Beside) -> Option<Range<usize>> {
+    let runs = runs(part);
+    let is_name = |run: &Range<usize>| beside(part, run, in_capitals) < least;
+    let first = runs.iter().position(is_name)?;
+    let start = if first > 0 { runs[first].start } else { 0 };
+    let last = runs.iter().rposition(is_name).unwrap_or(first);
+    // `A.Ş.` has two lone letters.
+    let mut before_legal = runs[first..].iter().rev();
+    let legal = before_legal.find_map(|run| Some(run.end + legal_ending(&part[run.end..])?.0));
+    let after = runs[last + 1..].iter();
+    let after = after
+        .map(|run| run.start)
+        .find(|at| legal.is_none_or(|end| *at >= end));
+    Some(start..after.unwrap_or(part.len()))
+}
+
+fn name_or_all(part: &str, in_capitals: bool, least: Beside) -> Range<usize> {
+    name_in(part, in_capitals, least).unwrap_or(0..part.len())
+}
+
+/// Whether [`name_in`] left out a word that can be a name of its own, as `arkas` beside capitals
+/// can.
+fn leaves_out_a_word(part: &str, name: &Range<usize>, in_capitals: bool) -> bool {
+    let sides = [&part[..name.start], &part[name.end..]];
+    sides
+        .into_iter()
+        .any(|side| has_a_small_word(side, in_capitals))
+}
+
+fn has_a_small_word(text: &str, in_capitals: bool) -> bool {
+    let text = edges_off(text);
+    fold::words(text).into_iter().any(|word| {
+        let word = &text[word.range];
+        word.chars().count() > 1
+            && !is_digits(word)
+            && in_capitals
+            && is_small(word)
+            && !is_job(word)
+    })
 }
 
 /// Whether something is there that [`parts`] or [`companies`] split at. Most cells have nothing.
@@ -502,17 +626,23 @@ fn is_unsure(part: &str, is_person: bool) -> bool {
     let part = core.map_or(part, |(core, _)| core);
     let words = fold::words(part);
     let count = words.len();
+    let in_capitals = has_capitals(part);
     if is_person && name_words(part).len() > MOST_WORDS || !is_person && can_be_several(part) {
         return true;
     }
     let is_strange = |at: usize| {
-        let word = &words[at];
-        let text = &part[word.range.clone()];
-        let number = !is_person && word.folded.bytes().all(|byte| byte.is_ascii_digit());
-        number || is_small_beside_capitals(text, part)
+        let range = &words[at].range;
+        let text = &part[range.clone()];
+        let is_inside = at > 0 && at + 1 < count;
+        match beside(part, range, in_capitals) {
+            Beside::Name => false,
+            // `1. Vestel 2. Arçelik`
+            Beside::Either => is_inside && (is_digits(text) || in_capitals && is_small(text)),
+            // `Can Öz artı Ece Su`, and `eski Arçelik` alone in its cell. A person is found there.
+            Beside::Other => is_inside || !is_person,
+        }
     };
-    // `Can Öz artı Ece Su`, `1. Vestel 2. Arçelik`
-    if count > 2 && (1..count - 1).any(is_strange) {
+    if (0..count).any(is_strange) {
         return true;
     }
     let is_long = |word: &fold::Word| word.folded.chars().count() > 1;
@@ -551,13 +681,18 @@ fn is_unsure(part: &str, is_person: bool) -> bool {
     })
 }
 
-/// Whether `part` is written unlike a name: `izinli` in `Can Öz (izinli)`.
-fn is_small_beside_capitals(part: &str, cell: &str) -> bool {
-    !part.contains(char::is_uppercase) && cell.contains(char::is_uppercase)
+fn has_capitals(text: &str) -> bool {
+    text.contains(char::is_uppercase)
 }
 
-fn people(value: &str) -> Cell<'_> {
+/// Whether `text` is written unlike a name in a cell with capitals: `izinli` in `Can Öz (izinli)`.
+fn is_small(text: &str) -> bool {
+    !has_capitals(text)
+}
+
+fn people<'a>(value: &'a str) -> Cell<'a> {
     let parts = parts(value);
+    let in_capitals = has_capitals(value);
     let lines = |part: &&str| {
         let lines = part.split([',', '\n']);
         lines.filter(|line| is_text(line)).count()
@@ -571,41 +706,116 @@ fn people(value: &str) -> Cell<'_> {
         return cell;
     }
     let mut short = Vec::new();
+    let mut count = 0;
     for part in parts {
-        let words = name_words(part);
+        let range = name_or_all(part, in_capitals, Beside::Other);
+        cell.has_more |= leaves_out_a_word(part, &range, in_capitals);
+        let name = &part[range];
+        let words = name_words(name);
         let letters: usize = words.iter().map(|word| word.chars().count()).sum();
+        let clean = |name: &'a str| name.trim_matches(|c| !fold::in_word(c));
+        count += 1;
         match words.len() {
-            0 => {}
-            _ if is_job(part) => cell.has_more = true,
-            2.. => cell.names.push(part.trim_matches(|c| !fold::in_word(c))),
-            _ if letters < 2 || is_small_beside_capitals(part, value) => cell.has_more = true,
+            0 => count -= 1,
+            _ if is_job(part) || words.len() == 1 && is_job(name) => {
+                count -= 1;
+                cell.has_more = true;
+            }
+            2.. => {
+                cell.names.push(clean(name));
+                // The other words are searched for alone, but `Su` of `Eski Su` is too short.
+                let is_short = |word: &&str| word.chars().count() < SHORTEST;
+                let is_name = |word: &&str| !is_short(word) && suspects::is_name(word);
+                cell.has_more |= words.iter().any(is_short) && !words.iter().any(is_name);
+                // `Can Öz X` has no forms. In `Kaya, Ali C.` the last name is another word.
+                let least = &name[name_or_all(name, in_capitals, Beside::Either)];
+                let least_words = name_words(least);
+                if least_words.last() == words.last() {
+                    continue;
+                }
+                match least_words[..] {
+                    [one] => cell.alone.push(one),
+                    _ => cell.names.push(clean(least)),
+                }
+                // `Can Ö. X` leaves `Can`.
+                cell.has_more |= least_words.len() == 1 && words.len() > 2;
+            }
+            _ if letters < 2 || in_capitals && is_small(name) => {
+                count -= 1;
+                cell.has_more = true;
+            }
             // As a value of its own the report counts its places.
             _ if letters < SHORTEST => short.push(words[0]),
             _ => cell.alone.push(words[0]),
         }
     }
-    if cell.names.len() + cell.alone.len() + short.len() < 2 {
+    if count < 2 && !cell.names.is_empty() {
         // The cell is this person, and has the forms of the name.
         cell.names.clear();
+        cell.alone.clear();
     }
     cell.names.extend(short);
     cell
 }
 
 fn companies(value: &str, is_company_column: bool) -> Cell<'_> {
+    let in_capitals = has_capitals(value);
     let is_company = |part: &str| company(part).is_some_and(|(_, legal)| legal != Legal::Open);
     let signs = BETWEEN
         .split(value)
         .flat_map(|part| part.split([',', '\n']));
     let all: Vec<_> = signs.filter(|part| is_text(part)).collect();
+    let parts = if all.len() > 1 && all.iter().all(|part| is_company(part)) {
+        all
+    } else if is_company_column {
+        company_parts(value)
+    } else {
+        Vec::new()
+    };
     let mut cell = Cell::default();
-    if all.len() > 1 && all.iter().all(|part| is_company(part)) {
-        cell.names = all.into_iter().map(str::trim).collect();
+    if parts.len() < 2 {
         return cell;
     }
-    if !is_company_column {
-        return cell;
+    for part in parts {
+        if !is_text(edges_off(part)) {
+            continue;
+        }
+        let is_job = |name: &str| !is_company(name) && is_job(name);
+        let is_small = |name: &str| !is_company(name) && in_capitals && is_small(name);
+        let range = name_or_all(part, in_capitals, Beside::Other);
+        let name = edges_off(&part[range.clone()]);
+        // `A 101` has one letter only.
+        let signs = name.chars().filter(|c| c.is_alphanumeric()).count();
+        if is_job(name) || is_small(name) || signs < 2 || !name.contains(char::is_alphabetic) {
+            cell.has_more = true;
+            continue;
+        }
+        cell.has_more |= leaves_out_a_word(part, &range, in_capitals);
+        cell.has_more |= has_several_words(name);
+        cell.names.push(name);
+        let Some(least) = name_in(name, in_capitals, Beside::Either) else {
+            // `A 101`, `7 X`
+            cell.has_more |= fold::words(name).len() > 1;
+            continue;
+        };
+        let least = edges_off(&name[least]);
+        if least == name {
+            continue;
+        }
+        // `Vestel` of `Vestel 2024`, but not `Grup` of `Grup 7`.
+        let is_one_word = fold::words(least).len() == 1;
+        let is_word = is_one_word && suspects::is_word(least) && !suspects::is_name(least);
+        if is_word || is_job(least) || is_small(least) {
+            cell.has_more = true;
+        } else {
+            cell.names.push(least);
+        }
     }
+    cell
+}
+
+/// The parts of a cell in a column with companies, without those of a legal ending alone.
+fn company_parts(value: &str) -> Vec<&str> {
     let between = if company(value).is_some() {
         &BETWEEN_COMPANIES
     } else {
@@ -624,27 +834,28 @@ fn companies(value: &str, is_company_column: bool) -> Cell<'_> {
             _ => parts.push(part),
         }
     }
-    if parts.len() < 2 {
-        return cell;
-    }
-    for part in parts {
-        let part = &value[part];
-        let start = EDGES[0].find(part).map_or(0, |edge| edge.end());
-        let part = &part[start..];
-        let end = EDGES[1].find(part).map_or(part.len(), |edge| edge.start());
-        let part = &part[..end];
-        let letters = part.chars().filter(|c| c.is_alphabetic()).count();
-        if !is_text(part) {
-            continue;
-        }
-        let is_other = !is_company(part) && (is_job(part) || is_small_beside_capitals(part, value));
-        if is_other || letters < 2 {
-            cell.has_more = true;
-        } else {
-            cell.names.push(part);
-        }
-    }
-    cell
+    parts.into_iter().map(|part| &value[part]).collect()
+}
+
+/// `part` without the signs at both ends, and without what is left there of a join.
+fn edges_off(part: &str) -> &str {
+    let start = EDGES[0].find(part).map_or(0, |edge| edge.end());
+    let part = &part[start..];
+    let end = EDGES[1].find(part).map_or(part.len(), |edge| edge.start());
+    &part[..end]
+}
+
+/// Whether the name of a company has more than one word before its legal ending. Beside another name
+/// it can then be more than the name, because nothing searches for its words alone, and nothing
+/// tells `Eski Kaya A.Ş.` and `Ex Arçelik` from `Deniz Lojistik A.Ş.` and `Arkas Lojistik`. For a
+/// number see [`Beside::Either`].
+fn has_several_words(name: &str) -> bool {
+    let core = company(name).map_or(name, |(core, _)| core);
+    let words = fold::words(core).into_iter();
+    words
+        .filter(|word| !is_digits(&core[word.range.clone()]))
+        .count()
+        > 1
 }
 
 /// Whether every word is one of a legal ending.
@@ -675,11 +886,17 @@ fn can_be_several(company_name: &str) -> bool {
 /// a job beside the name is left out.
 fn person(value: &str) -> Vec<&str> {
     let parts = parts(value);
-    let is_name = |part: &&&str| name_words(part).len() > 1 && !is_job(part);
-    match parts.iter().find(is_name) {
-        Some(name) => name_words(name),
-        None => name_words(value),
-    }
+    let in_capitals = has_capitals(value);
+    let is_one = parts.len() == 1;
+    let full = parts
+        .into_iter()
+        .filter(|part| !is_job(part))
+        .map(|part| match name_in(part, in_capitals, Beside::Other) {
+            Some(name) if !is_one => name_words(&part[name]),
+            _ => name_words(part),
+        })
+        .find(|words| words.len() > 1);
+    full.unwrap_or_else(|| name_words(value))
 }
 
 fn name_words(value: &str) -> Vec<&str> {
