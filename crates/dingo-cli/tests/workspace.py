@@ -4539,6 +4539,53 @@ def check_dictation_elsewhere(page, port):
     row("zephyr").click()
     expect(box).to_have_value("live words")
 
+    # One lost piece of a long dictation: the others stay, and the live words stand in for that piece alone.
+    lost = [dict(status=503, json={"error": "Local transcription failed."})] * 2
+    for stops_early in (True, False):
+        heard = [0]
+
+        def counts(route):
+            """Says one word for every second that it has heard."""
+            if stops_early and heard[0] > 32000 * 5:
+                return route.fulfill(json={"text": None})
+            heard[0] += len(route.request.post_data_buffer or b"")
+            route.fulfill(json={"text": " ".join(f"s{n}" for n in range(heard[0] // 32000))})
+
+        page.route("**/api/dictation/live*", counts)
+        said[:] = ["one", *lost, "three", "four", "five", "six", "seven", "eight"]
+        recordings.clear()
+        box.fill("Draft")
+        page.evaluate("window.testTone = null")
+        mic.click()
+        page.wait_for_function("window.testTone?.context.currentTime > 6", timeout=15000)
+        mic.click()
+        expect(box).to_have_value(re.compile("^Draft one .* three four"), timeout=15000)
+        middle = re.match("Draft one (.*?) three four", box.input_value())[1]
+        toast = get("#toast-host .toast.error").last
+        expect(toast).to_contain_text("could not be transcribed")
+        if stops_early:
+            assert middle == "[…]", middle
+            expect(toast).to_contain_text("[…]")
+        else:
+            seconds = [int(word[1:]) for word in middle.split()]
+            begin, end = recordings[0], recordings[0] + recordings[1]
+            assert seconds == list(range(seconds[0], seconds[-1] + 1)), middle
+            assert abs(seconds[0] - begin) <= 3 and abs(seconds[-1] - end) <= 3, (middle, recordings)
+        if stops_early:
+            # Nothing at all is transcribed: the live words are not passed off as everything that was said.
+            heard[0] = 0
+            said[:] = lost * 8
+            box.fill("Draft")
+            page.evaluate("window.testTone = null")
+            mic.click()
+            page.wait_for_function("window.testTone?.context.currentTime > 4", timeout=15000)
+            mic.click()
+            expect(box).to_have_value(re.compile(r"^Draft s0 s1 s2[s\d ]* \[…\]$"), timeout=20000)
+            expect(toast).to_contain_text("Dingo kept the live words. Words are missing at […]")
+        page.unroute("**/api/dictation/live*", counts)
+    said.clear()
+    box.fill("live words")
+
     # The sign leads to the chat where the words go.
     said.clear()
     row("vega").click()
