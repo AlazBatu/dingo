@@ -31,11 +31,19 @@ const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 
 fn sandbox_exec() -> &'static str {
     #[cfg(test)]
-    if let Some(stand_in) = STAND_IN.with(std::cell::Cell::get) {
+    if let Some(stand_in) = STAND_IN
+        .with(std::cell::Cell::get)
+        .or(STAND_IN_EVERYWHERE.get().copied())
+    {
         return stand_in;
     }
     SANDBOX_EXEC
 }
+
+/// The same as [`STAND_IN`] for every thread, for a test with a process of its own.
+#[cfg(test)]
+pub(crate) static STAND_IN_EVERYWHERE: std::sync::OnceLock<&'static str> =
+    std::sync::OnceLock::new();
 
 #[cfg(test)]
 thread_local! {
