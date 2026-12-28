@@ -258,6 +258,7 @@ impl<'a, 'r> Book<'a, 'r> {
         let workbook = part(WORKBOOK).ok_or_else(unknown)?;
         let relations = package::relations(parts, WORKBOOK)?;
         let mut sheets = Vec::new();
+        let mut hidden = HashSet::new();
         for at in workbook.all("sheet") {
             let name = workbook.attr(at, "name")?.ok_or_else(unknown)?.into_owned();
             let ids = workbook.attrs(at).iter();
@@ -271,14 +272,22 @@ impl<'a, 'r> Book<'a, 'r> {
                 .ok_or_else(unknown)?;
             names.made(SHEET, &name);
             let real = turn.real(&name);
-            let table = rules.table(path, Some(&real));
+            let mut table = rules.table(path, Some(&real));
             if table.names_sheet(&real) {
                 names.shown_sheets.insert(name.clone());
             }
             other_text |= table.other_text();
             let mut columns = BTreeMap::new();
             if let Some(xml) = part(&target) {
-                for (column, header) in sheet::headers(xml, &strings, table.header_row())? {
+                let headers = sheet::headers(xml, &strings, table.header_row())?;
+                let real = headers.values().filter(|(_, is_listed)| *is_listed);
+                let real: Vec<_> = real.map(|(header, _)| turn.real(header)).collect();
+                table = table.with_header(&real);
+                if !table.is_open() {
+                    let cells = sheet::texts(xml, &strings)?.into_iter();
+                    hidden.extend(cells.map(|(_, _, text)| header_key(&text)));
+                }
+                for (column, (header, _)) in headers {
                     let rule = table.rule(&turn.real(&header));
                     if rule.is_some() {
                         names.ruled_columns.insert(header_key(&header));
@@ -298,6 +307,8 @@ impl<'a, 'r> Book<'a, 'r> {
                 columns,
             });
         }
+        // Tables and pivot tables of a hidden sheet repeat its cells.
+        names.ruled_columns.retain(|name| !hidden.contains(name));
         // Cells are only turned with their sheet, so none may be left over.
         let listed = |part: &Part| {
             sheets
