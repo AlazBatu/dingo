@@ -1191,6 +1191,7 @@ impl Drop for QuotaRefreshGuard {
 pub fn run_server(data_dir: &Path) -> Result<(), ServerError> {
     // Capture the build identity before the binary on disk can be replaced.
     let _ = daemon_build_id();
+    crate::private_view::never_in_this_process();
     fs::create_dir_all(data_dir)?;
     #[cfg(unix)]
     {
@@ -2786,11 +2787,11 @@ fn bound_progress_for_wire(mut progress: RunProgress) -> RunProgress {
         ..
     } = &mut progress
     {
-        let (bounded, _) = crate::output_spill::truncate_wire_payload(
-            output,
-            crate::output_spill::DEFAULT_WIRE_LIMIT_BYTES,
-        );
-        *output = bounded;
+        let max = crate::output_spill::DEFAULT_WIRE_LIMIT_BYTES;
+        *output = match crate::private_run::is_private() {
+            true => crate::output_spill::truncate_between_words(output, max),
+            false => crate::output_spill::truncate_wire_payload(output, max).0,
+        };
     }
     progress
 }

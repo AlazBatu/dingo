@@ -48,6 +48,7 @@ pub mod perm_store;
 pub mod permissions;
 pub mod private_chat;
 mod private_run;
+pub mod private_view;
 pub mod private_workspace;
 pub mod process;
 pub mod prompt_guard;
