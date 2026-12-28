@@ -17,7 +17,7 @@ use std::process::Command;
 
 use crate::adapter::{AdapterError, ProviderId};
 use crate::engine::EngineError;
-use crate::private_workspace::{find, Error, Found};
+use crate::private_workspace::{find, Brought, Error, Found, PrivateWorkspaces};
 use crate::sandbox::{enter_private_folders, global_sandbox, PrivateFolders, SandboxGuard};
 
 /// The one agent that a private session can have for now. The others start a server that works
@@ -73,6 +73,24 @@ impl Place {
 
     pub fn is_private(&self) -> bool {
         self.session.is_some()
+    }
+
+    /// Brings what the agent made in this turn back to the folder of the user. Call it when the
+    /// turn is over and before anybody sees that. Gives what the user has to hear, without a name:
+    /// the names of the files are only for the eyes of the user, see
+    /// [`View::turns`](crate::private_view::View::turns).
+    pub fn bring_results(&self, data_dir: &Path, run_id: &str, last_seq: i64) -> Option<String> {
+        let session = self.session.as_deref()?;
+        crate::adapter::kept::end_work(run_id);
+        let turn = PrivateWorkspaces::new(data_dir).end_turn(session, run_id, last_seq);
+        let why = match turn.map(|turn| turn.brought) {
+            Ok(Brought::Back(_)) => return None,
+            Ok(Brought::Missing { why }) => why,
+            Err(err) => err.to_string(),
+        };
+        Some(format!(
+            "the results of this turn are not in your folder yet. {why} The next turn brings them, or `dingo results {run_id}`"
+        ))
     }
 
     /// Whether `exec_dir` belongs to the same session as the project, or both to none.
