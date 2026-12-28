@@ -9,6 +9,7 @@ use super::{
     dictation::{helper_command, helper_path},
     json_error, query_param, voice_packs, Command, Stdio,
 };
+use dingo_core::notify::{self, NotificationEvent};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
@@ -35,6 +36,48 @@ struct MeetingEntry {
     text: String,
 }
 
+/// One side of the meeting: a recorder, and speech recognition that hears what it records.
+#[derive(Default)]
+struct Channel {
+    level: u8,
+    /// Whether it ever delivered a sound.
+    heard: bool,
+    partial: String,
+    capture: Option<Child>,
+    /// Ends with speech recognition, and says whether that ended as it should.
+    reader: Option<thread::JoinHandle<bool>>,
+    /// Why this side is not recorded any more.
+    fault: Option<&'static str>,
+}
+
+impl Channel {
+    /// Speech recognition ends when it hears nothing more, so its end is the end of this side,
+    /// whichever of the two programs was the first.
+    fn look_for_fault(&mut self, is_mic: bool) {
+        let Some(reader) = self.reader.take_if(|reader| reader.is_finished()) else {
+            return;
+        };
+        let understood = reader.join().unwrap_or(false);
+        let capture = self.capture.take().and_then(|mut capture| {
+            // It has nobody left to record for. If it has ended already, this keeps its own code.
+            let ended = capture.try_wait().ok().flatten();
+            if ended.is_none() {
+                let _ = capture.kill();
+                let _ = capture.wait();
+            }
+            ended
+        });
+        let code = capture.and_then(|exit| exit.code());
+        self.fault = Some(if understood || matches!(code, Some(6 | 7)) {
+            capture_warning(is_mic, code, cfg!(windows))
+        } else {
+            recognition_warning(is_mic)
+        });
+        self.level = 0;
+        self.partial.clear();
+    }
+}
+
 /// The meeting that is being recorded. Nothing else writes to its file.
 struct ActiveSession {
     id: String,
@@ -46,18 +89,12 @@ struct ActiveSession {
     file_path: PathBuf,
     started_at: Instant,
     last_speech_at: Instant,
-    mic_level: u8,
-    /// Whether the microphone ever delivered a sound.
-    mic_heard: bool,
-    /// The same for the sound of the computer.
-    sys_heard: bool,
-    sys_level: u8,
-    mic_capture: Option<Child>,
-    sys_capture: Option<Child>,
-    reader_handles: Vec<thread::JoinHandle<()>>,
-    warning: Option<String>,
-    partial_mic: String,
-    partial_system: String,
+    mic: Channel,
+    system: Channel,
+    /// The user has ended the recording, so its programs end too.
+    stopping: bool,
+    /// The warnings that the user has got. Each comes once.
+    told: Vec<&'static str>,
     entries: Vec<MeetingEntry>,
     output_file: Option<fs::File>,
 }
@@ -179,6 +216,39 @@ fn is_partial_mic_echo(
 }
 
 impl ActiveSession {
+    fn channel(&mut self, is_mic: bool) -> &mut Channel {
+        if is_mic {
+            &mut self.mic
+        } else {
+            &mut self.system
+        }
+    }
+
+    /// What the user has to know, and what can be done about it.
+    fn warnings(&self) -> Vec<&'static str> {
+        let elapsed = self.started_at.elapsed();
+        let waits = |channel: &Channel| channel.capture.is_some() && !channel.heard;
+        let quiet = [
+            silent_mic_warning(waits(&self.mic), elapsed),
+            silent_system_warning(waits(&self.system) && cfg!(target_os = "macos"), elapsed),
+        ];
+        let faults = [self.mic.fault, self.system.fault];
+        faults.into_iter().chain(quiet).flatten().collect()
+    }
+
+    /// The warnings that are new since the last call.
+    fn news(&mut self) -> Vec<&'static str> {
+        if self.stopping {
+            return Vec::new();
+        }
+        self.mic.look_for_fault(true);
+        self.system.look_for_fault(false);
+        let mut news = self.warnings();
+        news.retain(|warning| !self.told.contains(warning));
+        self.told.extend(&news);
+        news
+    }
+
     fn name_of<'a>(&'a self, label: &'a str) -> &'a str {
         self.names.get(label).map_or(label, String::as_str)
     }
@@ -254,6 +324,43 @@ impl ActiveSession {
             timestamp: format_mm_ss(start_secs),
             text,
         });
+    }
+
+    /// Takes in what speech recognition says about one side.
+    fn hear(&mut self, is_mic: bool, event: &serde_json::Value) {
+        let text = event["text"].as_str().unwrap_or("").trim();
+        match event["type"].as_str() {
+            Some("level") => {
+                let level = event["level"].as_u64().unwrap_or(0).min(100) as u8;
+                let channel = self.channel(is_mic);
+                channel.level = level;
+                channel.heard |= level > 0;
+                if level >= 8 {
+                    self.last_speech_at = Instant::now();
+                }
+            }
+            Some("partial") => {
+                if !text.is_empty() {
+                    self.last_speech_at = Instant::now();
+                }
+                self.channel(is_mic).partial = text.to_owned();
+            }
+            Some("commit") if !text.is_empty() => {
+                self.last_speech_at = Instant::now();
+                let start = event["start"]
+                    .as_f64()
+                    .unwrap_or_else(|| self.started_at.elapsed().as_secs_f64());
+                self.channel(is_mic).partial.clear();
+                let speaker = event["speaker"].as_str().filter(|s| !s.trim().is_empty());
+                let label = if is_mic {
+                    "You"
+                } else {
+                    speaker.unwrap_or("Others")
+                };
+                self.record_commit(is_mic, label, start, text);
+            }
+            _ => {}
+        }
     }
 
     fn record_commit(&mut self, is_mic: bool, label: &str, start_secs: f64, text: &str) {
@@ -618,23 +725,48 @@ fn local_date_labels() -> (String, String, String) {
     date_labels((y, m, d), (hh, mm, ss))
 }
 
-struct ChannelSpec<'a> {
-    capture_bin: &'a Path,
-    mode: &'static str,
-    channel_label: &'static str,
-    lang: &'a str,
-    keywords_env: Option<&'a str>,
+/// The two programs of one side: the recorder, and speech recognition.
+fn channel_programs(
+    capture_bin: &Path,
+    is_mic: bool,
+    lang: &str,
+    keywords: Option<&str>,
+) -> Option<(Command, Command)> {
+    let mode = if is_mic { "mic" } else { "system" };
+    let mut capture = Command::new(capture_bin);
+    capture.args(["--mode", mode]).stderr(Stdio::null());
+    let mut recognition = helper_command("dictation-tinyasr")?;
+    recognition.args(["--stream", "--lang", lang]);
+    if !is_mic {
+        recognition.arg("--diarize");
+    }
+    if let Some(keywords) = keywords {
+        recognition.env("DINGO_VOICE_KEYWORDS", keywords);
+    }
+    Some((capture, recognition))
 }
 
-fn spawn_channel(
-    spec: ChannelSpec<'_>,
-    session_id: String,
+/// Starts one side of the meeting `id`, whose lines go to the recording in `shared`.
+fn start_channel(
+    programs: Option<(Command, Command)>,
+    is_mic: bool,
+    id: &str,
     shared: Arc<Mutex<MeetingState>>,
-) -> Result<(Child, thread::JoinHandle<()>), String> {
-    let mode = spec.mode;
-    let channel_label = spec.channel_label;
-    let mut capture = Command::new(spec.capture_bin)
-        .args(["--mode", mode])
+) -> Channel {
+    connect(programs, is_mic, id.to_owned(), shared).unwrap_or_else(|| Channel {
+        fault: Some(capture_warning(is_mic, None, cfg!(windows))),
+        ..Channel::default()
+    })
+}
+
+fn connect(
+    programs: Option<(Command, Command)>,
+    is_mic: bool,
+    id: String,
+    shared: Arc<Mutex<MeetingState>>,
+) -> Option<Channel> {
+    let (mut capture, mut recognition) = programs?;
+    let mut capture = capture
         // The Windows recorder records until its stdin closes, see `stop_child`.
         .stdin(if cfg!(windows) {
             Stdio::piped()
@@ -642,163 +774,110 @@ fn spawn_channel(
             Stdio::null()
         })
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| format!("Failed to start {mode} capture: {e}"))?;
-
-    let capture_out = capture
-        .stdout
-        .take()
-        .ok_or_else(|| format!("Missing stdout pipe for {mode} capture"))?;
-
-    let Some(mut asr_cmd) = helper_command("dictation-tinyasr") else {
-        let _ = capture.kill();
-        return Err(format!("Missing speech helper for {mode}"));
-    };
-    asr_cmd.args(["--stream", "--lang", spec.lang]);
-    if mode == "system" {
-        asr_cmd.arg("--diarize");
-    }
-    if let Some(kw) = spec.keywords_env {
-        asr_cmd.env("DINGO_VOICE_KEYWORDS", kw);
-    }
-    let mut asr = asr_cmd
-        .stdin(Stdio::from(capture_out))
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|e| {
-            let _ = capture.kill();
-            format!("Failed to start speech stream for {mode}: {e}")
-        })?;
-
-    let asr_out = asr.stdout.take();
-    let handle = thread::spawn(move || {
-        if let Some(stdout) = asr_out {
-            let reader = BufReader::new(stdout);
-            for line in reader.lines().map_while(Result::ok) {
-                let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) else {
-                    continue;
-                };
-                let kind = val["type"].as_str().unwrap_or("");
-                let text = val["text"].as_str().unwrap_or("").trim();
-                let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
-                let Some(active) = guard.active.as_mut() else {
-                    break;
-                };
-                if active.id != session_id {
-                    break;
-                }
-                match kind {
-                    "level" => {
-                        let lvl = val["level"].as_u64().unwrap_or(0).min(100) as u8;
-                        if mode == "mic" {
-                            active.mic_level = lvl;
-                            active.mic_heard |= lvl > 0;
-                        } else {
-                            active.sys_level = lvl;
-                            active.sys_heard |= lvl > 0;
-                        }
-                        if lvl >= 8 {
-                            active.last_speech_at = Instant::now();
-                        }
-                    }
-                    "partial" => {
-                        if !text.is_empty() {
-                            active.last_speech_at = Instant::now();
-                        }
-                        if mode == "mic" {
-                            active.partial_mic = text.to_owned();
-                        } else {
-                            active.partial_system = text.to_owned();
-                        }
-                    }
-                    "commit" if !text.is_empty() => {
-                        active.last_speech_at = Instant::now();
-                        let start = val["start"]
-                            .as_f64()
-                            .unwrap_or_else(|| active.started_at.elapsed().as_secs_f64());
-                        let is_mic = mode == "mic";
-                        if is_mic {
-                            active.partial_mic.clear();
-                        } else {
-                            active.partial_system.clear();
-                        }
-                        let label = if !is_mic {
-                            val["speaker"]
-                                .as_str()
-                                .filter(|s| !s.trim().is_empty())
-                                .unwrap_or(channel_label)
-                        } else {
-                            channel_label
-                        };
-                        active.record_commit(is_mic, label, start, text);
-                    }
-                    _ => {}
-                }
-            }
-        }
-        let _ = asr.wait();
+        .ok()?;
+    let heard = capture.stdout.take().map(|sound| {
+        recognition
+            .stdin(Stdio::from(sound))
+            .stdout(Stdio::piped())
+            .spawn()
     });
+    // `recognition` holds the sound of the recorder until it is gone.
+    drop(recognition);
+    let Some(Ok(mut recognition)) = heard else {
+        stop_child(&mut capture);
+        return None;
+    };
+    let lines = recognition.stdout.take()?;
+    let reader = thread::spawn(move || {
+        for line in BufReader::new(lines).lines().map_while(Result::ok) {
+            let Ok(event) = serde_json::from_str::<serde_json::Value>(&line) else {
+                continue;
+            };
+            let mut meetings = shared.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(active) = meetings.active.as_mut().filter(|active| active.id == id) else {
+                break;
+            };
+            active.hear(is_mic, &event);
+        }
+        recognition.wait().is_ok_and(|exit| exit.success())
+    });
+    Some(Channel {
+        capture: Some(capture),
+        reader: Some(reader),
+        ..Channel::default()
+    })
+}
 
-    Ok((capture, handle))
+/// Tells the user what goes wrong with the meeting `id`, also when no page of Dingo is open.
+fn watch(data_dir: PathBuf, id: String) {
+    thread::spawn(move || loop {
+        let news = match lock().active.as_mut().filter(|active| active.id == id) {
+            Some(active) => active.news(),
+            None => return,
+        };
+        for warning in news {
+            let detail = warning.to_owned();
+            notify::dispatch(&data_dir, NotificationEvent::MeetingProblem { detail });
+        }
+        thread::sleep(Duration::from_secs(1));
+    });
 }
 
 /// What to tell the user when a recorder ended by itself. Code 6 means that the system denied it,
 /// 7 that there is no microphone.
-fn capture_warning(mic: bool, code: Option<i32>, windows: bool) -> &'static str {
-    match (mic, code) {
+fn capture_warning(is_mic: bool, code: Option<i32>, windows: bool) -> &'static str {
+    match (is_mic, code) {
         (true, Some(6)) if windows => {
-            "Microphone access is off. In Windows Settings, under Privacy & security > Microphone, let desktop apps access your microphone."
+            "Your voice is not being recorded, because microphone access is off. In Windows Settings, under Privacy & security > Microphone, let desktop apps access your microphone. Then start a new recording."
         }
         (true, Some(6)) => {
-            "Microphone permission denied. Allow Microphone access for Dingo in System Settings."
+            "Your voice is not being recorded, because Dingo may not use the microphone. Allow it in System Settings, under Privacy & Security > Microphone. Then start a new recording."
         }
         (true, Some(7)) => {
-            "No microphone is connected, so your voice is not recorded. Connect one, then start a new recording."
+            "No microphone is connected, so your voice is not being recorded. Connect one, then start a new recording."
         }
-        (true, _) => "Your microphone is not being recorded. Check that it is connected.",
+        (true, _) => {
+            "Your voice is not being recorded, because the microphone stopped. Check that it is connected, then start a new recording."
+        }
         (false, Some(6)) if !windows => {
-            "System audio permission denied. Allow Screen & System Audio Recording for Dingo in System Settings."
+            "The other side is not being recorded, because Dingo may not record the sound of this computer. Allow it in System Settings, under Privacy & Security > Screen & System Audio Recording. Then start a new recording."
         }
-        (false, _) => "Computer sound is not being recorded, only your microphone.",
+        (false, _) => {
+            "The other side is not being recorded, because Dingo gets no sound from this computer. Check your speakers or headset, then start a new recording."
+        }
+    }
+}
+
+fn recognition_warning(is_mic: bool) -> &'static str {
+    if is_mic {
+        "Your voice is not being written down any more, because speech recognition stopped. Start a new recording."
+    } else {
+        "The other side is not being written down any more, because speech recognition stopped. Start a new recording."
     }
 }
 
 /// A recorder can run and deliver only silence. Say so while there is time to fix it.
-fn silence_warning(active: &ActiveSession) -> Option<&'static str> {
-    let elapsed = active.started_at.elapsed();
-    silent_mic_warning(active.mic_capture.is_some(), active.mic_heard, elapsed).or_else(|| {
-        let recording = active.sys_capture.is_some() && cfg!(target_os = "macos");
-        silent_system_warning(recording, active.sys_heard, elapsed)
-    })
-}
-
-fn silent_mic_warning(recording: bool, heard: bool, elapsed: Duration) -> Option<&'static str> {
-    (recording && !heard && elapsed > Duration::from_secs(10)).then_some(
+fn silent_mic_warning(waits: bool, elapsed: Duration) -> Option<&'static str> {
+    (waits && elapsed > Duration::from_secs(10)).then_some(
         "No sound from your microphone yet. Check that it is not muted and that your computer uses the right one.",
     )
 }
 
 /// macOS answers a recorder without permission with silence instead of an error. The other side
 /// can also just be quiet, so this waits longer.
-fn silent_system_warning(recording: bool, heard: bool, elapsed: Duration) -> Option<&'static str> {
-    (recording && !heard && elapsed > Duration::from_secs(60)).then_some(
-        "No computer sound yet. If the others are speaking, allow System Audio Recording for Dingo in System Settings > Privacy & Security.",
+fn silent_system_warning(waits: bool, elapsed: Duration) -> Option<&'static str> {
+    (waits && elapsed > Duration::from_secs(60)).then_some(
+        "No sound from the other side yet. If they are speaking, allow System Audio Recording for Dingo in System Settings > Privacy & Security.",
     )
 }
 
-/// Both channels can fail in one meeting, so a second warning joins the first.
-fn add_warning(warning: &mut Option<String>, text: &str) {
-    match warning {
-        Some(existing) => {
-            existing.push(' ');
-            existing.push_str(text);
-        }
-        None => *warning = Some(text.to_owned()),
-    }
-}
-
 pub(super) fn status(data_dir: &Path, query: &str) -> String {
+    // Every page asks this when it opens. Without a recording it must not touch the folder of the
+    // meetings: macOS would ask everybody for access to it, also those who never record.
+    if query_param(query, "if").as_deref() == Some("recording") && !recording() {
+        return r#"{"active":null}"#.to_owned();
+    }
     let search_q = query_param(query, "q");
     let cfg = load_config(data_dir);
     // Each check starts a program, and the page asks every second during a meeting. Then both
@@ -833,31 +912,7 @@ pub(super) fn status(data_dir: &Path, query: &str) -> String {
         .map(|(code, label)| serde_json::json!({"code": code, "label": label}))
         .collect();
 
-    let mut guard = lock();
-    // Surface permission-denied or runtime exit on BOTH mic and system capture channels.
-    if let Some(active) = guard.active.as_mut() {
-        if let Some(child) = active.mic_capture.as_mut() {
-            if let Ok(Some(exit)) = child.try_wait() {
-                add_warning(
-                    &mut active.warning,
-                    capture_warning(true, exit.code(), cfg!(windows)),
-                );
-                active.mic_capture = None;
-            }
-        }
-        if let Some(child) = active.sys_capture.as_mut() {
-            if let Ok(Some(exit)) = child.try_wait() {
-                if exit.code() != Some(0) {
-                    add_warning(
-                        &mut active.warning,
-                        capture_warning(false, exit.code(), cfg!(windows)),
-                    );
-                }
-                active.sys_capture = None;
-            }
-        }
-    }
-
+    let guard = lock();
     let active_json = guard.active.as_ref().map(|a| {
         let start_idx = a.entries.len().saturating_sub(MAX_LIVE_ENTRIES);
         let entries: Vec<serde_json::Value> = a.entries[start_idx..]
@@ -872,10 +927,10 @@ pub(super) fn status(data_dir: &Path, query: &str) -> String {
             .collect();
         let elapsed = a.started_at.elapsed().as_secs_f64();
         let visible_partial_mic =
-            if is_partial_mic_echo(elapsed, &a.partial_mic, &a.partial_system, &a.entries) {
+            if is_partial_mic_echo(elapsed, &a.mic.partial, &a.system.partial, &a.entries) {
                 ""
             } else {
-                a.partial_mic.as_str()
+                a.mic.partial.as_str()
             };
         serde_json::json!({
             "id": a.id,
@@ -885,11 +940,11 @@ pub(super) fn status(data_dir: &Path, query: &str) -> String {
             "file_path": a.file_path.display().to_string(),
             "elapsed_secs": elapsed as u64,
             "silent_secs": a.last_speech_at.elapsed().as_secs(),
-            "mic_level": a.mic_level,
-            "sys_level": a.sys_level,
-            "warning": a.warning.as_deref().or_else(|| silence_warning(a)),
+            "mic_level": a.mic.level,
+            "sys_level": a.system.level,
+            "warnings": a.warnings(),
             "partial_mic": visible_partial_mic,
-            "partial_system": a.partial_system,
+            "partial_system": a.system.partial,
             "entries": entries,
         })
     });
@@ -1393,11 +1448,10 @@ pub(super) fn start(data_dir: &Path, body: &str) -> (u16, String) {
         .map(str::to_owned)
         .unwrap_or_else(|| format!("Meeting · {short_stamp}"));
 
-    {
-        let guard = lock();
-        if guard.active.is_some() {
-            return (409, json_error("A meeting recording is already active"));
-        }
+    // Held until both sides run: a second start waits for its answer, and so do the first words.
+    let mut meetings = lock();
+    if meetings.active.is_some() {
+        return (409, json_error("A meeting recording is already active"));
     }
 
     if let Err(err) = fs::create_dir_all(&cfg.output_dir) {
@@ -1431,67 +1485,39 @@ pub(super) fn start(data_dir: &Path, body: &str) -> (u16, String) {
         .unwrap_or_default();
     let keywords_env = voice_packs::keywords_env_value(&extra_keywords);
 
-    let shared = state().clone();
-    let (mic_child, mic_handle) = match spawn_channel(
-        ChannelSpec {
-            capture_bin: &capture_bin,
-            mode: "mic",
-            channel_label: "You",
-            lang: &cfg.lang,
-            keywords_env: keywords_env.as_deref(),
-        },
-        id.clone(),
-        shared.clone(),
-    ) {
-        Ok(pair) => pair,
-        Err(err) => return (500, json_error(&err)),
-    };
-    let mut reader_handles = vec![mic_handle];
-    let sys_child = match spawn_channel(
-        ChannelSpec {
-            capture_bin: &capture_bin,
-            mode: "system",
-            channel_label: "Others",
-            lang: &cfg.lang,
-            keywords_env: keywords_env.as_deref(),
-        },
-        id.clone(),
-        shared,
-    ) {
-        Ok((child, handle)) => {
-            reader_handles.push(handle);
-            Some(child)
-        }
-        Err(_) => None,
-    };
+    let [mic, system] = [true, false].map(|is_mic| {
+        let programs = channel_programs(&capture_bin, is_mic, &cfg.lang, keywords_env.as_deref());
+        start_channel(programs, is_mic, &id, state().clone())
+    });
+    if mic.capture.is_none() && system.capture.is_none() {
+        drop(output_file);
+        let _ = fs::remove_file(&file_path);
+        return (
+            500,
+            json_error("The recording did not start. Restart Dingo, then try again."),
+        );
+    }
 
     let now = Instant::now();
-    {
-        let mut guard = lock();
-        guard.last_error = None;
-        guard.active = Some(ActiveSession {
-            id,
-            title,
-            lang: cfg.lang,
-            recorded_on: human_date,
-            names: HashMap::new(),
-            file_path,
-            started_at: now,
-            last_speech_at: now,
-            mic_level: 0,
-            mic_heard: false,
-            sys_heard: false,
-            sys_level: 0,
-            mic_capture: Some(mic_child),
-            sys_capture: sys_child,
-            reader_handles,
-            warning: None,
-            partial_mic: String::new(),
-            partial_system: String::new(),
-            entries: Vec::new(),
-            output_file: Some(output_file),
-        });
-    }
+    meetings.last_error = None;
+    meetings.active = Some(ActiveSession {
+        id: id.clone(),
+        title,
+        lang: cfg.lang,
+        recorded_on: human_date,
+        names: HashMap::new(),
+        file_path,
+        started_at: now,
+        last_speech_at: now,
+        mic,
+        system,
+        stopping: false,
+        told: Vec::new(),
+        entries: Vec::new(),
+        output_file: Some(output_file),
+    });
+    drop(meetings);
+    watch(data_dir.to_owned(), id);
     (200, status(data_dir, ""))
 }
 
@@ -1522,25 +1548,21 @@ fn stop_child(child: &mut Child) {
 pub(super) fn stop(data_dir: &Path) -> (u16, String) {
     // Take capture children + reader handles FIRST while keeping `active` alive in state,
     // so final `commit` events flushed by `dictation-tinyasr --stream` on EOF still write to the file!
-    let (mut mic, mut sys, handles) = {
+    let sides = {
         let mut guard = lock();
         let Some(active) = guard.active.as_mut() else {
             return (200, status(data_dir, ""));
         };
-        (
-            active.mic_capture.take(),
-            active.sys_capture.take(),
-            std::mem::take(&mut active.reader_handles),
-        )
+        active.stopping = true;
+        [&mut active.mic, &mut active.system]
+            .map(|channel| (channel.capture.take(), channel.reader.take()))
     };
-    if let Some(c) = mic.as_mut() {
-        stop_child(c);
+    let (captures, readers): (Vec<_>, Vec<_>) = sides.into_iter().unzip();
+    for mut capture in captures.into_iter().flatten() {
+        stop_child(&mut capture);
     }
-    if let Some(c) = sys.as_mut() {
-        stop_child(c);
-    }
-    for handle in handles {
-        let _ = handle.join();
+    for reader in readers.into_iter().flatten() {
+        let _ = reader.join();
     }
     {
         let mut guard = lock();
@@ -1571,16 +1593,10 @@ mod tests {
             file_path: path.to_owned(),
             started_at: Instant::now(),
             last_speech_at: Instant::now(),
-            mic_level: 0,
-            mic_heard: false,
-            sys_heard: false,
-            sys_level: 0,
-            mic_capture: None,
-            sys_capture: None,
-            reader_handles: Vec::new(),
-            warning: None,
-            partial_mic: String::new(),
-            partial_system: String::new(),
+            mic: Channel::default(),
+            system: Channel::default(),
+            stopping: false,
+            told: Vec::new(),
             entries: Vec::new(),
             output_file: OpenOptions::new().append(true).open(path).ok(),
         }
@@ -1740,6 +1756,142 @@ mod tests {
         }
     }
 
+    /// Both programs of a side as shell scripts.
+    #[cfg(unix)]
+    fn programs(capture: &str, recognition: &str) -> Option<(Command, Command)> {
+        let script = |text: &str| {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", text]);
+            command
+        };
+        Some((script(capture), script(recognition)))
+    }
+
+    /// Speech recognition that writes one line and then listens until the sound ends.
+    #[cfg(unix)]
+    const LISTENS: &str =
+        r#"echo '{"type":"commit","start":1,"text":"Merhaba herkese."}'; cat > /dev/null"#;
+
+    #[cfg(unix)]
+    impl Recording {
+        fn start(&self, is_mic: bool, programs: Option<(Command, Command)>) {
+            let id = lock().active.as_ref().unwrap().id.clone();
+            let channel = start_channel(programs, is_mic, &id, state().clone());
+            *lock().active.as_mut().unwrap().channel(is_mic) = channel;
+        }
+
+        /// What the user is told until `enough`, at most for five seconds.
+        fn news(&self, enough: usize) -> Vec<&'static str> {
+            let mut news = Vec::new();
+            for _ in 0..100 {
+                news.extend(lock().active.as_mut().unwrap().news());
+                if news.len() >= enough {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            news
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_side_that_ends_is_told_once_and_the_other_goes_on() {
+        let missing = || {
+            let nowhere = || Command::new("/no/such/program");
+            Some((nowhere(), nowhere()))
+        };
+        let lost = capture_warning(false, None, cfg!(windows));
+        let denied = capture_warning(false, Some(6), cfg!(windows));
+        let deaf = recognition_warning(false);
+        for (what, system, expected) in [
+            ("it cannot start", missing(), lost),
+            (
+                "no speech recognition",
+                programs("sleep 60", "exit 3"),
+                deaf,
+            ),
+            (
+                "recognition stops",
+                programs("sleep 60", "kill -9 $$"),
+                deaf,
+            ),
+            (
+                "the recorder ends with 0",
+                programs("exit 0", LISTENS),
+                lost,
+            ),
+            ("the recorder fails", programs("exit 5", LISTENS), lost),
+            ("the system denies it", programs("exit 6", LISTENS), denied),
+        ] {
+            let recording = Recording::of("Sync");
+            recording.start(true, programs("exec sleep 60", LISTENS));
+            recording.start(false, system);
+            assert_eq!(recording.news(1), [expected], "{what}");
+            assert!(lock().active.as_mut().unwrap().news().is_empty(), "{what}");
+            let active = recording.status()["active"].clone();
+            assert_eq!(active["warnings"], serde_json::json!([expected]), "{what}");
+            recording.says(true, "You", 30.0, "Ben devam ediyorum.");
+            assert!(recording.stop().contains("] You:** Ben devam"), "{what}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn both_sides_can_end_and_a_stop_is_no_fault() {
+        let recording = Recording::of("Sync");
+        recording.start(true, programs("exit 7", LISTENS));
+        recording.start(false, programs("exit 0", LISTENS));
+        let news = recording.news(2);
+        assert!(news.contains(&capture_warning(true, Some(7), false)));
+        assert!(news.contains(&capture_warning(false, Some(0), false)));
+        drop(recording);
+
+        let recording = Recording::of("Sync");
+        for is_mic in [true, false] {
+            recording.start(is_mic, programs("exec sleep 60", LISTENS));
+        }
+        assert!(lock().active.as_mut().unwrap().news().is_empty());
+        let mut active = lock();
+        let active = active.active.as_mut().unwrap();
+        active.stopping = true;
+        for channel in [&mut active.mic, &mut active.system] {
+            stop_child(channel.capture.as_mut().unwrap());
+        }
+        thread::sleep(Duration::from_millis(200));
+        assert!(active.news().is_empty());
+    }
+
+    #[test]
+    fn every_warning_names_the_side_and_the_next_step() {
+        for is_mic in [true, false] {
+            let side = if is_mic {
+                "our voice"
+            } else {
+                "The other side"
+            };
+            let mut warnings = vec![recognition_warning(is_mic)];
+            for code in [None, Some(0), Some(5), Some(6), Some(7)] {
+                warnings.extend([true, false].map(|win| capture_warning(is_mic, code, win)));
+            }
+            for warning in warnings {
+                assert!(warning.contains(side), "{warning}");
+                assert!(warning.ends_with("tart a new recording."), "{warning}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_page_that_opens_does_not_touch_the_folder_without_a_recording() {
+        let recording = Recording::of("Sync");
+        let ask = || -> serde_json::Value {
+            serde_json::from_str(&status(&recording.data_dir, "if=recording")).unwrap()
+        };
+        assert_eq!(ask()["active"]["title"], "Sync");
+        recording.stop();
+        assert_eq!(ask(), serde_json::json!({"active": null}));
+    }
+
     #[test]
     fn a_name_that_cannot_be_saved_is_not_shown_either() {
         let recording = Recording::of("Sync");
@@ -1887,16 +2039,6 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_microphone_does_not_hide_the_system_audio_warning() {
-        let mut warning = None;
-        add_warning(&mut warning, capture_warning(true, Some(7), false));
-        add_warning(&mut warning, "System audio permission denied.");
-        let text = warning.unwrap();
-        assert!(text.starts_with("No microphone is connected"), "{text}");
-        assert!(text.ends_with("System audio permission denied."), "{text}");
-    }
-
-    #[test]
     fn settings_roundtrip_and_dynamic_languages() {
         let tmp = std::env::temp_dir().join(format!("dingo-meetings-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
@@ -1946,13 +2088,12 @@ mod tests {
     #[test]
     fn a_recorder_that_stays_silent_is_reported() {
         let seconds = Duration::from_secs;
-        assert!(silent_mic_warning(true, false, seconds(11)).is_some());
-        assert!(silent_mic_warning(true, false, seconds(3)).is_none());
-        assert!(silent_mic_warning(true, true, seconds(60)).is_none());
-        assert!(silent_mic_warning(false, false, seconds(60)).is_none());
-        assert!(silent_system_warning(true, false, seconds(61)).is_some());
-        assert!(silent_system_warning(true, false, seconds(30)).is_none());
-        assert!(silent_system_warning(true, true, seconds(90)).is_none());
+        assert!(silent_mic_warning(true, seconds(11)).is_some());
+        assert!(silent_mic_warning(true, seconds(3)).is_none());
+        assert!(silent_mic_warning(false, seconds(60)).is_none());
+        assert!(silent_system_warning(true, seconds(61)).is_some());
+        assert!(silent_system_warning(true, seconds(30)).is_none());
+        assert!(silent_system_warning(false, seconds(90)).is_none());
     }
 
     #[test]

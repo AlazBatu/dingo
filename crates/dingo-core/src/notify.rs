@@ -406,6 +406,8 @@ pub enum NotificationEvent {
         title: String,
         detail: String,
     },
+    /// A side of the meeting that is being recorded is lost. `detail` says what to do.
+    MeetingProblem { detail: String },
 }
 
 /// Title line for the event, sanitized and length-limited.
@@ -428,6 +430,7 @@ fn event_title_raw(event: &NotificationEvent) -> String {
         NotificationEvent::RunCompleted { .. } => "Dingo: run completed".to_owned(),
         NotificationEvent::WorkflowCompleted { .. } => "Dingo: workflow completed".to_owned(),
         NotificationEvent::ApprovalRequested { .. } => "Dingo: approval requested".to_owned(),
+        NotificationEvent::MeetingProblem { .. } => "Dingo: check the meeting recording".to_owned(),
     }
 }
 
@@ -468,6 +471,7 @@ fn event_body_raw(event: &NotificationEvent) -> String {
             push_block(&mut parts, detail);
             parts.join("\n")
         }
+        NotificationEvent::MeetingProblem { detail } => detail.clone(),
     }
 }
 
@@ -813,6 +817,83 @@ fn local_text(event: &NotificationEvent) -> (&'static str, String) {
         NotificationEvent::ApprovalRequested { detail, .. } => {
             ("Dingo needs an answer", first_line(detail))
         }
+        // The last words say what to do, so they are not cut off.
+        NotificationEvent::MeetingProblem { detail } => (
+            "Check the meeting recording",
+            sanitize_text(detail, MACOS_BODY_LIMIT),
+        ),
+    }
+}
+
+/// Sends `event` the way the user has chosen: through the channels of `<data_dir>/notify.toml`, or
+/// without that file as a notification of this computer while they look at another app. Returns
+/// at once.
+pub fn dispatch(data_dir: &Path, event: NotificationEvent) {
+    let path = data_dir.join(NOTIFY_CONFIG_FILE);
+    if !path.exists() {
+        let on = crate::features::Features::load(data_dir)
+            .is_ok_and(|features| features.enabled(crate::features::NOTIFY, None));
+        if on && !user_is_looking(data_dir, clock::now_ms()) {
+            std::thread::spawn(move || show_on_this_computer(&event));
+        }
+        return;
+    }
+    let config = fs::read_to_string(&path).map(|raw| NotifyConfig::from_toml_str(&raw));
+    if let Ok(Ok(config)) = config {
+        std::thread::spawn(move || send_notification(&config, &event));
+    }
+}
+
+/// Windows PowerShell comes with every Windows and can show a notification. Windows shows only
+/// those of a program in the Start menu. The installer puts Dingo there; without it, for example
+/// from the command line, PowerShell itself is the sender. The texts come from the environment, so
+/// nothing in them can become part of the script.
+#[cfg(any(windows, test))]
+const WINDOWS_NOTIFICATION_SCRIPT: &str = "$ErrorActionPreference = 'Stop'; \
+[void][Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]; \
+$xml = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02); \
+$lines = $xml.GetElementsByTagName('text'); \
+[void]$lines.Item(0).AppendChild($xml.CreateTextNode($env:DINGO_NOTIFY_TITLE)); \
+[void]$lines.Item(1).AppendChild($xml.CreateTextNode($env:DINGO_NOTIFY_BODY)); \
+$app = 'com.baturella.dingo'; \
+if (-not (Get-StartApps | Where-Object { $_.AppID -eq $app })) { \
+$app = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe' }; \
+$toast = New-Object Windows.UI.Notifications.ToastNotification $xml; \
+[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($app).Show($toast)";
+
+#[cfg(windows)]
+fn windows_powershell(script: &str) -> Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let system = env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    let program = Path::new(&system).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let mut command = Command::new(program);
+    command.args(["-NoProfile", "-NonInteractive", "-Command", script]);
+    command.creation_flags(CREATE_NO_WINDOW);
+    command
+}
+
+/// The program that shows a notification on this system.
+fn local_command(title: &str, body: &str) -> Option<Command> {
+    #[cfg(windows)]
+    {
+        let mut command = windows_powershell(WINDOWS_NOTIFICATION_SCRIPT);
+        command.env("DINGO_NOTIFY_TITLE", title);
+        command.env("DINGO_NOTIFY_BODY", body);
+        Some(command)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let script = macos_notification_command(title, body).ok()?;
+        let mut command = Command::new(script.program);
+        command.args(script.args);
+        Some(command)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let mut command = Command::new("notify-send");
+        command.args(["--app-name=Dingo", "--", title, body]);
+        Some(command)
     }
 }
 
@@ -822,18 +903,7 @@ pub fn show_on_this_computer(event: &NotificationEvent) {
         return;
     }
     let (title, body) = local_text(event);
-    let mut command = if cfg!(target_os = "macos") {
-        let Ok(command) = macos_notification_command(title, &body) else {
-            return;
-        };
-        let mut osascript = Command::new(command.program);
-        osascript.args(command.args);
-        osascript
-    } else if cfg!(target_os = "linux") {
-        let mut send = Command::new("notify-send");
-        send.args(["--app-name=Dingo", "--", title, &body]);
-        send
-    } else {
+    let Some(mut command) = local_command(title, &body) else {
         return;
     };
     let _ = command
@@ -846,6 +916,11 @@ pub fn show_on_this_computer(event: &NotificationEvent) {
 fn deliver_macos(config: &NotifyConfig, event: &NotificationEvent) -> Delivery {
     if !config.macos_enabled {
         return delivery(Channel::MacOs, DeliveryOutcome::Skipped("disabled"));
+    }
+    if cfg!(windows) {
+        // Windows had no sender when this channel got its name.
+        show_on_this_computer(event);
+        return delivery(Channel::MacOs, DeliveryOutcome::Sent);
     }
     if !cfg!(target_os = "macos") {
         return delivery(Channel::MacOs, DeliveryOutcome::Skipped("requires macOS"));
@@ -1082,6 +1157,53 @@ mod tests {
             detail: "Allow this command?".to_owned(),
         };
         assert_eq!(local_text(&asked).1, "Allow this command?");
+    }
+
+    #[test]
+    fn a_meeting_problem_keeps_its_last_words() {
+        let detail = format!(
+            "The other side is not being recorded. {}Then start a new recording.",
+            "Allow it. ".repeat(20)
+        );
+        let event = NotificationEvent::MeetingProblem {
+            detail: detail.clone(),
+        };
+        assert_eq!(
+            local_text(&event),
+            ("Check the meeting recording", detail.clone())
+        );
+        assert_eq!(
+            event_text(&event),
+            format!("Dingo: check the meeting recording\n\n{detail}")
+        );
+    }
+
+    /// Nobody sees a notification of a test, but a typing mistake in the script shows here.
+    #[cfg(windows)]
+    #[test]
+    fn the_windows_notification_can_be_built() {
+        let (build, show) = WINDOWS_NOTIFICATION_SCRIPT.rsplit_once("; ").unwrap();
+        assert!(show.ends_with(".Show($toast)"), "{show}");
+        let output = windows_powershell(&format!("{build}; $xml.GetXml()"))
+            .env("DINGO_NOTIFY_TITLE", "A \"title\" & $env:PATH")
+            .env("DINGO_NOTIFY_BODY", "<b>body</b>")
+            .output()
+            .unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{error}");
+        let xml = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            xml.contains("&amp; $env:PATH") && xml.contains("&lt;b&gt;body"),
+            "{xml}"
+        );
+    }
+
+    #[test]
+    fn the_texts_are_no_part_of_the_windows_script() {
+        for part in ["$env:DINGO_NOTIFY_TITLE", "$env:DINGO_NOTIFY_BODY"] {
+            assert_eq!(WINDOWS_NOTIFICATION_SCRIPT.matches(part).count(), 1);
+        }
+        assert!(!WINDOWS_NOTIFICATION_SCRIPT.contains('"'));
     }
 
     fn run_event() -> NotificationEvent {
