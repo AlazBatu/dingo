@@ -159,6 +159,16 @@ impl View {
         vault.as_ref().err().map(String::as_str)
     }
 
+    /// The name of the real folder of a private session, for the page.
+    pub fn folder_name(&self) -> Option<String> {
+        let session = self.session.as_ref()?;
+        let name = session.name.as_deref()?;
+        let folder = session.all.folder(name).ok()?;
+        folder
+            .file_name()
+            .map(|one| one.to_string_lossy().into_owned())
+    }
+
     fn vault(&self) -> Option<&Vault> {
         let vault = self.session.as_ref()?.vault.as_ref();
         vault.ok().map(Arc::as_ref)
