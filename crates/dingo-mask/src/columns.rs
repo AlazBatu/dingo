@@ -734,18 +734,35 @@ const OTHER_WORDS: &str = "\
     department description due end group invoice item line note of order product purchase region \
     remaining sales start stock target title";
 
+/// Words of the lists above that some family has as its name too, but nobody as a first name. Every
+/// other known name is no word of a heading, also when it only looks like one with an ending: `Şevki`
+/// is folded like the `sevki` of `sevk`.
+const ALSO_NAMES: [&str; 14] = [
+    "alici", "bedel", "belge", "gider", "gun", "isci", "kar", "kuru", "satici", "surucu", "ton",
+    "tur", "tutar", "urun",
+];
+/// The same, but people have them as a first name. So `Değer` is a heading, and `Değer Kalan` can be
+/// somebody.
+const ALSO_FIRST_NAMES: [&str; 6] = ["alim", "bilgi", "deger", "oran", "ulke", "zaman"];
+
 /// Whether every word of `heading` is one that headings usually have. Nothing else may be shown
 /// before the user has said that it is a heading. A number can be a value, and two words that are
 /// both names can be somebody.
 fn is_usual_heading(heading: &str) -> bool {
     static OTHERS: LazyLock<Vec<&str>> = LazyLock::new(|| OTHER_WORDS.split_whitespace().collect());
+    let words = fold::words(heading);
     let is_usual = |word: &fold::Word| {
         let folded = word.folded.as_str();
         let lists = TOPICS.iter().map(|(_, known)| *known);
         let mut lists = lists.chain([&PASSED_OVER[..], &NAME_WORDS, &OTHERS]);
-        product::is_counted(folded) || lists.any(|known| product::is_one_of(known, folded))
+        let is_heading =
+            product::is_counted(folded) || lists.any(|known| product::is_one_of(known, folded));
+        let may_be_shown = !suspects::is_name_in_any_letters(folded)
+            && !suspects::is_name_in_any_letters(&heading[word.range.clone()])
+            || ALSO_NAMES.contains(&folded)
+            || words.len() == 1 && ALSO_FIRST_NAMES.contains(&folded);
+        is_heading && may_be_shown
     };
-    let words = fold::words(heading);
     let (all, names) = names_in(heading);
     !words.is_empty() && words.iter().all(is_usual) && !is_full_name(all, names)
 }
@@ -840,4 +857,34 @@ say_nothing! {
     Table { header_row, header, decimal_comma }
     Refused { why, for_now }
     Answer {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every known name goes through the rule. One that a new word lets through has to be written
+    /// down in one of the two lists, where somebody sees it.
+    #[test]
+    fn a_known_name_is_no_usual_heading_unless_it_is_listed() {
+        let names = include_str!("suspects/names.txt").lines();
+        let names = names.filter(|line| !line.starts_with('#'));
+        let names = names.flat_map(str::split_whitespace);
+        let mut count = 0;
+        for name in names.map(|name| name.trim_end_matches('*')) {
+            count += 1;
+            let folded = fold::words(name).pop().expect("a word").folded;
+            let folded = folded.as_str();
+            let is_first_name = ALSO_FIRST_NAMES.contains(&folded);
+            let is_listed = is_first_name || ALSO_NAMES.contains(&folded);
+            for name in [name.to_owned(), name.replace('i', "İ").to_uppercase()] {
+                assert!(is_listed || !is_usual_heading(&name), "{name}");
+                for heading in [format!("{name} Kalan"), format!("{name} Müdür")] {
+                    let is_open = is_listed && !is_first_name;
+                    assert!(is_open || !is_usual_heading(&heading), "{heading}");
+                }
+            }
+        }
+        assert!(count > 4000, "{count}");
+    }
 }
