@@ -1,0 +1,427 @@
+//! The web side of a private session before and after the chat.
+//!
+//! The calls follow the order at the top of `private_workspace.rs`: prepare, confirm the headers,
+//! answer the columns, leave a table hidden, answer the names, start when ready, and delete the
+//! copy. Nothing here logs a request or a response: they can hold real names, the name list and
+//! the real folder.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use dingo_core::private_chat;
+use dingo_core::private_workspace::columns::{self, Holds, Place};
+use dingo_core::private_workspace::names::Answered;
+use dingo_core::private_workspace::{Error, Prepared, PrivateWorkspaces, Report};
+use dingo_core::store::SqliteStore;
+use serde_json::{json, Value};
+
+use super::{expand_home, json_error, parse_json_body};
+
+/// Said when a picture or file is added for a private session.
+pub(super) const ATTACHMENTS_REFUSED: &str =
+    "Attachments cannot be added in a private session, since nothing can hide the names in them. Nothing was saved.";
+
+type Reply = (u16, String);
+
+fn status_of(err: &Error) -> u16 {
+    match err {
+        Error::NoFolder
+        | Error::HoldsHome
+        | Error::HoldsDingo
+        | Error::KeyPlace
+        | Error::BadSession
+        | Error::NoTable
+        | Error::UnclearEdit(_)
+        | Error::Mask(_) => 400,
+        Error::Io(_) => 500,
+        Error::NotMac
+        | Error::CannotClose
+        | Error::OtherFolder
+        | Error::Busy
+        | Error::NoRecord
+        | Error::Damaged
+        | Error::Secret
+        | Error::Unclear
+        | Error::NotReady
+        | Error::Moved
+        | Error::NoCopy
+        | Error::Unread
+        | Error::Place
+        | Error::Working => 409,
+    }
+}
+
+fn failed(err: Error) -> Reply {
+    (status_of(&err), json_error(&err.to_string()))
+}
+
+fn bad_request(message: &str) -> Reply {
+    (400, json_error(message))
+}
+
+fn no_session() -> Reply {
+    (404, json_error("This is no private session."))
+}
+
+fn parse_body(body: &str) -> Result<Value, Reply> {
+    parse_json_body(body)
+}
+
+fn session_of(val: &Value) -> Result<String, Reply> {
+    let session = val
+        .get("session")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|one| !one.is_empty());
+    session
+        .map(str::to_owned)
+        .ok_or_else(|| bad_request("session is required"))
+}
+
+fn folder_of(val: &Value) -> Result<PathBuf, Reply> {
+    let raw = val
+        .get("folder")
+        .or_else(|| val.get("project_root"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|one| !one.is_empty());
+    let Some(raw) = raw else {
+        return Err(bad_request("folder is required"));
+    };
+    let folder = expand_home(raw);
+    fs::canonicalize(&folder).map_err(|_| (400, json_error(&Error::NoFolder.to_string())))
+}
+
+fn places_of(val: &Value) -> Result<Vec<Place>, Reply> {
+    let Some(raw) = val.get("tables") else {
+        return Err(bad_request("tables is required"));
+    };
+    serde_json::from_value::<Vec<Place>>(raw.clone())
+        .map_err(|_| bad_request("tables must be a list of tables"))
+}
+
+fn require_existing(all: &PrivateWorkspaces, session: &str) -> Result<(), Reply> {
+    match all.stage(session) {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => Err(no_session()),
+        Err(err) => Err(failed(err)),
+    }
+}
+
+/// Prepares a new session, or prepares an existing one again with the same folder.
+pub(super) fn prepare(data_dir: &Path, body: &str) -> Reply {
+    let val = match parse_body(body) {
+        Ok(val) => val,
+        Err(err) => return err,
+    };
+    let folder = match folder_of(&val) {
+        Ok(folder) => folder,
+        Err(err) => return err,
+    };
+    let all = PrivateWorkspaces::new(data_dir);
+    let session = match val.get("session") {
+        None | Some(Value::Null) => {
+            let mut found = None;
+            for _ in 0..4 {
+                let id = uuid::Uuid::new_v4().simple().to_string();
+                if matches!(all.stage(&id), Ok(None)) {
+                    found = Some(id);
+                    break;
+                }
+            }
+            match found {
+                Some(id) => id,
+                None => return (500, json_error("Dingo could not name the private session.")),
+            }
+        }
+        Some(Value::String(raw)) => {
+            let session = raw.trim();
+            if session.is_empty() {
+                return bad_request("session is required");
+            }
+            if let Err(err) = require_existing(&all, session) {
+                return err;
+            }
+            session.to_owned()
+        }
+        Some(_) => return bad_request("session must be a session id"),
+    };
+    match all.prepare(&session, &folder) {
+        Ok(prepared) => (200, prepared_json(&session, &prepared)),
+        Err(err) => failed(err),
+    }
+}
+
+/// Confirms the header row of every listed table, all of them or none.
+pub(super) fn confirm_headers(data_dir: &Path, body: &str) -> Reply {
+    let val = match parse_body(body) {
+        Ok(val) => val,
+        Err(err) => return err,
+    };
+    let tables = match places_of(&val) {
+        Ok(tables) => tables,
+        Err(err) => return err,
+    };
+    let folder = match folder_of(&val) {
+        Ok(folder) => folder,
+        Err(err) => return err,
+    };
+    let session = match session_of(&val) {
+        Ok(session) => session,
+        Err(err) => return err,
+    };
+    change(data_dir, &session, &folder, |all, prepared, folder| {
+        all.confirm_headers(prepared, folder, &tables)
+    })
+}
+
+/// Keeps what the user says about the listed columns.
+pub(super) fn answer_columns(data_dir: &Path, body: &str) -> Reply {
+    let val = match parse_body(body) {
+        Ok(val) => val,
+        Err(err) => return err,
+    };
+    let Some(raw) = val.get("answers") else {
+        return bad_request("answers is required");
+    };
+    let answers: Vec<columns::Answer> = match serde_json::from_value(raw.clone()) {
+        Ok(answers) => answers,
+        Err(_) => return bad_request("answers must be a list of column answers"),
+    };
+    if answers
+        .iter()
+        .any(|one| matches!(one.holds, Holds::Multiply))
+    {
+        return bad_request(
+            "A column cannot be blurred by multiplication here. Choose hidden or open.",
+        );
+    }
+    let folder = match folder_of(&val) {
+        Ok(folder) => folder,
+        Err(err) => return err,
+    };
+    let session = match session_of(&val) {
+        Ok(session) => session,
+        Err(err) => return err,
+    };
+    change(data_dir, &session, &folder, |all, prepared, _| {
+        all.answer_columns(prepared, &answers)
+    })
+}
+
+/// Leaves every table in the list hidden as a whole, without asking about it again.
+pub(super) fn leave_hidden(data_dir: &Path, body: &str) -> Reply {
+    let val = match parse_body(body) {
+        Ok(val) => val,
+        Err(err) => return err,
+    };
+    let tables = match places_of(&val) {
+        Ok(tables) => tables,
+        Err(err) => return err,
+    };
+    let folder = match folder_of(&val) {
+        Ok(folder) => folder,
+        Err(err) => return err,
+    };
+    let session = match session_of(&val) {
+        Ok(session) => session,
+        Err(err) => return err,
+    };
+    change(data_dir, &session, &folder, |all, prepared, _| {
+        all.leave_hidden(prepared, &tables)
+    })
+}
+
+/// Keeps the answers to "Are these names?" in the vault.
+pub(super) fn answer_names(data_dir: &Path, body: &str) -> Reply {
+    let val = match parse_body(body) {
+        Ok(val) => val,
+        Err(err) => return err,
+    };
+    let Some(raw) = val.get("answers") else {
+        return bad_request("answers is required");
+    };
+    let answers: Vec<Answered> = match serde_json::from_value(raw.clone()) {
+        Ok(answers) => answers,
+        Err(_) => return bad_request("answers must be a list of name answers"),
+    };
+    let folder = match folder_of(&val) {
+        Ok(folder) => folder,
+        Err(err) => return err,
+    };
+    let session = match session_of(&val) {
+        Ok(session) => session,
+        Err(err) => return err,
+    };
+    change(data_dir, &session, &folder, |all, prepared, _| {
+        all.answer_names(prepared, &answers).map(drop)
+    })
+}
+
+/// Applies one answer, prepares the copy again, and gives what is still open.
+fn change(
+    data_dir: &Path,
+    session: &str,
+    folder: &Path,
+    answer: impl FnOnce(&PrivateWorkspaces, &Prepared, &Path) -> Result<(), Error>,
+) -> Reply {
+    let all = PrivateWorkspaces::new(data_dir);
+    if let Err(err) = require_existing(&all, session) {
+        return err;
+    }
+    let prepared = match all.prepare(session, folder) {
+        Ok(prepared) => prepared,
+        Err(err) => return failed(err),
+    };
+    if let Err(err) = answer(&all, &prepared, folder) {
+        return failed(err);
+    }
+    match all.prepare(session, folder) {
+        Ok(prepared) => (200, prepared_json(session, &prepared)),
+        Err(err) => failed(err),
+    }
+}
+
+/// Checks that `session` exists and is ready, prepares its copy for `folder`, and returns it for
+/// starting a run in its masked folder. Any error means nothing may start.
+pub(super) fn prepared_for_start(
+    data_dir: &Path,
+    session: &str,
+    folder: &Path,
+) -> Result<Prepared, Reply> {
+    if !cfg!(target_os = "macos") {
+        return Err(failed(Error::NotMac));
+    }
+    let all = PrivateWorkspaces::new(data_dir);
+    require_existing(&all, session)?;
+    let prepared = all.prepare(session, folder).map_err(failed)?;
+    if !prepared.ready {
+        return Err(failed(Error::NotReady));
+    }
+    Ok(prepared)
+}
+
+/// Deletes the copy and the record of a prepared session that has no chat yet.
+pub(super) fn delete(data_dir: &Path, body: &str) -> Reply {
+    let val = match parse_body(body) {
+        Ok(val) => val,
+        Err(err) => return err,
+    };
+    let session = match session_of(&val) {
+        Ok(session) => session,
+        Err(err) => return err,
+    };
+    let all = PrivateWorkspaces::new(data_dir);
+    if let Err(err) = require_existing(&all, &session) {
+        return err;
+    }
+    match has_runs(data_dir, &all, &session) {
+        Ok(true) => {
+            return (
+                409,
+                json_error(
+                    "This private session already has a chat. Delete the chat to remove the copy.",
+                ),
+            );
+        }
+        Ok(false) => {}
+        Err(why) => return (409, json_error(&why)),
+    }
+    match all.delete(&session) {
+        Ok(()) => (
+            200,
+            json!({
+                "ok": true,
+                "session": session,
+                "stays": private_chat::STAYS,
+            })
+            .to_string(),
+        ),
+        Err(err) => failed(err),
+    }
+}
+
+fn has_runs(data_dir: &Path, all: &PrivateWorkspaces, session: &str) -> Result<bool, String> {
+    let database = data_dir.join("state.db");
+    if !database.is_file() {
+        return Ok(false);
+    }
+    let store = SqliteStore::open(&database).map_err(|err| err.to_string())?;
+    let roots = store.project_roots().map_err(|err| err.to_string())?;
+    for root in roots {
+        match all.session_at(&root) {
+            Ok(Some(found)) if found == session => return Ok(true),
+            Ok(_) => {}
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+    Ok(false)
+}
+
+fn report_json(report: &Report) -> Value {
+    let left: Vec<Value> = report
+        .left
+        .iter()
+        .map(|one| {
+            json!({
+                "file": one.file,
+                "inside": one.inside,
+                "tiny": one.tiny,
+                "unnamed": one.unnamed,
+                "alone": one.alone,
+            })
+        })
+        .collect();
+    json!({
+        "written": report.written,
+        "free_text": report.free_text,
+        "refused": report.refused,
+        "left_out": report.left_out,
+        "unruled": report.unruled,
+        "counted": report.counted,
+        "crossed": report.crossed,
+        "dropped": report.dropped,
+        "left": left,
+        "replaced": report.replaced,
+        "other_spelling": report.other_spelling,
+        "unclear": report.unclear,
+        "not_numbers": report.not_numbers,
+        "not_searched": report.not_searched,
+        "turned_back": report.turned_back,
+        "unknown": report.unknown,
+    })
+}
+
+/// The things the user has to see, with the names: only for the page, never for a log.
+fn prepared_json(session: &str, prepared: &Prepared) -> String {
+    let open_columns: Vec<&str> = prepared
+        .open_columns()
+        .map(|one| one.name.as_str())
+        .collect();
+    let unconfirmed: Vec<_> = prepared.unconfirmed_tables().collect();
+    let mut columns = serde_json::to_value(prepared.columns()).unwrap_or_else(|_| json!({}));
+    if let Some(list) = columns.get_mut("columns").and_then(Value::as_array_mut) {
+        for column in list {
+            let default = match column.get("guess").and_then(Value::as_str) {
+                Some("person") => "person",
+                Some("company") => "company",
+                Some("open") => "keep",
+                _ => "code",
+            };
+            if let Some(map) = column.as_object_mut() {
+                map.insert("default_holds".to_owned(), json!(default));
+            }
+        }
+    }
+    json!({
+        "session": session,
+        "work": prepared.work,
+        "ready": prepared.ready,
+        "unconfirmed_tables": unconfirmed,
+        "open_columns": open_columns,
+        "columns": columns,
+        "names": prepared.names,
+        "report": report_json(&prepared.report),
+    })
+    .to_string()
+}
