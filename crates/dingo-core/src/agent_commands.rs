@@ -42,6 +42,10 @@ pub(crate) fn remember(cli: ProviderId, mut commands: Vec<AgentCommand>) {
     let Some(run) = crate::tools::current_run_context() else {
         return;
     };
+    // A private session has no commands, and the list of the others is not from there.
+    if !crate::sandbox::global_sandbox().private.is_empty() {
+        return;
+    }
     // `/clear` would take the conversation away from the session that shows it.
     commands.retain(|command| command.name != "clear" && !command.name.starts_with("__"));
     let _writing = WRITING.lock().unwrap_or_else(|p| p.into_inner());

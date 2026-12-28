@@ -2654,6 +2654,11 @@ pub fn load_project_context(project_root: &Path) -> Option<String> {
     join_instruction_files(project_root, &files)
 }
 
+/// Like [`load_project_context`], with nothing from the folders around.
+pub(crate) fn load_context_inside(folder: &Path) -> Option<String> {
+    join_instruction_files(folder, &PROJECT_CONTEXT_FILES.map(str::to_owned))
+}
+
 /// The text of those `files` that exist, by path relative to `dir`, each under its name and
 /// clipped to [`MAX_PROJECT_CONTEXT_BYTES`] together.
 pub(crate) fn join_instruction_files(dir: &Path, files: &[String]) -> Option<String> {

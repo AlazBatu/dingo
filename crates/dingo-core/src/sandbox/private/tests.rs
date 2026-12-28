@@ -223,6 +223,54 @@ fn a_nested_or_new_setting_reopens_nothing() {
 
 /// Runs in a sandbox too, where macOS starts no second one: then the program does not start.
 #[test]
+fn records_are_closed_by_their_path_except_for_what_is_open_in_them() {
+    let place = Place::new();
+    let (base, records) = (&place.0, place.0.join("kayıtlar"));
+    let (own, note) = (records.join("a/own"), base.join("history.jsonl"));
+    fs::create_dir_all(&own).unwrap();
+    fs::write(records.join("a/old"), SECRET).unwrap();
+    std::os::unix::fs::symlink(&records, base.join("link")).unwrap();
+    let closed = place.closed();
+    let before = closed.rules().unwrap().to_owned();
+    let closed = closed
+        .with_records(&[records.clone(), note.clone()], std::slice::from_ref(&own))
+        .unwrap();
+    let mut inside = vec![
+        place.private().join("liste.csv"),
+        records.clone(),
+        records.join("a"),
+        records.join("a/old"),
+        records.join("a/own/../old"),
+        records.join("not/there/yet"),
+        base.join("link/a/old"),
+        // It is not there either.
+        note.clone(),
+    ];
+    if base.join("KAYITLAR").exists() || base.join("MASKELI.CSV").exists() {
+        inside.push(base.join("kayıtlar/A/OLD"));
+    }
+    for path in inside {
+        assert!(closed.holds(&path), "{}", path.display());
+    }
+    for path in [own.clone(), own.join("new/x"), base.join("link/a/own/x")] {
+        assert!(!closed.holds(&path), "{}", path.display());
+    }
+    assert!(!closed.holds(&base.join("maskeli.csv")));
+    closed.check_session(&[&own]).unwrap();
+
+    let rules = closed.rules().unwrap();
+    let rest = rules.strip_prefix(&before).unwrap();
+    let name = |path: &Path| quoted(path).unwrap();
+    assert!(rest.contains(&format!("(subpath {})", name(&note))));
+    assert!(rest.contains(&format!("(require-not (subpath {}))", name(&own))));
+    assert!(!rest.contains("(allow"));
+    // A new file in the place of a record changes nothing, unlike a new private folder.
+    fs::write(&note, "x").unwrap();
+    fs::remove_file(&note).unwrap();
+    closed.rules().unwrap();
+}
+
+#[test]
 fn no_tool_of_dingo_shows_what_is_private() {
     let place = Place::new();
     let base = &place.0;

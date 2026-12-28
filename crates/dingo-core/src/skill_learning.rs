@@ -365,7 +365,7 @@ fn eligible_runs_excluding(
     limit: usize,
     allow_active: bool,
 ) -> Result<Vec<RunRecord>, String> {
-    if limit == 0 {
+    if limit == 0 || crate::private_run::is_private_run(store.data_dir(), project_root) {
         return Ok(Vec::new());
     }
     let runs = store

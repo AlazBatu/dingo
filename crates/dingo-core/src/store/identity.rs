@@ -3,6 +3,7 @@ use super::profiles::Revision;
 use super::*;
 use crate::actor::{ActorContext, ActorKind, Capability};
 use crate::permissions::{PermissionMode, PermissionPolicy};
+use crate::private_run::is_private_run;
 
 impl SqliteStore {
     pub fn bot_snapshot(&self, id: &str, version: Option<i64>) -> Result<Revision, StoreError> {
@@ -112,7 +113,7 @@ impl SqliteStore {
 
     /// Recent root sessions run under `bot_id` (excluding child subagents and `exclude_run_id`),
     /// newest first. For `alpha`, root runs from before Phase 4 (`bot_id IS NULL`)
-    /// are also included so Alpha retains awareness of earlier sessions.
+    /// are also included so Alpha retains awareness of earlier sessions. Private sessions are not.
     pub fn recent_bot_runs(
         &self,
         bot_id: &str,
@@ -126,11 +127,14 @@ impl SqliteStore {
                AND parent_run_id IS NULL
                AND COALESCE(trigger, '') NOT IN ('subagent','room','room_chat')
                AND (?2 IS NULL OR id != ?2)
-             ORDER BY updated_at_ms DESC LIMIT ?3"
+             ORDER BY updated_at_ms DESC"
         );
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params![bot_id, exclude_run_id, limit as i64], map_run_row)?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        let rows = stmt.query_map(params![bot_id, exclude_run_id], map_run_row)?;
+        let is_open = |run: &rusqlite::Result<RunRecord>| {
+            !(run.as_ref()).is_ok_and(|run| is_private_run(self.data_dir(), &run.project_root))
+        };
+        Ok(rows.filter(is_open).take(limit).collect::<Result<_, _>>()?)
     }
 }
 
