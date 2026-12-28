@@ -230,19 +230,34 @@ pub fn is_process_alive(pid: u32) -> bool {
 /// Uses `flock(LOCK_EX)` on Unix and `LockFileEx` on Windows. Other platforms return an
 /// explicit "unsupported" error instead of silently running without mutual exclusion.
 pub fn lock_file_exclusive(file: &std::fs::File) -> io::Result<()> {
-    lock_file(file, true).map(drop)
+    lock_file(file, Lock::Exclusive, true).map(drop)
+}
+
+/// The same for a lock that several can hold at once, but not beside an exclusive one.
+pub(crate) fn lock_file_shared(file: &std::fs::File) -> io::Result<()> {
+    lock_file(file, Lock::Shared, true).map(drop)
 }
 
 /// [`lock_file_exclusive`] without waiting: `false` when someone else holds the lock.
 pub fn try_lock_file_exclusive(file: &std::fs::File) -> io::Result<bool> {
-    lock_file(file, false)
+    lock_file(file, Lock::Exclusive, false)
 }
 
-fn lock_file(file: &std::fs::File, wait: bool) -> io::Result<bool> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lock {
+    Exclusive,
+    Shared,
+}
+
+fn lock_file(file: &std::fs::File, lock: Lock, wait: bool) -> io::Result<bool> {
     #[cfg(unix)]
     {
         use std::os::unix::io::AsRawFd;
-        let flags = libc::LOCK_EX | if wait { 0 } else { libc::LOCK_NB };
+        let kind = match lock {
+            Lock::Exclusive => libc::LOCK_EX,
+            Lock::Shared => libc::LOCK_SH,
+        };
+        let flags = kind | if wait { 0 } else { libc::LOCK_NB };
         // SAFETY: `file` owns a valid fd for the duration of the call.
         if unsafe { libc::flock(file.as_raw_fd(), flags) } == 0 {
             return Ok(true);
@@ -260,7 +275,11 @@ fn lock_file(file: &std::fs::File, wait: bool) -> io::Result<bool> {
             LockFileEx, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
         };
         use windows_sys::Win32::System::IO::OVERLAPPED;
-        let flags = LOCKFILE_EXCLUSIVE_LOCK | if wait { 0 } else { LOCKFILE_FAIL_IMMEDIATELY };
+        let kind = match lock {
+            Lock::Exclusive => LOCKFILE_EXCLUSIVE_LOCK,
+            Lock::Shared => 0,
+        };
+        let flags = kind | if wait { 0 } else { LOCKFILE_FAIL_IMMEDIATELY };
         // SAFETY: OVERLAPPED is a plain C struct and zero is a valid value.
         let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
         // SAFETY: valid file handle and initialized OVERLAPPED.
@@ -284,7 +303,7 @@ fn lock_file(file: &std::fs::File, wait: bool) -> io::Result<bool> {
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = (file, wait);
+        let _ = (file, lock, wait);
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "cross-process file locking is not supported on this platform",

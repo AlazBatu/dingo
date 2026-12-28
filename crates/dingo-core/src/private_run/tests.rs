@@ -668,6 +668,7 @@ fn the_places_with_copies_are_closed_and_what_the_agent_needs_is_open() {
             .join(claude_name(&desk.path(REAL))),
         home.join(".claude/history.jsonl"),
         home.join(".claude/file-history/a/b"),
+        home.join("Library/WebKit/com.baturella.dingo/WebsiteData/a"),
         std::env::temp_dir().join("dingo-jobs/other/a.log"),
     ] {
         assert!(private.holds(&closed), "{}", closed.display());

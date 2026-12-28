@@ -759,7 +759,7 @@ fn clip_text(s: &str, max_chars: usize) -> String {
     if clean.chars().count() <= max_chars {
         return clean;
     }
-    let truncated: String = clean.chars().take(max_chars.saturating_sub(1)).collect();
+    let truncated = crate::output_spill::first_chars(&clean, max_chars - 1);
     format!("{truncated}…")
 }
 
@@ -1261,5 +1261,20 @@ mod tests {
         assert!(proposal.worth_saving);
         let markdown = format_retrospective_memory(&proposal);
         assert!(!markdown.contains("private reasoning"), "{markdown}");
+    }
+
+    /// The page turns pseudonyms back after this, and `Kişi_01` is somebody else.
+    #[test]
+    fn a_shortened_text_has_no_part_of_a_pseudonym() {
+        for before in 100..340 {
+            let error = format!("{} Kişi_0147 {}", "x".repeat(before), "y ".repeat(300));
+            let run = sample_run("run-cut", RunStatus::Failed, None, Some(&error));
+            let markdown = format_retrospective_memory(&generate_retrospective(&run, &[]));
+            for (at, _) in markdown.match_indices("Kişi_") {
+                let number = &markdown[at + "Kişi_".len()..];
+                let is_whole = number.starts_with("0147");
+                assert!(is_whole || number.starts_with('…'), "{before}: {markdown}");
+            }
+        }
     }
 }
