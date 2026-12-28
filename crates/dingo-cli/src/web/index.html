@@ -5606,23 +5606,40 @@
         });
         /* WebKit connects to the address of a `preconnect`, whatever the policy says. */
         var links = mayKeep(file.runId);
-        (function strip(root) {
+        function strip(root) {
           if (!links) {
             root.querySelectorAll('base, [attributeName$="href" i]').forEach(function (n) { n.remove(); });
-            /* WebKit follows links on MathML elements too. Keep only jumps inside the page. */
+            /* WebKit follows MathML links too. An embedded SVG image is not a link. */
             root.querySelectorAll('*').forEach(function (n) {
               ['href', 'xlink:href'].forEach(function (name) {
                 var address = n.getAttribute(name);
-                if (address !== null && !address.startsWith('#')) n.removeAttribute(name);
+                if (address === null || address.startsWith('#')) return;
+                if ((n.localName === 'image' || n.localName === 'feImage') && /^data:image\//i.test(address)) return;
+                n.removeAttribute(name);
               });
             });
           }
           root.querySelectorAll('link, iframe, frame, object, embed').forEach(function (n) { n.remove(); });
           root.querySelectorAll('template').forEach(function (n) { strip(n.content); });
-        })(page);
+        }
+        strip(page);
         frame.setAttribute('sandbox', '');
         frame.title = folderName(file.path);
-        frame.srcdoc = (page.doctype ? '<!doctype html>' : '') + '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src data:; font-src data:; style-src \'unsafe-inline\'">' + page.documentElement.outerHTML;
+        var doctype = page.doctype ? '<!doctype html>' : '';
+        var source = doctype + '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src data:; font-src data:; style-src \'unsafe-inline\'">' + page.documentElement.outerHTML;
+        /* The frame parses the string again. Broken nesting can turn text into a new link.
+           Allow one pass to normalize the head, one to strip new links and one to verify. */
+        if (!links) {
+          for (var pass = 0; pass < 3; pass++) {
+            page = new DOMParser().parseFromString(source, 'text/html');
+            strip(page);
+            var next = doctype + page.documentElement.outerHTML;
+            if (next === source) break;
+            source = next;
+          }
+          if (pass === 3) return el('pre', '', data.text);
+        }
+        frame.srcdoc = source;
         return frame;
       },
       code: function (file, data) {

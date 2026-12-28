@@ -7665,7 +7665,9 @@ def test_private_names_stay_in_the_page():
     open_files["mira.html"] = dict(kind="html", editable=True, text=f"""<!doctype html><base href="https://example.test/Mira/"><h1 id="top">Still</h1>
         <a href="{out}">Out</a><a href="page">Beside</a><a href="#top">Up</a><map><area href="{out}"></map>
         <math href="{out}"><mi>z</mi></math><math><mi href="{out}">y</mi></math>
-        <svg><a xlink:href="{out}"><set attributeName="href" to="{out}"/><text>Drawn</text></a></svg><script>1</script>""")
+        <svg><image href="data:image/png;base64,{DOT}"/><filter><feImage xlink:href="data:image/png;base64,{DOT}"/></filter>
+        <a xlink:href="{out}"><set attributeName="href" to="{out}"/><text>Drawn</text></a></svg><script>1</script>
+        <form><math><mtext></form><form><mglyph><style></math><a href="{out}">Nested</a>""")
     log = [dict(seq=1, role="alpha", created_at_ms=NOW, event=dict(type="thinking", text=f"First {link}")),
            dict(seq=2, role="alpha", created_at_ms=NOW, event=dict(type="text_delta", text=f"Read {link} and [{out}]({out})"))]
     with sync_playwright() as p:
@@ -7752,6 +7754,8 @@ def test_private_names_stay_in_the_page():
             inside = view.frame_locator("iframe")
             expect(inside.locator("h1")).to_have_text("Still")
             expect(inside.get_by_text("Drawn")).to_have_count(1)
+            expect(inside.locator("svg image")).to_have_attribute("href", f"data:image/png;base64,{DOT}")
+            expect(inside.locator("svg feImage")).to_have_attribute("xlink:href", f"data:image/png;base64,{DOT}")
             if private:
                 requests = []
 
@@ -7762,11 +7766,12 @@ def test_private_names_stay_in_the_page():
                 page.route("https://example.test/**", block_external)
                 inside.locator("math").first.click()
                 inside.locator("mi").last.click()
+                inside.get_by_text("Nested", exact=True).click()
                 page.wait_for_timeout(150)
                 assert not requests, requests
             going = inside.locator("a, area, math, mi").evaluate_all(
                 "all => all.flatMap(n => [n.getAttribute('href'), n.getAttribute('xlink:href')]).filter(Boolean)")
-            assert going == (["#top"] if private else [out, "page", "#top", out, out, out, out]), going
+            assert going == (["#top"] if private else [out, "page", "#top", out, out, out, out, out]), going
             expect(inside.locator("base, set")).to_have_count(0 if private else 2)
             expect(view.get_by_role("button", name="Open in browser")).to_have_count(0 if private else 1)
             expect(view.get_by_role("button", name="Run page")).to_have_count(0 if private else 1)
