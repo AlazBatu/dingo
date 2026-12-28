@@ -8434,6 +8434,16 @@ def test_private_draft_never_reaches_an_ordinary_session():
         held[-1].fulfill(json=dict(ok=True, run_id="fresh", left=0))
         expect(page.locator("#run-header .micro-chip")).to_have_text("Private")
         expect(box).to_have_value("Secret four")
+
+        # The arrow keys do not carry the words of the private session into another one.
+        box.press("ArrowUp")
+        expect(box).to_have_value("Secret three")
+        page.click('.run-row[data-run-id="zephyr"]')
+        expect(page.locator(".run-title")).to_have_text("Zephyr")
+        for key in ("ArrowDown", "ArrowUp", "ArrowUp", "ArrowDown", "ArrowDown", "ArrowDown"):
+            box.press(key)
+            assert "Secret" not in box.input_value(), (key, box.input_value())
+        box.fill("")
         page.click("#new-session-btn")
         expect(toggle).to_have_attribute("aria-pressed", "false")
         expect(box).to_have_value("")

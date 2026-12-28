@@ -7877,7 +7877,7 @@
         }
       }
       privatePrep = null;
-      promptHistoryIdx = -1;
+      forgetPromptWalk();
       setPrivateSwitch(false);
       old.keepOnClose = true;
       if (old.root) old.root.replaceChildren();
@@ -8406,6 +8406,7 @@
       var begun = !!starting && !!runId && starting.runId === runId;
       starting = null;
       if (changed) {
+        forgetPromptWalk();
         if (begun) startedRun = runId;
         if (state.selectedId && state.events.length) {
           cacheRunEvents(state.selectedId, state.events, state.lastSeq, state.eventsTruncated);
@@ -16221,6 +16222,12 @@
       if (mayKeep(dest)) keepPrompt(held.text);
       else heldPrompts = heldPrompts.concat(held).slice(-PROMPT_HISTORY_LIMIT);
       return held;
+    }
+    /* The arrow keys go through the words of one session. Another one starts from its own. */
+    function forgetPromptWalk() {
+      promptHistory = [];
+      promptHistoryIdx = -1;
+      promptHistoryDraft = '';
     }
     function applyPromptHistoryValue(inp, value) {
       inp.value = value;
