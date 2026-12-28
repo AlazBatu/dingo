@@ -882,17 +882,17 @@ fn local_command(title: &str, body: &str) -> Option<Command> {
         command.env("DINGO_NOTIFY_BODY", body);
         Some(command)
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(not(windows))]
     {
-        let script = macos_notification_command(title, body).ok()?;
-        let mut command = Command::new(script.program);
-        command.args(script.args);
-        Some(command)
-    }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    {
-        let mut command = Command::new("notify-send");
-        command.args(["--app-name=Dingo", "--", title, body]);
+        let (program, args) = if cfg!(target_os = "macos") {
+            let script = macos_notification_command(title, body).ok()?;
+            (script.program, script.args)
+        } else {
+            let args = ["--app-name=Dingo", "--", title, body];
+            ("notify-send", args.map(str::to_owned).to_vec())
+        };
+        let mut command = Command::new(program);
+        command.args(args);
         Some(command)
     }
 }
