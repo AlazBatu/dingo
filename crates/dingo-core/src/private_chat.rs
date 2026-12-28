@@ -16,8 +16,8 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::engine::EngineError;
-use crate::private_workspace::{find, Error, PrivateWorkspaces};
-use crate::store::StoreError;
+use crate::private_workspace::{find, Brought, Error, PrivateWorkspaces};
+use crate::store::{RunRecord, SqliteStore, StoreError};
 
 /// How every refusal of this door begins, so that a screen can keep the text.
 pub const NOT_SENT: &str = "Your text was not sent, and Dingo did not store it.";
@@ -186,4 +186,52 @@ pub fn refuse_to_keep(data_dir: &Path, folder: &Path, what: &str) -> Result<(), 
         )),
         Err(why) => Err(why.to_string()),
     }
+}
+
+/// Tries once more to bring the results of the last turn into the folder of the user. Gives a line
+/// for the user, without a name in it.
+pub fn bring_results_again(
+    store: &SqliteStore,
+    data_dir: &Path,
+    run_id: &str,
+) -> Result<String, String> {
+    let run = store.get_run(run_id).map_err(|err| err.to_string())?;
+    let run = run.ok_or("This session no longer exists.")?;
+    let all = PrivateWorkspaces::new(data_dir);
+    let found = all.session_at(&run.project_root);
+    let session = found.map_err(|err| err.to_string())?;
+    let session = session.ok_or("This is no private session.")?;
+    if runs_in_copy(store, &all, &session)?.iter().any(is_at_work) {
+        return Err(Error::Working.to_string());
+    }
+    let events = store.list_events(run_id).map_err(|err| err.to_string())?;
+    // Dingo itself says something after the end of a turn.
+    let of_turn = events.iter().rfind(|event| event.role != "system");
+    let turn = all.bring_again(&session, run_id, of_turn.map_or(-1, |event| event.seq));
+    let turn = turn.map_err(|err| err.to_string())?;
+    match turn.brought {
+        Brought::Back(_) => Ok(turn.to_string()),
+        Brought::Missing { why } => Err(why),
+    }
+}
+
+/// A fork works in the same copy, and so does a run in a folder inside of it.
+fn runs_in_copy(
+    store: &SqliteStore,
+    all: &PrivateWorkspaces,
+    session: &str,
+) -> Result<Vec<RunRecord>, String> {
+    let text = |err: StoreError| err.to_string();
+    let mut runs = Vec::new();
+    for root in store.project_roots().map_err(text)? {
+        if matches!(all.session_at(&root), Ok(Some(found)) if found == session) {
+            runs.extend(store.list_runs_for_project(&root).map_err(text)?);
+        }
+    }
+    Ok(runs)
+}
+
+fn is_at_work(run: &RunRecord) -> bool {
+    use crate::engine::RunStatus::{Queued, Reviewing, Running, Verifying};
+    matches!(run.status, Queued | Running | Verifying | Reviewing)
 }

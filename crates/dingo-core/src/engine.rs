@@ -755,6 +755,8 @@ struct TurnEnd<'a> {
     hook_dir: Option<PathBuf>,
     /// The hooks wait for the merge, when one follows.
     merges: bool,
+    /// The results of a private session go to the folder of the user.
+    brings_results: bool,
 }
 
 /// Roles whose runs must never mutate the repository (read-only tool enforcement).
@@ -1121,6 +1123,15 @@ impl<'a> RunContext<'a> {
         }
         if let Some(notice) = end.recorder.and_then(TurnRecorder::finish) {
             self.emit_system_notice(warning(&notice));
+        }
+        if end.brings_results {
+            // The user can have written meanwhile, so the store counts and not this turn.
+            let last_seq = self.store.next_event_seq(self.run_id);
+            let last_seq = last_seq.unwrap_or(self.seq) - 1;
+            let missing = (self.place).bring_results(self.data_dir, self.run_id, last_seq);
+            if let Some(notice) = missing {
+                self.emit_system_notice(warning(&notice));
+            }
         }
     }
 
@@ -4140,6 +4151,7 @@ fn execute_queued_run_in(
             recorder,
             hook_dir: may_run_finish_hooks(&options.role_name, &policy).then(|| exec_dir.clone()),
             merges: !is_direct_mode && merge_policy == MergePolicy::AutoMerge,
+            brings_results: place.is_private(),
         },
         on_progress,
     };
@@ -4891,6 +4903,7 @@ pub fn continue_run(
             recorder,
             hook_dir: may_run_finish_hooks(&run.role_name, &policy).then(|| exec_dir.clone()),
             merges: !is_direct_mode && merge_policy == MergePolicy::AutoMerge,
+            brings_results: place.is_private(),
         },
         on_progress,
     };
