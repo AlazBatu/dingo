@@ -952,6 +952,96 @@ fn start_capturing_daemon(
     rx
 }
 
+/// A daemon that passes each `Start` to the test and answers only when the test sends a reply.
+struct ControlledDaemon {
+    requests: std::sync::mpsc::Receiver<dingo_core::server::ClientRequest>,
+    replies: std::sync::mpsc::Sender<ServerMessage>,
+}
+
+fn controlled_daemon(data_dir: &Path) -> ControlledDaemon {
+    use std::io::{BufReader, Write as _};
+    use std::sync::mpsc;
+    use std::thread;
+
+    use dingo_core::server::{
+        socket_path, ClientEnvelope, ClientRequest, ServerEnvelope, PROTOCOL_VERSION,
+    };
+    use dingo_core::transport::LocalListener;
+
+    let sock = socket_path(data_dir);
+    let _ = fs::remove_file(&sock);
+    let listener = LocalListener::bind(&sock).expect("bind fake daemon");
+    let (requests_tx, requests) = mpsc::channel();
+    let (replies, replies_rx) = mpsc::channel::<ServerMessage>();
+    let replies_rx = std::sync::Arc::new(std::sync::Mutex::new(replies_rx));
+    thread::spawn(move || loop {
+        let Ok(stream) = listener.accept() else {
+            continue;
+        };
+        let tx = requests_tx.clone();
+        let replies_rx = std::sync::Arc::clone(&replies_rx);
+        thread::spawn(move || {
+            let Ok(read) = stream.try_clone() else {
+                return;
+            };
+            let mut writer = stream;
+            let reader = BufReader::new(read);
+            for line in reader.lines() {
+                let Ok(line) = line else { break };
+                let Ok(env) = serde_json::from_str::<ClientEnvelope>(line.trim()) else {
+                    continue;
+                };
+                let req_id = env.req_id.clone();
+                let message = match env.request {
+                    ClientRequest::Ping => ServerMessage::Pong,
+                    ClientRequest::Start { .. } => {
+                        let _ = tx.send(env.request);
+                        let waiting = replies_rx.lock().unwrap_or_else(|err| err.into_inner());
+                        waiting.recv().unwrap_or_else(|_| ServerMessage::Error {
+                            message: "test daemon gone".into(),
+                        })
+                    }
+                    _ => ServerMessage::Error {
+                        message: "unsupported request".into(),
+                    },
+                };
+                let out = ServerEnvelope {
+                    req_id,
+                    protocol_version: PROTOCOL_VERSION,
+                    schema_version: dingo_core::adapter::EVENT_SCHEMA_VERSION.to_owned(),
+                    message,
+                };
+                if writeln!(writer, "{}", serde_json::to_string(&out).unwrap()).is_err() {
+                    break;
+                }
+                if writer.flush().is_err() {
+                    break;
+                }
+            }
+        });
+    });
+    ControlledDaemon { requests, replies }
+}
+
+fn private_start_body(session: &str, folder: &Path) -> Value {
+    json!({
+        "project_root": folder,
+        "private_session": session,
+        "prompt": "özetle",
+        "provider": "claude",
+    })
+}
+
+fn prepared_ready(desk: &PrepDesk) -> (String, PathBuf) {
+    let prepared = desk
+        .post("/api/private/prepare", json!({"folder": desk.real}))
+        .unwrap();
+    assert_eq!(prepared["ready"], true, "{prepared}");
+    let session = prepared["session"].as_str().unwrap().to_owned();
+    let work = PathBuf::from(prepared["work"].as_str().unwrap());
+    (session, work)
+}
+
 #[test]
 fn the_web_prepares_one_folder_answers_it_and_starts_only_when_ready() {
     let desk = PrepDesk::new(&[
@@ -1237,6 +1327,209 @@ fn fake_run(id: &str, project_root: &Path) -> RunRecord {
         "compacted_context":null,"created_at_ms":1,"updated_at_ms":1,"summary":null,"error":null,
         "worktree_path":null,"branch_name":null,"base_branch":null});
     serde_json::from_value(run).unwrap()
+}
+
+#[test]
+fn a_started_session_keeps_its_copy_from_prepare_answers_delete_and_second_start() {
+    let desk = PrepDesk::new(&[("notlar.md", "plan\n")]);
+    let (session, work) = prepared_ready(&desk);
+    fs::write(work.join("notlar.md"), "kullanıcı düzenlemesi\n").unwrap();
+    fs::write(work.join("ajan.md"), "ajan çıktısı\n").unwrap();
+
+    // A real run record that works in the masked copy.
+    let store = SqliteStore::open(&desk.data.join("state.db")).unwrap();
+    store.insert_run(&fake_run("run-1", &work)).unwrap();
+
+    let refused = desk
+        .post(
+            "/api/private/prepare",
+            json!({"session": session, "folder": desk.real}),
+        )
+        .unwrap_err();
+    assert!(!refused.is_empty(), "{refused}");
+    for (path, body) in [
+        (
+            "/api/private/headers",
+            json!({"session": session, "folder": desk.real, "tables": []}),
+        ),
+        (
+            "/api/private/columns",
+            json!({"session": session, "folder": desk.real, "answers": []}),
+        ),
+        (
+            "/api/private/hidden",
+            json!({"session": session, "folder": desk.real, "tables": []}),
+        ),
+        (
+            "/api/private/names",
+            json!({"session": session, "folder": desk.real, "answers": []}),
+        ),
+    ] {
+        let refused = desk.post(path, body).unwrap_err();
+        assert!(!refused.is_empty(), "{path}: {refused}");
+    }
+
+    let _rx = start_capturing_daemon(&desk.data);
+    let refused = desk
+        .post("/api/runs", private_start_body(&session, &desk.real))
+        .unwrap_err();
+    assert!(!refused.is_empty(), "{refused}");
+    assert!(_rx.try_recv().is_err(), "a second start reached the daemon");
+
+    let refused = desk
+        .post("/api/private/delete", json!({"session": session}))
+        .unwrap_err();
+    assert!(refused.contains("has a chat"), "{refused}");
+
+    assert_eq!(
+        fs::read_to_string(work.join("notlar.md")).unwrap(),
+        "kullanıcı düzenlemesi\n"
+    );
+    assert_eq!(
+        fs::read_to_string(work.join("ajan.md")).unwrap(),
+        "ajan çıktısı\n"
+    );
+}
+
+#[test]
+fn a_start_in_progress_is_locked_and_a_failed_start_can_be_retried() {
+    let desk = PrepDesk::new(&[("notlar.md", "plan\n")]);
+    let (session, work) = prepared_ready(&desk);
+    let daemon = controlled_daemon(&desk.data);
+
+    let data = desk.data.clone();
+    let real = desk.real.clone();
+    let first_session = session.clone();
+    let first = std::thread::spawn(move || {
+        local_request(
+            &data,
+            "POST",
+            "/api/runs",
+            Some(&private_start_body(&first_session, &real)),
+        )
+    });
+    let request = daemon
+        .requests
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    match request {
+        dingo_core::server::ClientRequest::Start { project_root, .. } => {
+            assert_eq!(project_root, work)
+        }
+        other => panic!("unexpected request: {other:?}"),
+    }
+
+    // The copy already exists while the daemon has not accepted the start.
+    fs::write(work.join("notlar.md"), "hazırlık sürerken\n").unwrap();
+    fs::write(work.join("ajan.md"), "ajan çıktısı\n").unwrap();
+    let refused = desk
+        .post(
+            "/api/private/prepare",
+            json!({"session": session, "folder": desk.real}),
+        )
+        .unwrap_err();
+    assert!(!refused.is_empty(), "{refused}");
+    let refused = desk
+        .post(
+            "/api/private/headers",
+            json!({"session": session, "folder": desk.real, "tables": []}),
+        )
+        .unwrap_err();
+    assert!(!refused.is_empty(), "{refused}");
+    let refused = desk
+        .post("/api/private/delete", json!({"session": session}))
+        .unwrap_err();
+    assert!(!refused.is_empty(), "{refused}");
+    let refused = desk
+        .post("/api/runs", private_start_body(&session, &desk.real))
+        .unwrap_err();
+    assert!(!refused.is_empty(), "{refused}");
+    assert!(daemon.requests.try_recv().is_err());
+    assert_eq!(
+        fs::read_to_string(work.join("notlar.md")).unwrap(),
+        "hazırlık sürerken\n"
+    );
+    assert_eq!(
+        fs::read_to_string(work.join("ajan.md")).unwrap(),
+        "ajan çıktısı\n"
+    );
+
+    // A failed start leaves the session free for a new preparation and a retry.
+    daemon
+        .replies
+        .send(ServerMessage::Error {
+            message: "sağlayıcı yok".into(),
+        })
+        .unwrap();
+    let failed = first.join().unwrap().unwrap_err();
+    assert!(failed.contains("sağlayıcı yok"), "{failed}");
+    let again = desk
+        .post(
+            "/api/private/prepare",
+            json!({"session": session, "folder": desk.real}),
+        )
+        .unwrap();
+    assert_eq!(again["ready"], true, "{again}");
+
+    daemon
+        .replies
+        .send(ServerMessage::Started {
+            run_id: "run-private-1".into(),
+        })
+        .unwrap();
+    let started = desk
+        .post("/api/runs", private_start_body(&session, &desk.real))
+        .unwrap();
+    assert_eq!(started["ok"], true, "{started}");
+    assert_eq!(started["run_id"], "run-private-1");
+    let request = daemon
+        .requests
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    match request {
+        dingo_core::server::ClientRequest::Start { project_root, .. } => {
+            assert_eq!(project_root, work)
+        }
+        other => panic!("unexpected request: {other:?}"),
+    }
+
+    // Even without a run record, an accepted start keeps the user's work and agent output.
+    fs::write(work.join("notlar.md"), "kullanıcı düzenlemesi\n").unwrap();
+    fs::write(work.join("ajan.md"), "ajan çıktısı\n").unwrap();
+    assert!(PrivateWorkspaces::new(&desk.data)
+        .has_chat(&session)
+        .unwrap());
+    let refused = desk
+        .post(
+            "/api/private/prepare",
+            json!({"session": session, "folder": desk.real}),
+        )
+        .unwrap_err();
+    assert!(!refused.is_empty(), "{refused}");
+    let refused = desk
+        .post(
+            "/api/private/headers",
+            json!({"session": session, "folder": desk.real, "tables": []}),
+        )
+        .unwrap_err();
+    assert!(!refused.is_empty(), "{refused}");
+    let refused = desk
+        .post("/api/private/delete", json!({"session": session}))
+        .unwrap_err();
+    assert!(refused.contains("has a chat"), "{refused}");
+    let refused = desk
+        .post("/api/runs", private_start_body(&session, &desk.real))
+        .unwrap_err();
+    assert!(!refused.is_empty(), "{refused}");
+    assert!(daemon.requests.try_recv().is_err());
+    assert_eq!(
+        fs::read_to_string(work.join("notlar.md")).unwrap(),
+        "kullanıcı düzenlemesi\n"
+    );
+    assert_eq!(
+        fs::read_to_string(work.join("ajan.md")).unwrap(),
+        "ajan çıktısı\n"
+    );
 }
 
 #[test]

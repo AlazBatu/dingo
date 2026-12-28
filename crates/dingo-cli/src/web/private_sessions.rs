@@ -5,14 +5,15 @@
 //! copy. Nothing here logs a request or a response: they can hold real names, the name list and
 //! the real folder.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use dingo_core::private_chat;
 use dingo_core::private_workspace::columns::{self, Holds, Place};
 use dingo_core::private_workspace::names::Answered;
-use dingo_core::private_workspace::{Error, Prepared, PrivateWorkspaces, Report};
-use dingo_core::store::SqliteStore;
+use dingo_core::private_workspace::{Error, Prepared, PrivateWorkspaces, Report, StartLock};
 use serde_json::{json, Value};
 
 use super::{expand_home, json_error, parse_json_body};
@@ -38,6 +39,7 @@ fn status_of(err: &Error) -> u16 {
         | Error::CannotClose
         | Error::OtherFolder
         | Error::Busy
+        | Error::Started
         | Error::NoRecord
         | Error::Damaged
         | Error::Secret
@@ -108,6 +110,52 @@ fn require_existing(all: &PrivateWorkspaces, session: &str) -> Result<(), Reply>
     }
 }
 
+fn busy_sessions() -> &'static Mutex<BTreeSet<(PathBuf, String)>> {
+    static BUSY: OnceLock<Mutex<BTreeSet<(PathBuf, String)>>> = OnceLock::new();
+    BUSY.get_or_init(|| Mutex::new(BTreeSet::new()))
+}
+
+/// Keeps one request at a time on the same session, from its first preparation until a chat or the
+/// preparation itself starts.
+struct SessionGuard {
+    key: (PathBuf, String),
+}
+
+impl SessionGuard {
+    fn acquire(data_dir: &Path, session: &str) -> Result<Self, Reply> {
+        let key = (data_dir.to_path_buf(), session.to_owned());
+        let mut busy = busy_sessions()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if !busy.insert(key.clone()) {
+            return Err(failed(Error::Busy));
+        }
+        drop(busy);
+        Ok(Self { key })
+    }
+}
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        let mut busy = busy_sessions()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        busy.remove(&self.key);
+    }
+}
+
+/// The lock held from the preparation before a start until the daemon accepts or refuses it.
+pub(super) struct StartGuard {
+    _request: SessionGuard,
+    lock: StartLock,
+}
+
+impl StartGuard {
+    pub(super) fn mark_started(&self) -> Result<(), Error> {
+        self.lock.mark_started()
+    }
+}
+
 /// Prepares a new session, or prepares an existing one again with the same folder.
 pub(super) fn prepare(data_dir: &Path, body: &str) -> Reply {
     let val = match parse_body(body) {
@@ -119,6 +167,16 @@ pub(super) fn prepare(data_dir: &Path, body: &str) -> Reply {
         Err(err) => return err,
     };
     let all = PrivateWorkspaces::new(data_dir);
+    let existing = match val.get("session") {
+        None | Some(Value::Null) => false,
+        Some(Value::String(raw)) => {
+            if raw.trim().is_empty() {
+                return bad_request("session is required");
+            }
+            true
+        }
+        Some(_) => return bad_request("session must be a session id"),
+    };
     let session = match val.get("session") {
         None | Some(Value::Null) => {
             let mut found = None;
@@ -134,18 +192,18 @@ pub(super) fn prepare(data_dir: &Path, body: &str) -> Reply {
                 None => return (500, json_error("Dingo could not name the private session.")),
             }
         }
-        Some(Value::String(raw)) => {
-            let session = raw.trim();
-            if session.is_empty() {
-                return bad_request("session is required");
-            }
-            if let Err(err) = require_existing(&all, session) {
-                return err;
-            }
-            session.to_owned()
-        }
-        Some(_) => return bad_request("session must be a session id"),
+        Some(Value::String(raw)) => raw.trim().to_owned(),
+        Some(_) => unreachable!("checked above"),
     };
+    let _guard = match SessionGuard::acquire(data_dir, &session) {
+        Ok(guard) => guard,
+        Err(err) => return err,
+    };
+    if existing {
+        if let Err(err) = require_existing(&all, &session) {
+            return err;
+        }
+    }
     match all.prepare(&session, &folder) {
         Ok(prepared) => (200, prepared_json(&session, &prepared)),
         Err(err) => failed(err),
@@ -265,6 +323,10 @@ fn change(
     folder: &Path,
     answer: impl FnOnce(&PrivateWorkspaces, &Prepared, &Path) -> Result<(), Error>,
 ) -> Reply {
+    let _guard = match SessionGuard::acquire(data_dir, session) {
+        Ok(guard) => guard,
+        Err(err) => return err,
+    };
     let all = PrivateWorkspaces::new(data_dir);
     if let Err(err) = require_existing(&all, session) {
         return err;
@@ -282,23 +344,30 @@ fn change(
     }
 }
 
-/// Checks that `session` exists and is ready, prepares its copy for `folder`, and returns it for
-/// starting a run in its masked folder. Any error means nothing may start.
+/// Checks that `session` exists and is ready, prepares its copy for `folder`, and keeps it locked
+/// for starting a run in its masked folder. Any error means nothing may start.
 pub(super) fn prepared_for_start(
     data_dir: &Path,
     session: &str,
     folder: &Path,
-) -> Result<Prepared, Reply> {
+) -> Result<(Prepared, StartGuard), Reply> {
     if !cfg!(target_os = "macos") {
         return Err(failed(Error::NotMac));
     }
+    let request = SessionGuard::acquire(data_dir, session)?;
     let all = PrivateWorkspaces::new(data_dir);
     require_existing(&all, session)?;
-    let prepared = all.prepare(session, folder).map_err(failed)?;
+    let (prepared, lock) = all.prepare_to_start(session, folder).map_err(failed)?;
     if !prepared.ready {
         return Err(failed(Error::NotReady));
     }
-    Ok(prepared)
+    Ok((
+        prepared,
+        StartGuard {
+            _request: request,
+            lock,
+        },
+    ))
 }
 
 /// Deletes the copy and the record of a prepared session that has no chat yet.
@@ -311,11 +380,15 @@ pub(super) fn delete(data_dir: &Path, body: &str) -> Reply {
         Ok(session) => session,
         Err(err) => return err,
     };
+    let _guard = match SessionGuard::acquire(data_dir, &session) {
+        Ok(guard) => guard,
+        Err(err) => return err,
+    };
     let all = PrivateWorkspaces::new(data_dir);
     if let Err(err) = require_existing(&all, &session) {
         return err;
     }
-    match has_runs(data_dir, &all, &session) {
+    match all.has_chat(&session) {
         Ok(true) => {
             return (
                 409,
@@ -325,7 +398,7 @@ pub(super) fn delete(data_dir: &Path, body: &str) -> Reply {
             );
         }
         Ok(false) => {}
-        Err(why) => return (409, json_error(&why)),
+        Err(why) => return (409, json_error(&why.to_string())),
     }
     match all.delete(&session) {
         Ok(()) => (
@@ -339,23 +412,6 @@ pub(super) fn delete(data_dir: &Path, body: &str) -> Reply {
         ),
         Err(err) => failed(err),
     }
-}
-
-fn has_runs(data_dir: &Path, all: &PrivateWorkspaces, session: &str) -> Result<bool, String> {
-    let database = data_dir.join("state.db");
-    if !database.is_file() {
-        return Ok(false);
-    }
-    let store = SqliteStore::open(&database).map_err(|err| err.to_string())?;
-    let roots = store.project_roots().map_err(|err| err.to_string())?;
-    for root in roots {
-        match all.session_at(&root) {
-            Ok(Some(found)) if found == session => return Ok(true),
-            Ok(_) => {}
-            Err(err) => return Err(err.to_string()),
-        }
-    }
-    Ok(false)
 }
 
 fn report_json(report: &Report) -> Value {
