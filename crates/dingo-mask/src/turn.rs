@@ -98,7 +98,7 @@ pub(crate) struct Counts {
     pub other_spelling: u64,
     /// Cells of a `multiply` column that were hidden because they are no number.
     pub not_numbers: u64,
-    /// Cells that can hold a name for which nothing searches, see [`alias::Cell::has_more`].
+    /// Cells that can hold a name for which nothing searches, see [`alias::has_more`].
     pub not_searched: u64,
 }
 
@@ -412,7 +412,7 @@ impl Turn for Masker<'_> {
             }
             (rule, Some(_)) => self.hide_number(text, rule, form),
             (Some(Rule::Kind(label)), None) => {
-                if !self.learning && alias::cell(text, label).has_more {
+                if !self.learning && alias::has_more(text, label) {
                     self.counts.not_searched += 1;
                 }
                 self.hide(text, label, form)

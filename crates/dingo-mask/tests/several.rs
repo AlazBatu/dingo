@@ -106,65 +106,136 @@ fn one_word_beside_a_person_is_searched_for_like_a_first_name_alone() {
     assert!(desk.text("masked/d.txt").starts_with("Bugün Kişi_"));
 }
 
+/// Every sign with every way to set spaces and lines around it, and every word in small letters and
+/// in capitals. Some of them are in no list of the engine.
+fn joins() -> Vec<String> {
+    let signs = [
+        "/", "\\", ";", "|", ",", "+", "&", "-", "–", "—", "•", "·", "*", "=", ">", "→", ":", "~",
+        "#", "@", "%", "!", "?", "_", "^", "…", "..", ". ", "\t", "\n", " \n\n", "()", "->", "//",
+        "; ve", "/ ya da", ",\nve",
+    ];
+    let words = [
+        "ve", "veya", "ile", "and", "or", "ya da", "yahut", "veyahut", "hem", "und",
+    ];
+    let mut joins = Vec::new();
+    for sign in signs {
+        joins.extend([
+            format!(" {sign} "),
+            format!("{sign} "),
+            format!("\n{sign}\n"),
+        ]);
+        joins.extend([
+            format!("{sign}\n"),
+            format!("\n{sign} "),
+            format!(" {sign}\n"),
+        ]);
+        // No word goes on after `ve`.
+        if !sign.ends_with(char::is_alphabetic) {
+            joins.push(sign.to_owned());
+        }
+    }
+    for word in words {
+        let large = word.replace('i', "İ").to_uppercase();
+        for word in [word.to_owned(), large] {
+            joins.extend([
+                format!(" {word} "),
+                format!(" {word}\n"),
+                format!("\n{word} "),
+            ]);
+            joins.extend([
+                format!("  {word}  "),
+                format!("; {word} "),
+                format!(" {word}: "),
+            ]);
+        }
+    }
+    // No list has these, but they are small between capitals.
+    joins.extend([" artı ", " ayrıca ", " bir de ", " sonra "].map(str::to_owned));
+    joins
+}
+
 #[test]
 fn no_part_of_a_cell_is_passed_over_without_a_word() {
-    let signs = [
-        " / ", "/", "; ", " | ", ", ", " + ", " & ", " ve ", " - ", " – ", "\n", " VE ", " Ve ",
-        " ile ", " İLE ", " veya ", " and ",
-    ];
     let people = [
         "Can Öz",
-        "Elif",
-        "Su",
         "Ece Su",
-        "ŞAHİN, Ece",
         "Dr. Emre Polat",
-        "Ege",
         "Asya Ege",
-        "E.",
         "Ayşe Nur Yılmaz Kaya",
-        "elif",
+        "Elif",
+        "Ege",
+        "Su",
+        "E.",
+        "ŞAHİN, Ece",
     ];
     let companies = [
         "Vestel",
         "ABC",
-        "LG",
-        "X",
         "Deniz Lojistik",
         "Deniz Lojistik A.Ş.",
-        "Ege",
         "Kaya Yapı",
-        "arkas",
+        "LG",
+        "Ege",
         "Lojistik",
         "Örnek Gıda San. ve Tic. Ltd. Şti.",
+        "X",
     ];
     let mut checks = Vec::new();
     for (column, parts) in [("Yetkili", people), ("Müşteri", companies)] {
-        for (at, sign) in signs.iter().enumerate() {
-            for one in 0..parts.len() {
-                // Every pair of parts with some of the signs, and every sign with some of the pairs.
-                let two = (one + at + 1) % parts.len();
-                let three = (one + 2 * at + 5) % parts.len();
-                for (more, all) in [&[one, two][..], &[one, two, three]]
-                    .into_iter()
-                    .enumerate()
-                {
-                    if (one + at + more) % 3 >= common::cases(1) {
-                        continue;
-                    }
-                    // `Kaya, Ali` is one person with the last name first.
-                    let is_word = |at: usize| !parts[at].contains(' ');
-                    let is_one = column == "Yetkili" && all.len() == 2 && is_word(one);
-                    if is_one && [", ", "\n"].contains(sign) {
-                        continue;
-                    }
-                    let all: Vec<_> = all.iter().map(|at| parts[*at]).collect();
-                    checks.push((column, all.join(sign), all));
+        for (at, join) in joins().iter().enumerate() {
+            // The first parts are full names, so that each join is tried between two of them.
+            let pairs = [
+                (at % 5, (at + 1 + at / 5 % 4) % 5),
+                (at % 10, (at * 7 + 3) % 10),
+            ];
+            for (more, (one, two)) in pairs.into_iter().enumerate() {
+                if (at + more) % 4 >= common::cases(1) || one == two {
+                    continue;
                 }
+                // `Kaya, Ali` and `Ali-Can` are one person.
+                let is_word = |at: usize| !parts[at].contains(' ');
+                if column == "Yetkili" && is_word(one) && is_word(two) {
+                    continue;
+                }
+                let is_line = join.trim().is_empty() || join.trim() == ",";
+                if column == "Yetkili" && is_line && is_word(one) {
+                    continue;
+                }
+                let all = vec![parts[one], parts[two]];
+                checks.push((column, all.join(join), all));
             }
         }
     }
     for (column, cell, parts) in [
+        ("Müşteri", "Vestel ve\nArçelik", vec!["Vestel", "Arçelik"]),
+        (
+            "Müşteri",
+            "Vestel; ve Deniz Lojistik A.Ş.",
+            vec!["Vestel", "Deniz Lojistik"],
+        ),
+        ("Müşteri", "Vestel- Arçelik", vec!["Vestel", "Arçelik"]),
+        (
+            "Müşteri",
+            "Vestel A.Ş. Arçelik Ltd. Şti.",
+            vec!["Vestel", "Arçelik"],
+        ),
+        ("Müşteri", "1. Vestel 2. Arçelik", vec!["Vestel", "Arçelik"]),
+        (
+            "Müşteri",
+            "Arçelik, Vestel A.Ş.",
+            vec!["Arçelik", "Vestel A.Ş."],
+        ),
+        ("Müşteri", "Vestel / ABC / LG", vec!["Vestel", "ABC", "LG"]),
+        (
+            "Yetkili",
+            "Can Öz ya da Ece Polat",
+            vec!["Can Öz", "Ece Polat"],
+        ),
+        (
+            "Yetkili",
+            "Can Öz / Elif / Su",
+            vec!["Can Öz", "Elif", "Su"],
+        ),
         ("Yetkili", "Can Öz (Elif)", vec!["Can Öz", "Elif"]),
         (
             "Yetkili",
@@ -176,11 +247,6 @@ fn no_part_of_a_cell_is_passed_over_without_a_word() {
             "Yetkili",
             "Elif, Can, Ece, Selin, Bora",
             vec!["Elif", "Can", "Ece", "Selin", "Bora"],
-        ),
-        (
-            "Müşteri",
-            "Arçelik, Vestel A.Ş.",
-            vec!["Arçelik", "Vestel A.Ş."],
         ),
     ] {
         checks.push((column, cell.to_owned(), parts));
@@ -210,6 +276,104 @@ fn no_part_of_a_cell_is_passed_over_without_a_word() {
         "{} of {}: {wrong:#?}",
         wrong.len(),
         checks.len()
+    );
+}
+
+/// The four cells that the review found: a sign or a word at the edge of a line or of another sign.
+#[test]
+fn names_are_found_whatever_stands_at_their_edge() {
+    let table = "Yetkili;Müşteri\nCan Öz ya da Ece Polat;\"Vestel ve\nArçelik\"\n\
+                 Elif Tok- Umut Er;\"Beko; ve Deniz Lojistik A.Ş.\"\nAli Şen;Arkas- Tuna\n";
+    let names = [
+        "Can Öz",
+        "Ece Polat",
+        "Elif Tok",
+        "Umut Er",
+        "Vestel",
+        "Arçelik",
+        "Beko",
+        "Deniz Lojistik",
+        "Arkas",
+        "Tuna",
+    ];
+    let desk = Desk::new(RULES);
+    desk.write("real/a.csv", table);
+    desk.write(
+        "real/b.txt",
+        names
+            .map(|name| format!("Bugün {name} geldi."))
+            .join("\n\n"),
+    );
+    let said = desk.mask();
+    for (line, name) in desk.text("masked/b.txt").split("\n\n").zip(names) {
+        assert!(
+            line.starts_with("Bugün Kişi_") || line.starts_with("Bugün Firma"),
+            "{name}: {line}"
+        );
+    }
+    assert!(
+        !said.contains("Cells that can hold several names"),
+        "{said}"
+    );
+}
+
+/// A sign without a space also stands inside a name, so the cell is counted as well.
+#[test]
+fn two_full_names_around_a_glued_sign_are_found() {
+    for sign in ["-", "–", "_", ". "] {
+        let desk = Desk::in_process(RULES);
+        desk.write("real/a.csv", format!("Yetkili\nAli Şen{sign}Eda Tan\n"));
+        desk.write("real/b.txt", "Bugün Ali Şen geldi.");
+        desk.write("real/c.txt", "Bugün Eda Tan geldi.");
+        assert_eq!(desk.there_and_back().not_searched, 1, "{sign}");
+        for file in ["b", "c"] {
+            let text = desk.text(&format!("masked/{file}.txt"));
+            assert!(text.starts_with("Bugün Kişi_"), "{sign}: {text}");
+        }
+    }
+}
+
+/// What is surely one name is not counted, or the count would say nothing.
+#[test]
+fn one_name_is_not_counted() {
+    let desk = Desk::new(RULES);
+    let people = [
+        "Ayşe Yılmaz",
+        "Ayşe Nur Yılmaz",
+        "Dr. Ayşe Yılmaz",
+        "Prof. Dr. Ayşe Nur Yılmaz",
+        "\"YILMAZ, Ayşe\"",
+        "A. Yılmaz",
+        "Ayşe Kaya-Demir",
+        "AYŞE NUR YILMAZ",
+        "ayşe yılmaz",
+        "ayse.yilmaz",
+        "Conan O'Brien",
+        "Ayşe Yılmaz Hanım",
+    ];
+    let companies = [
+        "Örnek Gıda San. ve Tic. A.Ş.",
+        "ÖRNEK GIDA SAN. VE TİC. LTD. ŞTİ.",
+        "Örnek Gıda",
+        "ABC",
+        "vestel",
+        "Örnek Gıda Sanayi ve Ticaret Limited Şirketi",
+        "Örnek Gıda İth. İhr. San. Tic. Ltd. Şti.",
+        "3M A.Ş.",
+        "Kaya Yapı Dış Tic. Ltd. Şti.",
+        "Hayat A.Ş.",
+        "Örnek Gıda A.Ş",
+        "Yeni Hayat Tekstil",
+    ];
+    let rows = people.iter().zip(companies);
+    let rows: String = rows
+        .map(|(one, other)| format!("{one};{other}\n"))
+        .collect();
+    desk.write("real/a.csv", format!("Yetkili;Müşteri\n{rows}"));
+    let said = desk.mask();
+    assert!(
+        !said.contains("Cells that can hold several names"),
+        "{said}"
     );
 }
 
