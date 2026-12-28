@@ -49,7 +49,7 @@ use dingo_core::model_catalog::{self, ModelInfo};
 use dingo_core::perf_score::build_perf_report;
 use dingo_core::permissions::{ApprovalRequest, PermissionMode};
 use dingo_core::private_chat::{self, UserText};
-use dingo_core::private_view::View;
+use dingo_core::private_view::{is_private, View};
 use dingo_core::providers::{Facts, Provider, SignIn};
 use dingo_core::retrospective::{
     format_retrospective_memory, generate_retrospective, RetrospectiveProposal,
@@ -66,7 +66,9 @@ use dingo_core::skills::{
     discover_skills, format_prioritized_skills_prompt, load_project_skill_preferences,
     resolve_skill_groups, save_project_skill_preferences, skill_scope, SkillPreferences,
 };
-use dingo_core::store::{MemoryEntry, MemoryKind, RunRecord, RuntimeRequestStatus, SqliteStore};
+use dingo_core::store::{
+    MemoryEntry, MemoryKind, RunRecord, RuntimeRequestStatus, SqliteStore, StoredEvent,
+};
 #[cfg(test)]
 use dingo_core::transport::LocalListener;
 use dingo_core::transport::LocalStream;
@@ -1758,8 +1760,13 @@ fn current_cwd() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
+/// `not_sent` tells the page that Dingo refused the text of the user, so that it did not arrive.
 fn json_error(message: &str) -> String {
-    serde_json::json!({ "error": message }).to_string()
+    match message.find(private_chat::NOT_SENT) {
+        Some(at) => serde_json::json!({ "error": &message[at..], "not_sent": true }),
+        None => serde_json::json!({ "error": message }),
+    }
+    .to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -2872,12 +2879,19 @@ fn resolve_run(data_dir: &Path, run_id: &str) -> Result<RunRecord, String> {
         .ok_or_else(|| format!("run '{run_id}' not found"))
 }
 
+fn is_working(run: &RunRecord) -> bool {
+    matches!(
+        run.status,
+        RunStatus::Queued | RunStatus::Running | RunStatus::Verifying | RunStatus::Reviewing
+    )
+}
+
 /// One page of the `events` of a private run, which are all of them: a pseudonym can begin in the
 /// event before the page. `run` was read before them, so that nothing is held back at its end.
 fn private_events(
     view: &View,
     run: &RunRecord,
-    events: Vec<dingo_core::store::StoredEvent>,
+    events: Vec<StoredEvent>,
     after: Option<i64>,
     before: Option<i64>,
     limit: usize,
@@ -2896,11 +2910,7 @@ fn private_events(
         page.drain(..page.len().saturating_sub(limit));
     }
     let (first, last) = (page.first().copied(), page.last().copied());
-    let is_working = matches!(
-        run.status,
-        RunStatus::Queued | RunStatus::Running | RunStatus::Verifying | RunStatus::Reviewing
-    );
-    let shown = view.events(events, is_working, |event| {
+    let shown = view.events(events, is_working(run), |event| {
         Some(event.seq) >= first && first.is_some() && Some(event.seq) <= last
     });
     serde_json::json!({ "run_id": run.id, "events": shown, "truncated": truncated })
@@ -4920,11 +4930,16 @@ fn api_run_file(
 ) -> Result<serde_json::Value, String> {
     let (run, path) = run_file(data_dir, id, query)?;
     let view = View::of(data_dir, &run.project_root);
-    let editable = crate::preview::may_edit(&run, &path) && !view.is_private();
+    let folder = path.parent().unwrap_or(&path);
+    // With the real names on the screen, only the masked copy may be written.
+    let is_open =
+        !view.is_private() || view.names_are_hidden().is_none() && is_private(data_dir, folder);
+    let editable = is_open && crate::preview::may_edit(&run, &path);
     if let Some(body) = edit {
-        if view.is_private() {
-            // The text has real names, and the agent reads this file.
-            return Err("This is a masked copy. Ask the agent to change it, or change the file in your own folder.".into());
+        if let Some(why) = view.names_are_hidden() {
+            return Err(format!(
+                "The file was not changed, because Dingo cannot read the real names. {why}"
+            ));
         }
         if !editable {
             return Err(
@@ -4935,8 +4950,24 @@ fn api_run_file(
         let (Some(text), Some(seen)) = (edit["text"].as_str(), edit["version"].as_str()) else {
             return Err("missing text or version".into());
         };
-        let version = crate::preview::save(&path, text, seen)?;
-        return Ok(serde_json::json!({ "ok": true, "version": version }));
+        // The folder of the file decides, since an ordinary project can have a masked copy in it.
+        let accepted = UserText::from(text).accept(data_dir, folder);
+        let accepted = accepted.map_err(|why| {
+            let why = why.to_string();
+            let why = why.trim_start_matches(private_chat::NOT_SENT);
+            format!("The file was not changed.{why}")
+        })?;
+        let version = crate::preview::save(&path, accepted.text(), seen)?;
+        let mut saved = serde_json::json!({ "ok": true, "version": version });
+        if view.is_private() {
+            let left = private_chat::about_left(accepted.left());
+            let left = left.map(|left| format!(" {left}")).unwrap_or_default();
+            saved["text"] = serde_json::json!(view.text(accepted.text()));
+            saved["note"] = serde_json::json!(format!(
+                "Saved for the agent. The file in your own folder stays as it was.{left}"
+            ));
+        }
+        return Ok(saved);
     }
     let count = |name| {
         query_param(query, name)
@@ -6698,35 +6729,36 @@ fn api_post_diff_review(data_dir: &Path, run_id: &str, body: &str) -> (u16, Stri
     )
 }
 
+/// With the real names of a private session, so it is only for the screen.
 fn compute_run_retrospective(
     data_dir: &Path,
     run_id: &str,
 ) -> Result<(RunRecord, RetrospectiveProposal, String), (u16, String)> {
     let run = resolve_run_checked(data_dir, run_id)?;
     let store = crate::open_store(data_dir).map_err(|err| (500, json_error(&err)))?;
-    let mut events = store
+    let events = store
         .list_events(&run.id)
         .map_err(|err| (500, json_error(&err.to_string())))?;
-    events.retain(|ev| !matches!(ev.event, AgentEvent::Thinking { .. }));
-    if events.len() > RETROSPECTIVE_EVENT_LIMIT {
-        let drop_count = events.len() - RETROSPECTIVE_EVENT_LIMIT;
-        events.drain(..drop_count);
-    }
-    let proposal = generate_retrospective(&run, &events);
+    let counts = |ev: &StoredEvent| !matches!(ev.event, AgentEvent::Thinking { .. });
+    let newest = events.iter().rev().filter(|ev| counts(ev));
+    let first = newest.take(RETROSPECTIVE_EVENT_LIMIT).last();
+    let first = first.map_or(0, |ev| ev.seq);
+    // The proposal cuts texts short, and half a pseudonym can be that of somebody else. So the
+    // names come back before.
+    let view = View::of(data_dir, &run.project_root);
+    let events = view.events(events, is_working(&run), |ev| counts(ev) && ev.seq >= first);
+    let events: Vec<_> = events.into_iter().map(|ev| ev.on_screen()).collect();
+    let proposal = generate_retrospective(&view.all(run.clone()).on_screen(), &events);
     let markdown = format_retrospective_memory(&proposal);
     Ok((run, proposal, markdown))
 }
 
 fn api_get_retrospective(data_dir: &Path, run_id: &str) -> (u16, String) {
     match compute_run_retrospective(data_dir, run_id) {
-        Ok((run, proposal, markdown)) => {
-            let shown = serde_json::json!({
-                "proposal": proposal,
-                "markdown": markdown,
-            });
-            let shown = View::of(data_dir, &run.project_root).all(shown);
-            (200, serde_json::json!(shown).to_string())
-        }
+        Ok((_, proposal, markdown)) => (
+            200,
+            serde_json::json!({ "proposal": proposal, "markdown": markdown }).to_string(),
+        ),
         Err(err) => err,
     }
 }
@@ -6743,6 +6775,9 @@ fn api_save_retrospective(data_dir: &Path, run_id: &str, body: &str) -> (u16, St
         Ok(data) => data,
         Err(err) => return err,
     };
+    if let Err(why) = private_chat::refuse_to_keep(data_dir, &run.project_root, "A note") {
+        return (409, json_error(&why));
+    }
 
     let title = val
         .get("title")
@@ -7973,6 +8008,20 @@ mod tests {
             );
             assert!(resp.starts_with("HTTP/1.1 401"), "{resp}");
         }
+    }
+
+    #[test]
+    fn a_refused_text_is_told_apart_from_a_lost_answer() {
+        let refused = format!(
+            "invalid persisted data in state.db: {} Why.",
+            private_chat::NOT_SENT
+        );
+        let answer: serde_json::Value = serde_json::from_str(&json_error(&refused)).unwrap();
+        assert_eq!(answer["not_sent"], true);
+        assert_eq!(answer["error"], format!("{} Why.", private_chat::NOT_SENT));
+        let lost: serde_json::Value =
+            serde_json::from_str(&json_error("daemon write failed")).unwrap();
+        assert_eq!(lost, serde_json::json!({ "error": "daemon write failed" }));
     }
 
     /// The browser gets a file, because its command line is public. This needs

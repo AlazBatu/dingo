@@ -162,25 +162,167 @@ fn the_page_gets_the_real_names_and_the_store_does_not() {
     desk.check_store();
 }
 
-#[test]
-fn a_file_of_the_copy_is_shown_under_its_real_name_and_not_changed() {
-    let desk = Desk::new();
-    let file = format!("{}.md", desk.code);
-    fs::write(
-        desk.run.project_root.join(&file),
-        format!("{} geldi\n", desk.code),
-    )
-    .unwrap();
-    let shown = format!("{PERSON}.md");
+fn file_path(shown: &str) -> String {
     let name: String = shown.bytes().map(|byte| format!("%{byte:02X}")).collect();
-    let path = format!("/api/runs/run-1/file?path={name}");
+    format!("/api/runs/run-1/file?path={name}")
+}
+
+#[test]
+fn a_file_is_edited_with_the_real_names_and_the_copy_gets_pseudonyms() {
+    let desk = Desk::new();
+    let code = &desk.code;
+    let file = desk.run.project_root.join(format!("{code}.md"));
+    let before = format!("{code}'e sor.\nTel: 12 / 7\n");
+    fs::write(&file, &before).unwrap();
+    let path = file_path(&format!("{PERSON}.md"));
+    let save = |text: &str, version: &Value| {
+        let edit = json!({"text":text,"version":version});
+        local_request(&desk.data(), "POST", &path, Some(&edit))
+    };
     let got = desk.get(&path);
-    assert_eq!(got["text"], format!("{PERSON} geldi\n"));
-    assert_eq!(got["editable"], false);
-    assert!(got["path"].as_str().unwrap().ends_with(&shown));
-    let edit = json!({"text":PERSON,"version":got["version"]});
-    let refused = local_request(&desk.data(), "POST", &path, Some(&edit)).unwrap_err();
-    assert!(refused.contains("masked copy"), "{refused}");
+    assert_eq!(got["text"], format!("{PERSON}'e sor.\nTel: 12 / 7\n"));
+    assert_eq!(got["editable"], true);
+    assert!(got["path"]
+        .as_str()
+        .unwrap()
+        .ends_with(&format!("{PERSON}.md")));
+
+    // What nobody touched stays as it was.
+    let saved = save(got["text"].as_str().unwrap(), &got["version"]).unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), before);
+
+    let text = format!("{PERSON}'e sor.\nSonra {PERSON} arasın.\n");
+    let saved = save(&text, &saved["version"]).unwrap();
+    let masked = format!("{code}'e sor.\nSonra {code} arasın.\n");
+    assert_eq!(fs::read_to_string(&file).unwrap(), masked);
+    assert_eq!(saved["text"], text);
+    assert!(saved["note"].as_str().unwrap().contains("your own folder"));
+    assert_eq!(desk.get(&path)["text"], text);
+
+    // The agent was faster.
+    fs::write(&file, "ajan yazdı, daha uzun bir metin\n").unwrap();
+    let refused = save(PERSON, &saved["version"]).unwrap_err();
+    assert!(refused.contains("changed meanwhile"), "{refused}");
+    let now = fs::read_to_string(&file).unwrap();
+    assert_eq!(now, "ajan yazdı, daha uzun bir metin\n");
+
+    let original = fs::read_to_string(desk.base.join("real/notlar.md")).unwrap();
+    assert_eq!(original, format!("{PERSON} aradı.\n"));
+    desk.check_store();
+}
+
+#[test]
+fn an_edit_that_cannot_be_masked_writes_nothing() {
+    let desk = Desk::new();
+    let file = desk.run.project_root.join("plan.md");
+    fs::write(&file, "plan\n").unwrap();
+    let path = file_path("plan.md");
+    let seen = desk.get(&path);
+    assert_eq!(seen["editable"], true);
+    let save = |text: String| {
+        let edit = json!({"text":text,"version":seen["version"]});
+        local_request(&desk.data(), "POST", &path, Some(&edit)).unwrap_err()
+    };
+
+    // The key of the vault may not get to the agent.
+    let refused = save(format!("{PERSON} {}", "0f".repeat(32)));
+    assert!(
+        refused.starts_with("The file was not changed."),
+        "{refused}"
+    );
+    assert!(
+        !refused.contains("sent") && !refused.contains(PERSON),
+        "{refused}"
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), "plan\n");
+
+    // Without the vault nobody can say what is a name.
+    let vaults = desk.data().join("private-vault");
+    fs::rename(&vaults, desk.base.join("away")).unwrap();
+    assert_eq!(desk.get(&path)["editable"], false);
+    let refused = save(PERSON.to_owned());
+    assert!(refused.starts_with("The file was not changed"), "{refused}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "plan\n");
+    let files = fs::read_dir(&desk.run.project_root).unwrap();
+    let parts = files.filter(|file| {
+        let name = file.as_ref().unwrap().file_name();
+        name.to_string_lossy().ends_with(".part")
+    });
+    assert_eq!(parts.count(), 0);
+}
+
+#[test]
+fn an_edit_never_reaches_the_file_of_the_user() {
+    let desk = Desk::new();
+    let original = desk.base.join("real/notlar.md");
+    let before = fs::read_to_string(&original).unwrap();
+    // An agent can make both, and name the file.
+    let work = &desk.run.project_root;
+    std::os::unix::fs::symlink(&original, work.join("link.md")).unwrap();
+    fs::hard_link(&original, work.join("second.md")).unwrap();
+    desk.say(&format!("Bak: {} ve link.md", original.display()));
+    let version = crate::preview::version(&original);
+    let edit = json!({"text":"değişti","version":version});
+    let real = original.to_str().unwrap();
+    for name in [real, "link.md", "../../../real/notlar.md"] {
+        let refused = local_request(&desk.data(), "POST", &file_path(name), Some(&edit));
+        assert!(refused.is_err(), "{name}");
+        assert_eq!(fs::read_to_string(&original).unwrap(), before, "{name}");
+    }
+    // The second name gets a file of its own.
+    let second = local_request(&desk.data(), "POST", &file_path("second.md"), Some(&edit));
+    second.unwrap();
+    assert_eq!(fs::read_to_string(&original).unwrap(), before);
+}
+
+#[test]
+fn an_edit_from_an_ordinary_session_is_masked_in_a_copy_too() {
+    let desk = Desk::new();
+    let mut run = desk.run.clone();
+    run.id = "run-2".into();
+    run.project_root = desk.base.clone();
+    desk.store.insert_run(&run).unwrap();
+    let file = desk.run.project_root.join("plan.md");
+    fs::write(&file, "plan\n").unwrap();
+    let path = file_path(file.to_str().unwrap()).replace("run-1", "run-2");
+    let seen = desk.get(&path);
+    let edit = json!({"text":format!("{PERSON} gelsin\n"),"version":seen["version"]});
+    local_request(&desk.data(), "POST", &path, Some(&edit)).unwrap();
+    let masked = format!("{} gelsin\n", desk.code);
+    assert_eq!(fs::read_to_string(&file).unwrap(), masked);
+}
+
+#[test]
+fn a_retrospective_never_cuts_a_pseudonym_in_two() {
+    let desk = Desk::new();
+    let half = desk.code.chars().count() / 2;
+    for pad in [240 - half, 239 - half, 238 - half] {
+        let seq = desk.store.next_event_seq("run-1").unwrap();
+        let output = format!("{} {}", "x".repeat(pad - 1), desk.code);
+        let event = AgentEvent::ToolResult {
+            name: "bash".into(),
+            output,
+            is_error: true,
+        };
+        desk.store
+            .append_event("run-1", seq, "alpha", &event)
+            .unwrap();
+    }
+    let got = desk.get("/api/runs/run-1/retrospective");
+    let shown = got.to_string();
+    let start: String = desk.code.chars().take(3).collect();
+    assert!(!shown.contains(&start), "{shown}");
+    let first: String = PERSON.chars().take(3).collect();
+    let detail = got["proposal"]["issues"][0]["detail"].as_str().unwrap();
+    assert!(detail.contains(&format!("x {first}")), "{detail}");
+    let kept = local_request(
+        &desk.data(),
+        "POST",
+        "/api/runs/run-1/retrospective/save",
+        Some(&json!({})),
+    );
+    assert!(kept.unwrap_err().contains("private session"));
+    desk.check_store();
 }
 
 #[test]
