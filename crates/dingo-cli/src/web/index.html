@@ -1445,6 +1445,8 @@
     .running-sign .quiet-btn { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .running-sign span { flex: none; color: var(--muted); font-variant-numeric: tabular-nums; }
     .running-sign .btn-secondary { flex: none; height: var(--ctl-sm); }
+    /* The strip is too short for both, and half a branch name helps nobody. */
+    @media (max-width: 1100px) { body:has(.running-sign:not([hidden])) #branch-btn { visibility: hidden; } }
     .toast .quiet-btn { flex: none; margin: -4px -8px -4px 4px; pointer-events: auto; }
     .toast.success::before { content: ""; flex: none; width: 16px; height: 16px; margin-top: 2px; background: var(--green); -webkit-mask: var(--i-check) center / contain no-repeat; mask: var(--i-check) center / contain no-repeat; }
 
@@ -24261,7 +24263,7 @@
       meters.append(mic.node, system.node);
       head.append(info, meters);
 
-      var warnings = el('div');
+      var warnings = el('div', 'err-card');
       var silence = el('div', 'meetings-silence-banner'), answers = el('div', 'voice-actions');
       answers.append(plainButton('btn-secondary', 'Keep recording', function () {
         meetingState.silenceDismissedFor = active.id;
@@ -24302,7 +24304,7 @@
           mic.set(now.mic_level);
           system.set(now.sys_level);
           warnings.hidden = !(now.warnings || []).length;
-          warnings.replaceChildren.apply(warnings, (now.warnings || []).map(function (text) { return el('p', 'rewind-error', text); }));
+          warnings.replaceChildren.apply(warnings, (now.warnings || []).map(function (text) { return el('div', 'err-title', text); }));
           silence.hidden = (now.silent_secs || 0) < 600 || meetingState.silenceDismissedFor === now.id;
           syncTranscript(list, rows, now.entries || [], doc);
           empty.hidden = rows.length > 0 || !!now.partial_mic || !!now.partial_system;
