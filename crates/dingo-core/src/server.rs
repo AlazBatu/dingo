@@ -3485,9 +3485,7 @@ fn spawn_start_run(
         .map(|id| {
             let db = SqliteStore::open(&data_dir.join("state.db"))?;
             let rev = db.bot_snapshot(id, None)?;
-            if !is_bot_chat {
-                rev.check_project(&project_root)?;
-            }
+            rev.check_workspace(Some(data_dir), &project_root, is_bot_chat)?;
             Ok::<_, crate::store::StoreError>(rev)
         })
         .transpose()
@@ -4500,7 +4498,7 @@ fn prepare_follow(
     if let Some(id) = run.bot_id.as_deref() {
         let snapshot = store.bot_snapshot(id, None).map_err(|e| e.to_string())?;
         snapshot
-            .check_project(&run.project_root)
+            .check_workspace(Some(data_dir), &run.project_root, false)
             .map_err(|e| e.to_string())?;
         if run.parent_run_id.is_none() && Some(snapshot.id) != run.bot_revision_id {
             let settings = &snapshot.profile.routing;
@@ -9605,5 +9603,194 @@ mod tests {
         }
         assert_eq!(discover_learning_projects(&data_dir, &store), vec![project]);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    mod private_project_permission {
+        use super::*;
+        use crate::private_run::tests::{Desk, REAL};
+        use crate::store::profiles::{Binding, BotChange, Profile, Revision};
+
+        fn restricted_alpha(projects: Vec<PathBuf>, archived: bool) -> Revision {
+            Revision {
+                id: 1,
+                bot_id: "alpha".into(),
+                version: 1,
+                author: "user".into(),
+                status: "active".into(),
+                profile: Profile {
+                    name: "Alpha".into(),
+                    role: "alpha".into(),
+                    avatar: String::new(),
+                    color: String::new(),
+                    instructions: String::new(),
+                    soul: String::new(),
+                    skills: Vec::new(),
+                    routing: Default::default(),
+                    ask: false,
+                    read_only: false,
+                    projects: projects
+                        .into_iter()
+                        .map(|root| Binding {
+                            root,
+                            instructions: String::new(),
+                            skills: Vec::new(),
+                        })
+                        .collect(),
+                    archived,
+                },
+                created_at_ms: 0,
+            }
+        }
+
+        fn save_restricted_alpha(store: &SqliteStore, roots: &[PathBuf]) {
+            let revision = store.bot_snapshot("alpha", None).unwrap();
+            let mut profile = revision.profile;
+            profile.projects = roots
+                .iter()
+                .cloned()
+                .map(|root| Binding {
+                    root,
+                    instructions: String::new(),
+                    skills: Vec::new(),
+                })
+                .collect();
+            store
+                .change_bot(
+                    &ActorContext::user(),
+                    BotChange::Save {
+                        id: "alpha".into(),
+                        base: Some(revision.id),
+                        profile: Box::new(profile),
+                    },
+                )
+                .unwrap();
+        }
+
+        fn alpha_run(id: &str, root: &Path, trigger: &str) -> RunRecord {
+            let mut run = sample_run(id, root);
+            run.role_name = "alpha".into();
+            run.bot_id = Some("alpha".into());
+            run.trigger = Some(trigger.into());
+            run
+        }
+
+        #[test]
+        fn restricted_alpha_checks_the_real_folder_of_a_private_workspace() {
+            let desk = Desk::new();
+            let data = desk.path("home/data");
+            let work = desk.work();
+            let real = desk.path(REAL);
+            let other = desk.path("project");
+
+            let allowed = restricted_alpha(vec![real.clone()], false);
+            allowed
+                .check_workspace(Some(&data), &work, false)
+                .expect("allowed real folder");
+            allowed
+                .check_workspace(Some(&data), &work, true)
+                .expect("allowed real folder with a bot chat trigger");
+            allowed
+                .check_project(&work)
+                .expect("allowed real folder without explicit data dir");
+
+            let copy_allowed = restricted_alpha(vec![work.clone()], false);
+            let err = copy_allowed
+                .check_workspace(Some(&data), &work, false)
+                .expect_err("the masked copy must not be the allowed folder");
+            assert_eq!(err.to_string(), "invalid data: project not enabled for bot");
+            assert!(copy_allowed
+                .check_workspace(Some(&data), &work, true)
+                .is_err());
+            assert!(copy_allowed.check_project(&work).is_err());
+
+            let denied = restricted_alpha(vec![other.clone()], false);
+            let err = denied
+                .check_workspace(Some(&data), &work, false)
+                .expect_err("another project is not allowed");
+            assert!(!err.to_string().contains(REAL), "{err}");
+            assert!(denied.check_workspace(Some(&data), &work, true).is_err());
+            assert!(denied.check_project(&work).is_err());
+        }
+
+        #[test]
+        fn restricted_alpha_keeps_normal_sessions_and_refuses_invalid_records() {
+            let desk = Desk::new();
+            let data = desk.path("home/data");
+            let work = desk.work();
+            let real = desk.path(REAL);
+            let project = desk.path("project");
+
+            let allowed = restricted_alpha(vec![real.clone()], false);
+            allowed
+                .check_workspace(Some(&data), &real, false)
+                .expect("normal allowed project");
+            assert!(allowed
+                .check_workspace(Some(&data), &project, false)
+                .is_err());
+
+            let chat = data.join("bots/alpha/workspace");
+            fs::create_dir_all(&chat).unwrap();
+            allowed
+                .check_workspace(Some(&data), &chat, true)
+                .expect("normal bot chat workspace keeps its existing allowance");
+            assert!(allowed.check_workspace(Some(&data), &chat, false).is_err());
+
+            let record = data.join("private-vault/sessions/s1.json");
+            fs::write(&record, "{").unwrap();
+            for allow_chat in [false, true] {
+                let err = allowed
+                    .check_workspace(Some(&data), &work, allow_chat)
+                    .expect_err("a damaged record cannot pass");
+                let msg = err.to_string();
+                assert!(!msg.contains(REAL), "{msg}");
+                assert!(!msg.contains(&real.display().to_string()), "{msg}");
+                assert!(!msg.contains(&work.display().to_string()), "{msg}");
+            }
+            assert!(allowed.check_project(&work).is_err());
+
+            fs::remove_file(&record).unwrap();
+            assert!(allowed.check_workspace(Some(&data), &work, false).is_err());
+            assert!(allowed.check_workspace(Some(&data), &work, true).is_err());
+            assert!(allowed.check_project(&work).is_err());
+        }
+
+        #[test]
+        fn identity_and_follow_up_checks_use_the_private_real_folder() {
+            let desk = Desk::new();
+            let work = desk.work();
+            let real = desk.path(REAL);
+            let project = desk.path("project");
+
+            save_restricted_alpha(&desk.store, &[real.clone()]);
+            let mut allowed = alpha_run("private-allowed", &work, "user");
+            desk.store
+                .pin_identity(&mut allowed)
+                .expect("allowed private run");
+            desk.store.insert_run(&allowed).unwrap();
+            desk.store
+                .begin_bot_turn(&mut allowed, true)
+                .expect("allowed private turn");
+
+            let mut allowed_chat = alpha_run("private-chat-allowed", &work, "bot_chat");
+            desk.store
+                .pin_identity(&mut allowed_chat)
+                .expect("allowed private bot chat still checks its real folder");
+
+            save_restricted_alpha(&desk.store, &[project]);
+            let mut denied = alpha_run("private-denied", &work, "user");
+            let err = desk.store.pin_identity(&mut denied).unwrap_err();
+            assert!(!err.to_string().contains(REAL), "{err}");
+            let mut denied_chat = alpha_run("private-chat-denied", &work, "bot_chat");
+            assert!(desk.store.pin_identity(&mut denied_chat).is_err());
+            let mut denied_turn = alpha_run("private-turn-denied", &work, "user");
+            denied_turn.bot_revision_id = Some(allowed.bot_revision_id.unwrap());
+            assert!(desk.store.begin_bot_turn(&mut denied_turn, false).is_err());
+
+            let archived = restricted_alpha(vec![real], true);
+            assert!(archived
+                .check_workspace(Some(&desk.path("home/data")), &work, true)
+                .is_err());
+        }
     }
 }
