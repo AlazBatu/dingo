@@ -2381,8 +2381,23 @@ fn run_result_json(
     });
     match results {
         Ok(None) => {}
-        Ok(Some(turn)) => line["results"] = serde_json::json!(turn.brought),
-        Err(why) => line["results"] = serde_json::json!({"state": "unknown", "why": why}),
+        // Automation may log this line. Keep names, paths and free-form errors in the local view.
+        Ok(Some(turn)) => {
+            line["results"] = match &turn.brought {
+                Brought::Back(files) => serde_json::json!({
+                    "state": "back",
+                    "counts": {
+                        "written": files.written.len(),
+                        "not_returned": files.not_returned.len(),
+                        "unknown": files.unknown.len(),
+                        "deleted": files.deleted.len(),
+                        "changed_originals": files.changed_originals.len(),
+                    },
+                }),
+                Brought::Missing { .. } => serde_json::json!({"state": "missing"}),
+            };
+        }
+        Err(_) => line["results"] = serde_json::json!({"state": "unknown"}),
     }
     line
 }
