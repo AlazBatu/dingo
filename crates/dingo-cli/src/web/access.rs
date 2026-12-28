@@ -226,27 +226,72 @@ pub(super) fn open_in_browser(data_dir: &Path, link: &str) -> std::io::Result<()
         )
         .as_bytes(),
     )?;
-    open_with_system(page.as_os_str());
+    let _ = open_page(&page);
     Ok(())
 }
 
-/// Best-effort open of `target` with the system default application (detached).
-fn open_with_system(target: &std::ffi::OsStr) {
-    let mut command = if cfg!(target_os = "macos") {
-        Command::new("open")
-    } else if cfg!(windows) {
-        let mut command = Command::new("cmd");
-        command.args(["/C", "start", ""]);
+/// Opens an HTML file in the user's default browser and does not wait for it. On Windows and Linux
+/// that is the program for HTML files, which is the browser unless somebody changed it. No shell
+/// reads the path, and it is absolute, so it cannot be taken for an option.
+pub(super) fn open_page(file: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let wide = |text: &std::ffi::OsStr| text.encode_wide().chain([0]).collect::<Vec<u16>>();
+        let (verb, file) = (wide("open".as_ref()), wide(file.as_os_str()));
+        // SAFETY: both texts end with a zero and live until the call is over.
+        let answer = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                verb.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        // Up to 32 is an error, by its documentation.
+        if answer as usize <= 32 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let mut command = if cfg!(target_os = "macos") {
+            let mut command = Command::new("open");
+            if let Some(browser) = default_browser() {
+                command.arg("-a").arg(browser);
+            }
+            command
+        } else {
+            Command::new("xdg-open")
+        };
         command
-    } else {
-        Command::new("xdg-open")
-    };
-    let _ = command
-        .arg(target)
+            .arg(file)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map(drop)
+    }
+}
+
+/// The app for web addresses. A Mac can have another one for HTML files, such as an editor.
+#[cfg(not(windows))]
+fn default_browser() -> Option<String> {
+    const ASK: &str = "ObjC.import('AppKit'); $.NSWorkspace.sharedWorkspace\
+        .URLForApplicationToOpenURL($.NSURL.URLWithString('https://example.com')).path.js";
+    let answer = Command::new("/usr/bin/osascript")
+        .args(["-l", "JavaScript", "-e", ASK])
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn();
+        .output()
+        .ok()?;
+    let app = String::from_utf8(answer.stdout).ok()?.trim().to_owned();
+    app.starts_with('/').then_some(app)
 }
 
 pub(super) fn forget_browser_link(data_dir: &Path) {
