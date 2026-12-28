@@ -623,6 +623,7 @@ pub fn spawn_command(
     crate::sandbox::global_sandbox()
         .private
         .check_command(&cmd)?;
+    crate::private_run::check_program(&cmd)?;
     #[cfg(windows)]
     if let Some(wrapped) = windows_prepare_batch_command(&cmd)? {
         cmd = wrapped;

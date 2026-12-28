@@ -809,6 +809,7 @@ pub fn execute_goal_direct_cancellable(
     parent_run_id: Option<String>,
     cancel_flag: Option<Arc<AtomicBool>>,
 ) -> Result<GoalResult, String> {
+    crate::private_run::check_side_job(data_dir, project_root, "A goal")?;
     let config =
         ProjectConfig::load_for_new_run(project_root, data_dir).map_err(|e| e.to_string())?;
     validate_goal_start(

@@ -135,9 +135,13 @@ exit /b 0
     )
 }
 
+pub(crate) fn shim_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("shims")
+}
+
 /// Creates (or refreshes) the shim directory under `data_dir` and returns its path.
 pub fn ensure_shim_dir(data_dir: &Path) -> io::Result<PathBuf> {
-    let dir = data_dir.join("shims");
+    let dir = shim_dir(data_dir);
     std::fs::create_dir_all(&dir)?;
     write_if_changed(
         &dir.join(SHIM_MARKER),

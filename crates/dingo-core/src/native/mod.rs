@@ -296,6 +296,7 @@ impl CliAdapter for NativeAgent {
         resume_session_id: Option<&str>,
         on_event: &mut dyn FnMut(AgentEvent),
     ) -> Result<(), AdapterError> {
+        crate::private_run::check_agent(self.kind(), &request.working_dir)?;
         if is_run_cancelled() {
             return Err(AdapterError::Cancelled);
         }

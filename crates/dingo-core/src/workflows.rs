@@ -2214,6 +2214,8 @@ pub fn execute_workflow_direct_cancellable(
     parent_run_id: Option<String>,
     cancel_flag: Option<Arc<AtomicBool>>,
 ) -> Result<WorkflowRunResult, WorkflowError> {
+    crate::private_run::check_side_job(data_dir, project_root, "A workflow")
+        .map_err(WorkflowError::ExecutionFailed)?;
     let spec = load_workflow(project_root, workflow_name)
         .ok_or_else(|| WorkflowError::NotFound(workflow_name.to_owned()))?;
     let config = ProjectConfig::load_for_new_run(project_root, data_dir)
@@ -2799,6 +2801,8 @@ pub fn execute_retry_workflow_step_direct(
     } else {
         ctx.project_root = project_root.to_path_buf();
     }
+    crate::private_run::check_side_job(data_dir, &ctx.project_root, "A workflow")
+        .map_err(WorkflowError::ExecutionFailed)?;
     let spec = load_workflow(&ctx.project_root, &ctx.workflow_name)
         .ok_or_else(|| WorkflowError::NotFound(ctx.workflow_name.clone()))?;
     let config = ProjectConfig::load_for_new_run(&ctx.project_root, data_dir)
