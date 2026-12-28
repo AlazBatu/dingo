@@ -51,10 +51,7 @@ pub(crate) fn turn(
 ) -> Result<Vec<u8>, Refusal> {
     let mut parts = package::read(bytes)?;
     if turn.masking() {
-        if let Some(refusal) = parts.iter().find_map(|part| package::refuses(&part.name)) {
-            return Err(refusal);
-        }
-        drop_parts(&mut parts, notes)?;
+        refuse_and_drop(&mut parts, notes)?;
     }
     let changed = Book::read(turn, &parts, path, rules)?.turn(turn, notes)?;
     for (index, text) in changed {
@@ -70,6 +67,49 @@ pub(crate) fn turn(
         }
     }
     package::write(&parts)
+}
+
+fn refuse_and_drop(parts: &mut Vec<Part>, notes: &mut Notes) -> Result<(), Refusal> {
+    if let Some(refusal) = parts.iter().find_map(|part| package::refuses(&part.name)) {
+        return Err(refusal);
+    }
+    drop_parts(parts, notes)
+}
+
+/// The cells of one sheet, each with its row from 1 and its column from 0.
+pub(crate) struct SheetCells {
+    pub name: String,
+    pub cells: Vec<(u32, u32, String)>,
+}
+
+/// Why a workbook is refused only as long as the rules say what they say now.
+pub(crate) struct ForNow(pub Refusal);
+
+/// The cells of every sheet of a real workbook. Fails when masking would refuse the workbook
+/// whatever the rules say. `turn` hides what `rules` hide, and nothing is written.
+pub(crate) fn tables(
+    turn: &mut dyn Turn,
+    bytes: &[u8],
+    path: &str,
+    rules: &Rules,
+) -> Result<(Vec<SheetCells>, Option<ForNow>), Refusal> {
+    let mut parts = package::read(bytes)?;
+    refuse_and_drop(&mut parts, &mut Notes::default())?;
+    let book = Book::read(turn, &parts, path, rules)?;
+    let mut tables = Vec::new();
+    for sheet in &book.sheets {
+        let xml = find(&parts, &sheet.part).and_then(|index| book.xml.get(&index));
+        let cells = xml.map(|xml| sheet::texts(xml, &book.strings));
+        tables.push(SheetCells {
+            name: sheet.name.clone(),
+            cells: cells.transpose()?.unwrap_or_default(),
+        });
+    }
+    match book.turn(turn, &mut Notes::default()) {
+        Ok(_) => Ok((tables, None)),
+        Err(why) if why == data::hidden_number() => Ok((tables, Some(ForNow(why)))),
+        Err(why) => Err(why),
+    }
 }
 
 /// Shows `turn` every text of a workbook and changes nothing.

@@ -230,6 +230,21 @@ pub fn headers(
     Ok(headers)
 }
 
+/// The text of every cell with its row and column. A cell with True, False or an error in it is left
+/// out, because masking never changes one.
+pub fn texts(xml: &Xml<'_>, strings: &Strings) -> Result<Vec<(u32, u32, String)>, Refusal> {
+    let mut texts = Vec::new();
+    for cell in cells(xml)? {
+        if matches!(xml.attr(cell.open, "t")?.as_deref(), Some("b" | "e")) {
+            continue;
+        }
+        if let Some(text) = cell_text(xml, strings, &cell)? {
+            texts.push((cell.row, cell.column, text));
+        }
+    }
+    Ok(texts)
+}
+
 fn cell_text(xml: &Xml<'_>, strings: &Strings, cell: &CellAt) -> Result<Option<String>, Refusal> {
     Ok(match (child(xml, cell, "v"), child(xml, cell, "is")) {
         (_, Some(inline)) => Some(Runs::below(xml, inline)?.text),

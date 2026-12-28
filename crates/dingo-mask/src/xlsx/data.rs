@@ -233,7 +233,7 @@ fn item(
     Ok(())
 }
 
-fn hidden_number() -> Refusal {
+pub(super) fn hidden_number() -> Refusal {
     Refusal::new(
         "a pivot table in it keeps numbers or dates of a column that is hidden; give the column \
          the rule keep or multiply, or remove the pivot table",
