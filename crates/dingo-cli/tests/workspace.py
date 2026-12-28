@@ -2518,17 +2518,28 @@ def check_prompt_history(page):
     page.reload()
     expect(get("#welcome-view")).to_be_visible()
     inp = get("#main-input")
+
+    def start(route):
+        if route.request.method != "POST":
+            return route.fallback()
+        runs.append(session("Fresh", "first recalled prompt"))
+        route.fulfill(json=dict(ok=True, run_id="fresh"))
+
+    page.route(re.compile(r"/api/runs$"), start)
     inp.fill("first recalled prompt")
     inp.press("Enter")
     expect(inp).to_have_value("")
-    assert page.evaluate("JSON.parse(localStorage.getItem('dingo_prompt_history'))") == [
-        "first recalled prompt"
-    ]
+    # It is on the disk as soon as Dingo has named the session and says that it is not private.
+    page.wait_for_function("""() => localStorage.getItem('dingo_prompt_history') === '["first recalled prompt"]'""")
     inp.fill("unsent draft")
     inp.press("ArrowUp")
     expect(inp).to_have_value("first recalled prompt")
     inp.press("ArrowDown")
     expect(inp).to_have_value("unsent draft")
+    page.unroute(re.compile(r"/api/runs$"))
+    runs.clear()
+    page.reload()
+    expect(get("#welcome-view")).to_be_visible()
 
 
 def check_modal_dirty_guard(page):
@@ -7450,6 +7461,195 @@ def test_sent_message_when_the_answer_fails():
         expect(page.bubble("Use tabs")).to_have_count(0)
         browser.close()
     runs[:] = saved
+    forget_requests()
+    assert not problems, problems
+
+
+def test_private_words_stay_off_the_disk():
+    """What somebody writes for a private session is never kept by the browser, and other messages are."""
+    saved, saved_file, problems = [dict(r) for r in runs], dict(open_files["notes.md"]), []
+    refusal = "Your text was not sent, and Dingo did not store it. Masking failed."
+    with sync_playwright() as p:
+        browser = launch(p)
+
+        def chat(status, private):
+            runs[:] = [dict(r) for r in saved]
+            runs[1]["status"] = status
+            if private:
+                runs[1].update(private=True, names_hidden=None)
+            page = browser.new_page(viewport={"width": 1360, "height": 860}, reduced_motion="reduce")
+            page.set_default_timeout(4000)
+            keep_errors(page, problems)
+            page.held = []
+
+            def handler(route):
+                path = route.request.url.split("?")[0]
+                if route.request.method == "POST" and path.endswith(("/follow", "/steer", "/api/runs")):
+                    return page.held.append(route)
+                respond(route)
+
+            page.route("**/*", handler)
+            # Every value that the page ever writes, also one that it takes back at once.
+            page.add_init_script("""window.written = [];
+                const set = Storage.prototype.setItem;
+                Storage.prototype.setItem = function (k, v) { window.written.push(k + '=' + v); return set.call(this, k, v); };""")
+            page.goto(PRIVATE_LINK)
+            expect(page.locator("#run-files button")).to_have_count(2)
+            page.bubble = lambda text: page.locator("#timeline .msg-user", has_text=text)
+            return page
+
+        def send(page, text, box="#main-input"):
+            page.fill(box, text)
+            page.press(box, "Enter")
+            page.wait_for_timeout(150)
+
+        def refuse(page):
+            page.held.pop().fulfill(status=500, json=dict(error=refusal, not_sent=True))
+            page.wait_for_timeout(250)
+
+        def done(page):
+            for route in page.held:
+                route.abort()
+            page.close()
+
+        def on_disk(page, word):
+            return page.evaluate("""word => window.written.concat(Object.entries(localStorage).flat(), Object.entries(sessionStorage).flat())
+                .filter(text => text.includes(word))""", word)
+
+        # Waiting for a busy agent, on its way, and taken: each has its own place in the store.
+        page = chat("verifying", True)
+        send(page, "Ask Mira Example first")
+        expect(page.bubble("Mira Example")).to_contain_text("Waits until")
+        assert on_disk(page, "Mira") == []
+        runs[1]["status"] = "completed"
+        refresh(page)
+        page.wait_for_timeout(250)
+        assert len(page.held) == 1 and on_disk(page, "Mira") == []
+        page.held.pop().fulfill(json=dict(ok=True))
+        page.wait_for_timeout(250)
+        expect(page.bubble("Mira Example")).to_have_count(1)
+        assert on_disk(page, "Mira") == []
+        # It comes back with the arrow key, but not in another session, whose agent would get the name.
+        page.press("#main-input", "ArrowUp")
+        expect(page.locator("#main-input")).to_have_value("Ask Mira Example first")
+        page.fill("#main-input", "")
+        page.click('.run-row[data-run-id="orion"]')
+        page.press("#main-input", "ArrowUp")
+        expect(page.locator("#main-input")).to_have_value("")
+        done(page)
+
+        # The same words for an ordinary session outlive a reload.
+        page = chat("verifying", False)
+        send(page, "Ask Mira Example first")
+        assert any(text.startswith("dingo_prompt_history=") for text in on_disk(page, "Mira"))
+        page.reload()
+        expect(page.bubble("Mira Example")).to_contain_text("Waits until")
+        # When the session turns out to be private, what an older page kept for it goes.
+        runs[1]["private"] = True
+        page.evaluate("localStorage.removeItem('dingo_prompt_history')")
+        refresh(page)
+        page.wait_for_timeout(250)
+        assert page.evaluate("JSON.stringify(localStorage).includes('Mira')") is False
+        expect(page.bubble("Mira Example")).to_have_count(1)
+        done(page)
+
+        # A session that is not in the list may be an ordinary one, so its messages stay.
+        page = chat("verifying", False)
+        page.evaluate("""() => localStorage.setItem('dingo.composer.queue.v1', JSON.stringify(
+            { older: [{ id: 'm1', text: 'Kept for later', status: 'queued', created_at: 1 }] }))""")
+        page.reload()
+        expect(page.locator("#run-files button")).to_have_count(2)
+        send(page, "Something new")
+        kept = page.evaluate("JSON.parse(localStorage.getItem('dingo.composer.queue.v1'))")
+        assert kept["older"][0]["text"] == "Kept for later" and len(kept["zephyr"]) == 1, kept
+        done(page)
+
+        # Nobody knows of the first message whether its session is private until Dingo has named it.
+        for private in (True, False):
+            page = chat("completed", False)
+            page.click("#new-session-btn")
+            expect(page.locator("#welcome-view")).to_be_visible()
+            send(page, "Start with Mira Example")
+            assert len(page.held) == 1 and on_disk(page, "Mira") == []
+            runs.insert(0, dict(session("Fresh", "Start with Mira Example", "running"), private=private))
+            page.held.pop().fulfill(json=dict(ok=True, run_id="fresh"))
+            page.wait_for_timeout(500)
+            assert bool(on_disk(page, "Mira")) is not private, on_disk(page, "Mira")
+            page.press("#main-input", "ArrowUp")
+            expect(page.locator("#main-input")).to_have_value("Start with Mira Example")
+            done(page)
+
+        # A refused first message is back in its box.
+        page = chat("completed", False)
+        page.click("#new-session-btn")
+        send(page, "Start with Mira Example")
+        refuse(page)
+        expect(page.locator("#main-input")).to_have_value("Start with Mira Example")
+        assert on_disk(page, "Mira") == []
+        done(page)
+
+        # Refused words did not arrive: they are back in the box, and nothing says that they may have.
+        for status in ("completed", "running"):
+            page = chat(status, True)
+            send(page, "Ask Mira Example")
+            refuse(page)
+            expect(page.locator("#main-input")).to_have_value("Ask Mira Example")
+            expect(page.bubble("Mira Example")).to_have_count(0)
+            expect(page.locator("body")).to_contain_text(refusal)
+            expect(page.locator("body")).not_to_contain_text("may not have arrived")
+            done(page)
+
+        # Somebody writes on meanwhile: both texts stay, and the refused one holds nothing up.
+        page = chat("completed", True)
+        send(page, "Ask Mira Example")
+        page.fill("#main-input", "And then")
+        refuse(page)
+        expect(page.locator("#main-input")).to_have_value("And then")
+        refused = page.bubble("Mira Example")
+        expect(refused.locator(".msg-wait")).to_have_text("Not sent")
+        page.press("#main-input", "Enter")
+        page.wait_for_timeout(200)
+        assert [r.request.post_data_json["prompt"] for r in page.held] == ["And then"]
+        refused.get_by_role("button", name="Edit").click()
+        expect(page.locator("#main-input")).to_have_value("Ask Mira Example")
+        expect(page.bubble("Mira Example")).to_have_count(0)
+        assert on_disk(page, "Mira") == []
+        done(page)
+
+        # A file is edited with the real names. The page shows what Dingo made of it, or keeps the text.
+        page = chat("completed", True)
+        answers = [dict(status=400, json=dict(error="The file was not changed. Masking failed.")),
+                   dict(json=dict(ok=True, version="v2", text="Mira Example calls", note="Saved for the agent. The file in your own folder stays as it was."))]
+        edits = []
+
+        def save(route):
+            if route.request.method != "POST":
+                return route.fallback()
+            edits.append(route.request.post_data_json)
+            route.fulfill(**answers.pop(0))
+
+        page.route(re.compile(r"/runs/zephyr/file\?"), save)
+        open_files["notes.md"]["text"] = "Mira Example"
+        if not page.locator("#files-view").is_visible():
+            page.locator("#run-files button").first.click()
+            page.get_by_label("All files").click()
+        view = page.locator("#files-view")
+        view.locator(".file-row", has_text="notes.md").click()
+        view.get_by_role("button", name="Edit").click()
+        box = view.get_by_label("Text of notes.md")
+        expect(box).to_have_value("Mira Example")
+        box.fill("Mira  Example calls")
+        view.get_by_role("button", name="Save").click()
+        expect(page.locator("body")).to_contain_text("The file was not changed. Masking failed.")
+        expect(box).to_have_value("Mira  Example calls")
+        view.get_by_role("button", name="Save").click()
+        expect(view.locator(".file-page")).to_have_text("Mira Example calls")
+        expect(page.locator("body")).to_contain_text("The file in your own folder stays as it was.")
+        assert edits == [dict(text="Mira  Example calls", version="v1")] * 2, edits
+        assert on_disk(page, "Mira") == []
+        browser.close()
+    runs[:] = saved
+    open_files["notes.md"] = saved_file
     forget_requests()
     assert not problems, problems
 

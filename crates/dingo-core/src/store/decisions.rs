@@ -12,6 +12,7 @@
 //! the daemon has put it in the run's inbox, so a restart loses neither question nor answer.
 use super::*;
 use crate::features::{Features, ASSUMPTIONS, FILES, QUESTIONS};
+use crate::private_chat::accept_all;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -639,16 +640,18 @@ impl SqliteStore {
     }
 
     /// Records what the user said. The agent hears about it only when that changes its course.
+    /// In a private session it gives [`Accepted::left`].
     pub fn reply_decision(
         &self,
         id: i64,
         reply: &DecisionReply,
         now: i64,
-    ) -> Result<(), StoreError> {
+    ) -> Result<Option<u64>, StoreError> {
         let found = self
             .decision_rows("id=CAST(?1 AS INTEGER)", &id.to_string())?
             .pop()
             .ok_or_else(|| invalid("This decision no longer exists"))?;
+        let (reply, left) = &self.accept_reply(&found.run_id, reply)?;
         let (status, message) = match reply {
             DecisionReply::Forget => {
                 // An answer still on its way to an agent has to arrive first.
@@ -657,7 +660,7 @@ impl SqliteStore {
                     [id],
                 )?;
                 return if changed == 1 {
-                    Ok(())
+                    Ok(None)
                 } else {
                     Err(invalid("This decision is still in use"))
                 };
@@ -688,7 +691,44 @@ impl SqliteStore {
         if changed != 1 {
             return Err(invalid("This was already settled"));
         }
-        Ok(())
+        Ok(*left)
+    }
+
+    /// The reply with only what may be stored and sent. The options are names that the agent has
+    /// given, and one that it has not given is refused later.
+    fn accept_reply(
+        &self,
+        run_id: &str,
+        reply: &DecisionReply,
+    ) -> Result<(DecisionReply, Option<u64>), StoreError> {
+        let run = self.get_run(run_id)?;
+        let (
+            DecisionReply::Answer {
+                options,
+                note,
+                parts,
+            },
+            Some(data_dir),
+            Some(run),
+        ) = (reply, self.data_dir(), run)
+        else {
+            return Ok((reply.clone(), None));
+        };
+        let typed: Vec<UserText> = std::iter::once(note)
+            .chain(parts.values())
+            .map(|text| text.as_str().into())
+            .collect();
+        let typed: Vec<&UserText> = typed.iter().collect();
+        let mut said = accept_all(data_dir, &run.project_root, &typed)?.into_iter();
+        let left = said.as_slice().iter().filter_map(Accepted::left);
+        let left = left.reduce(|all, one| all + one);
+        let mut next = || said.next().map(Accepted::into_text).unwrap_or_default();
+        let accepted = DecisionReply::Answer {
+            options: options.clone(),
+            note: next(),
+            parts: parts.keys().map(|id| (id.clone(), next())).collect(),
+        };
+        Ok((accepted, left))
     }
 
     fn answer_message(

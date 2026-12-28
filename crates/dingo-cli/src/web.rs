@@ -36,7 +36,7 @@ use dingo_core::diff_review::{
     DiffReviewState, ReviewDecision,
 };
 use dingo_core::engine::RunStatus;
-use dingo_core::inbox::{enqueue_message, load_inbox, pending_lane_counts, DeliveryLane};
+use dingo_core::inbox::{enqueue_from_user, load_inbox, pending_lane_counts};
 use dingo_core::maintenance::{
     compute_maintenance_status, load_approved_maintenance_config, load_maintenance_config,
     load_maintenance_history, maintenance_config_path, record_maintenance_result,
@@ -49,6 +49,8 @@ use dingo_core::mcp::{
 use dingo_core::model_catalog::{self, ModelInfo};
 use dingo_core::perf_score::build_perf_report;
 use dingo_core::permissions::{ApprovalRequest, PermissionMode};
+use dingo_core::private_chat::{self, UserText};
+use dingo_core::private_view::{is_private, View};
 use dingo_core::providers::{Facts, Provider, SignIn};
 use dingo_core::retrospective::{
     format_retrospective_memory, generate_retrospective, RetrospectiveProposal,
@@ -65,7 +67,9 @@ use dingo_core::skills::{
     discover_skills, format_prioritized_skills_prompt, load_project_skill_preferences,
     resolve_skill_groups, save_project_skill_preferences, skill_scope, SkillPreferences,
 };
-use dingo_core::store::{MemoryEntry, MemoryKind, RunRecord, RuntimeRequestStatus, SqliteStore};
+use dingo_core::store::{
+    MemoryEntry, MemoryKind, RunRecord, RuntimeRequestStatus, SqliteStore, StoredEvent,
+};
 #[cfg(test)]
 use dingo_core::transport::LocalListener;
 use dingo_core::transport::LocalStream;
@@ -560,6 +564,10 @@ fn handle_connection(
             let (status, body) = api_merge_run(data_dir, &run_id, &request.body);
             respond_json(&mut stream, status, &body);
         }
+        ("POST", Route::BringResults(run_id)) => {
+            let (status, body) = api_bring_results(data_dir, &run_id);
+            respond_json(&mut stream, status, &body);
+        }
         ("POST", Route::Compact(run_id)) => {
             let (status, body) = api_compact_run(data_dir, &run_id);
             respond_json(&mut stream, status, &body);
@@ -626,7 +634,9 @@ fn handle_connection(
         }
         ("GET", Route::RunFiles(id)) => {
             let listed = session_files_store(data_dir, &id)
-                .and_then(|(store, run)| crate::preview::list(&store, &run));
+                .and_then(|(store, run)| Ok((crate::preview::list(&store, &run)?, run)))
+                .map(|(files, run)| View::of(data_dir, &run.project_root).all(files))
+                .map(|files| files.on_screen());
             respond_result(&mut stream, listed);
         }
         ("GET" | "POST", Route::RunFile(id)) => {
@@ -878,7 +888,7 @@ fn handle_connection(
             respond_json(&mut stream, 200, &api_list_keys());
         }
         ("GET", Route::Files) => {
-            respond_json(&mut stream, 200, &api_list_files(&request.query));
+            respond_json(&mut stream, 200, &api_list_files(data_dir, &request.query));
         }
         ("POST", Route::Reload) => {
             if access.host.can_restart() {
@@ -1373,6 +1383,7 @@ enum Route {
     Cancel(String),
     Merge(String),
     Compact(String),
+    BringResults(String),
     Rewind(String),
     ChangedFiles(String),
     TakeBack(String),
@@ -1632,6 +1643,9 @@ static ROUTES: &[(&str, RouteBuilder)] = &[
     ("/api/runs/:id/merge", |p| {
         Some(Route::Merge(p[0].to_owned()))
     }),
+    ("/api/runs/:id/results", |p| {
+        Some(Route::BringResults(p[0].to_owned()))
+    }),
     ("/api/runs/:id/compact", |p| {
         Some(Route::Compact(p[0].to_owned()))
     }),
@@ -1783,8 +1797,13 @@ fn current_cwd() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
+/// `not_sent` tells the page that Dingo refused the text of the user, so that it did not arrive.
 fn json_error(message: &str) -> String {
-    serde_json::json!({ "error": message }).to_string()
+    match message.find(private_chat::NOT_SENT) {
+        Some(at) => serde_json::json!({ "error": &message[at..], "not_sent": true }),
+        None => serde_json::json!({ "error": message }),
+    }
+    .to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -2016,20 +2035,23 @@ fn count_active_runs(data_dir: &Path) -> usize {
         .count()
 }
 
+/// A request of an agent, with the session it comes from.
+fn with_owner(data_dir: &Path, run_id: &str, mut item: serde_json::Value) -> serde_json::Value {
+    let Ok(run) = resolve_run(data_dir, run_id) else {
+        return item;
+    };
+    item["owner"] = serde_json::json!({
+        "name": run.display_name(), "project_root": run.project_root,
+        "role": run.role_name, "provider": run.provider.name()
+    });
+    View::of(data_dir, &run.project_root).all(item).on_screen()
+}
+
 fn api_status(data_dir: &Path, host: WebHost) -> String {
     let (daemon_running, pending_approvals, active_mode) = fetch_pending_approvals(data_dir);
     let pending_approvals: Vec<_> = pending_approvals
         .into_iter()
-        .map(|req| {
-            let mut item = serde_json::json!(req);
-            if let Ok(run) = resolve_run(data_dir, &req.run_id) {
-                item["owner"] = serde_json::json!({
-                    "name": run.display_name(), "project_root": run.project_root,
-                    "role": run.role_name, "provider": run.provider.name()
-                });
-            }
-            item
-        })
+        .map(|req| with_owner(data_dir, &req.run_id, serde_json::json!(req)))
         .collect();
     let expired_approvals: Vec<_> = crate::open_store(data_dir)
         .and_then(|store| {
@@ -2042,16 +2064,7 @@ fn api_status(data_dir: &Path, host: WebHost) -> String {
                 .into_iter()
                 .filter(|req| req.status == RuntimeRequestStatus::Expired)
                 .take(50)
-                .map(|req| {
-                    let mut item = serde_json::json!(req);
-                    if let Ok(run) = resolve_run(data_dir, &req.run_id) {
-                        item["owner"] = serde_json::json!({
-                            "name": run.display_name(), "project_root": run.project_root,
-                            "role": run.role_name, "provider": run.provider.name()
-                        });
-                    }
-                    item
-                })
+                .map(|req| with_owner(data_dir, &req.run_id, serde_json::json!(req)))
                 .collect()
         })
         .unwrap_or_default();
@@ -2761,6 +2774,17 @@ fn windows_login_args(command: &str) -> Vec<&str> {
     args
 }
 
+/// A run for the page. A private one has its real names, or says why not.
+fn shown_run_json(data_dir: &Path, run: &RunRecord) -> serde_json::Value {
+    let view = View::of(data_dir, &run.project_root);
+    let mut json = view.all(run_json(run)).on_screen();
+    if view.is_private() {
+        json["private"] = serde_json::json!(true);
+        json["names_hidden"] = serde_json::json!(view.names_are_hidden());
+    }
+    json
+}
+
 fn run_json(run: &RunRecord) -> serde_json::Value {
     let context = run.context_used.map(|used| {
         let model = run.routing.as_ref().and_then(|r| r.model.as_deref());
@@ -2831,7 +2855,7 @@ fn api_runs(data_dir: &Path, query: &str) -> String {
         Ok(runs) => {
             let seats = store.workflow_seats().unwrap_or_default();
             let with_seat = |run: &RunRecord| {
-                let mut json = run_json(run);
+                let mut json = shown_run_json(data_dir, run);
                 json["workflow"] = serde_json::json!(seats.get(&run.id));
                 json
             };
@@ -2892,6 +2916,43 @@ fn resolve_run(data_dir: &Path, run_id: &str) -> Result<RunRecord, String> {
         .ok_or_else(|| format!("run '{run_id}' not found"))
 }
 
+fn is_working(run: &RunRecord) -> bool {
+    matches!(
+        run.status,
+        RunStatus::Queued | RunStatus::Running | RunStatus::Verifying | RunStatus::Reviewing
+    )
+}
+
+/// One page of the `events` of a private run, which are all of them: a pseudonym can begin in the
+/// event before the page. `run` was read before them, so that nothing is held back at its end.
+fn private_events(
+    view: &View,
+    run: &RunRecord,
+    events: Vec<StoredEvent>,
+    after: Option<i64>,
+    before: Option<i64>,
+    limit: usize,
+) -> serde_json::Value {
+    let of_page = |seq: i64| match (before, after) {
+        (Some(before), _) => seq < before,
+        (None, Some(after)) => seq > after,
+        (None, None) => true,
+    };
+    let seqs = events.iter().map(|event| event.seq);
+    let mut page: Vec<i64> = seqs.filter(|seq| of_page(*seq)).collect();
+    let truncated = page.len() > limit;
+    if before.is_none() && after.is_some() {
+        page.truncate(limit);
+    } else {
+        page.drain(..page.len().saturating_sub(limit));
+    }
+    let (first, last) = (page.first().copied(), page.last().copied());
+    let shown = view.events(events, is_working(run), |event| {
+        Some(event.seq) >= first && first.is_some() && Some(event.seq) <= last
+    });
+    serde_json::json!({ "run_id": run.id, "events": shown, "truncated": truncated })
+}
+
 fn api_events(
     data_dir: &Path,
     run_id: &str,
@@ -2907,6 +2968,14 @@ fn api_events(
         Ok(store) => store,
         Err(err) => return json_error(&err),
     };
+
+    let view = View::of(data_dir, &run.project_root);
+    if view.is_private() {
+        return match store.list_events(&run.id) {
+            Ok(events) => private_events(&view, &run, events, after, before, limit).to_string(),
+            Err(err) => json_error(&err.to_string()),
+        };
+    }
 
     // `before` pages backwards: fetch one extra row so `truncated` tells the client that
     // even older events exist beyond the oldest row in this page.
@@ -2947,10 +3016,10 @@ fn api_events(
 }
 
 fn map_inbox_io_err(err: std::io::Error) -> (u16, String) {
-    let status = if err.kind() == std::io::ErrorKind::InvalidInput {
-        400
-    } else {
-        500
+    let status = match err.kind() {
+        std::io::ErrorKind::InvalidInput => 400,
+        std::io::ErrorKind::NotFound => 404,
+        _ => 500,
     };
     (status, json_error(&err.to_string()))
 }
@@ -2966,6 +3035,11 @@ fn api_inbox(data_dir: &Path, run_id: &str) -> (u16, String) {
     };
     let mut messages = state.messages;
     messages.sort_by_key(|message| message.enqueued_seq);
+    if let Ok(run) = resolve_run(data_dir, run_id) {
+        messages = View::of(data_dir, &run.project_root)
+            .all(messages)
+            .on_screen();
+    }
     (
         200,
         serde_json::json!({
@@ -3017,16 +3091,16 @@ fn api_steer(data_dir: &Path, run_id: &str, body: &str) -> (u16, String) {
             return (200, r#"{"ok":true,"working":false}"#.to_owned());
         }
     }
-    let message = match enqueue_message(
+    let text = UserText::from(text);
+    let (message, left) = match enqueue_from_user(
         data_dir,
         run_id,
         &message_id,
-        DeliveryLane::Steer,
         &text,
         wake_on_restart,
         now_ms(),
     ) {
-        Ok(message) => message,
+        Ok(accepted) => accepted,
         Err(err) => return map_inbox_io_err(err),
     };
     let (steer_count, queue_count) = match pending_lane_counts(data_dir, run_id) {
@@ -3038,6 +3112,7 @@ fn api_steer(data_dir: &Path, run_id: &str, body: &str) -> (u16, String) {
         serde_json::json!({
             "ok": true,
             "message": message,
+            "left": left,
             "steer_count": steer_count,
             "queue_count": queue_count,
         })
@@ -3127,6 +3202,25 @@ fn api_diff(data_dir: &Path, run_id: &str, summary: bool) -> String {
     body.unwrap_or_else(|error| error)
 }
 
+/// Tries again to bring the results of the last turn of a private session back.
+fn api_bring_results(data_dir: &Path, run_id: &str) -> (u16, String) {
+    let run = match resolve_run(data_dir, run_id) {
+        Ok(run) => run,
+        Err(err) => return (404, json_error(&err)),
+    };
+    let store = match crate::open_store(data_dir) {
+        Ok(store) => store,
+        Err(err) => return (500, json_error(&err)),
+    };
+    match private_chat::bring_results_again(&store, data_dir, &run.id) {
+        Ok(said) => (
+            200,
+            serde_json::json!({ "ok": true, "message": said }).to_string(),
+        ),
+        Err(why) => (409, json_error(&why)),
+    }
+}
+
 fn api_details(data_dir: &Path, run_id: &str) -> String {
     let run = match resolve_run(data_dir, run_id) {
         Ok(run) => run,
@@ -3148,13 +3242,21 @@ fn api_details(data_dir: &Path, run_id: &str) -> String {
         Ok(items) => items,
         Err(err) => return json_error(&err.to_string()),
     };
-    serde_json::json!({
+    let view = View::of(data_dir, &run.project_root);
+    let details = view.all(serde_json::json!({
         "run_id": run.id,
         "verifications": verifications,
         "todos": todos,
         "checkpoints": checkpoints,
-    })
-    .to_string()
+    }));
+    let mut details = details.on_screen();
+    if view.is_private() {
+        match view.turns(&run) {
+            Ok(turns) => details["results"] = serde_json::json!(turns),
+            Err(why) => details["results_error"] = serde_json::json!(why),
+        }
+    }
+    details.to_string()
 }
 
 fn is_safe_attachment_segment(seg: &str) -> bool {
@@ -3362,7 +3464,7 @@ fn walk_plain_files(
     }
 }
 
-fn api_list_files(query: &str) -> String {
+fn api_list_files(data_dir: &Path, query: &str) -> String {
     let project_root = query_param(query, "project_root")
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from)
@@ -3391,6 +3493,7 @@ fn api_list_files(query: &str) -> String {
             plain
         }
     };
+    let files = View::of(data_dir, &project_root).all(files);
     serde_json::json!({ "files": files }).to_string()
 }
 
@@ -4015,7 +4118,7 @@ fn api_start_run(data_dir: &Path, body: &str) -> (u16, String) {
             .map(str::to_owned),
         trigger,
         project_root,
-        prompt,
+        prompt: prompt.into(),
         provider,
         watchdog,
         no_review,
@@ -4030,17 +4133,27 @@ fn api_start_run(data_dir: &Path, body: &str) -> (u16, String) {
 
     match daemon_call(data_dir, req, Duration::from_secs(10)) {
         Ok(msgs) => {
+            let left = left_of(&msgs);
             let run_id = msgs.into_iter().find_map(|m| match m {
                 ServerMessage::Started { run_id } => Some(run_id),
                 _ => None,
             });
             (
                 201,
-                serde_json::json!({ "ok": true, "run_id": run_id }).to_string(),
+                serde_json::json!({ "ok": true, "run_id": run_id, "left": left }).to_string(),
             )
         }
         Err(err) => (500, json_error(&err)),
     }
+}
+
+/// At how many places the text of the user can still show a name, when a private session has
+/// accepted it.
+fn left_of(answers: &[ServerMessage]) -> Option<u64> {
+    answers.iter().find_map(|answer| match answer {
+        ServerMessage::TextAccepted { left } => Some(*left),
+        _ => None,
+    })
 }
 
 fn api_follow_run(data_dir: &Path, run_id: &str, body: &str) -> (u16, String) {
@@ -4072,21 +4185,21 @@ fn api_follow_run(data_dir: &Path, run_id: &str, body: &str) -> (u16, String) {
             ClientRequest::FollowOnce {
                 run_id: run.id.clone(),
                 message_id: id.clone(),
-                prompt,
+                prompt: prompt.into(),
                 no_review,
             }
         }
         Some(_) => return (400, json_error("Invalid message_id")),
         None => ClientRequest::Follow {
             run_id: run.id.clone(),
-            prompt,
+            prompt: prompt.into(),
             no_review,
         },
     };
     match daemon_call(data_dir, req, Duration::from_secs(10)) {
-        Ok(_) => (
+        Ok(msgs) => (
             200,
-            serde_json::json!({ "ok": true, "run_id": run.id }).to_string(),
+            serde_json::json!({ "ok": true, "run_id": run.id, "left": left_of(&msgs) }).to_string(),
         ),
         Err(err) => (500, json_error(&err)),
     }
@@ -4241,6 +4354,8 @@ fn api_compact_run(data_dir: &Path, run_id: &str) -> (u16, String) {
                     _ => None,
                 })
                 .unwrap_or_else(|| "compacted".to_owned());
+            let view = View::of(data_dir, &run.project_root);
+            let summary = view.text(&summary).on_screen();
             (
                 200,
                 serde_json::json!({ "ok": true, "run_id": run.id, "summary": summary }).to_string(),
@@ -4270,9 +4385,10 @@ const TAKE_BACK_WAIT: Duration = Duration::from_secs(45);
 
 fn change_conversation(data_dir: &Path, request: ClientRequest) -> (u16, String) {
     let changed = daemon_call(data_dir, request, TAKE_BACK_WAIT).and_then(|msgs| {
+        let left = left_of(&msgs);
         msgs.into_iter()
             .find_map(|m| match m {
-                ServerMessage::ConversationChanged { marker, .. } => Some(marker),
+                ServerMessage::ConversationChanged { marker, .. } => Some((marker, left)),
                 _ => None,
             })
             .ok_or_else(|| {
@@ -4280,9 +4396,9 @@ fn change_conversation(data_dir: &Path, request: ClientRequest) -> (u16, String)
             })
     });
     match changed {
-        Ok(marker) => (
+        Ok((marker, left)) => (
             200,
-            serde_json::json!({ "ok": true, "marker": marker }).to_string(),
+            serde_json::json!({ "ok": true, "marker": marker, "left": left }).to_string(),
         ),
         Err(err) => (409, json_error(&err)),
     }
@@ -4315,10 +4431,10 @@ fn api_take_back(data_dir: &Path, run_id: &str, body: &str) -> (u16, String) {
             .as_array()
             .into_iter()
             .flatten()
-            .filter_map(|text| text.as_str().map(str::to_owned))
+            .filter_map(|text| text.as_str().map(UserText::from))
             .collect(),
         restore_files: val["restore_files"] == true,
-        prompt,
+        prompt: prompt.map(UserText::from),
         no_review: val["no_review"] == true,
     };
     change_conversation(data_dir, ClientRequest::TakeBack(ask))
@@ -4408,7 +4524,7 @@ fn api_fork_run(data_dir: &Path, run_id: &str) -> (u16, String) {
     ) {
         Ok(msgs) => {
             let new_run = msgs.into_iter().find_map(|m| match m {
-                ServerMessage::Forked { new_run, .. } => Some(run_json(&new_run)),
+                ServerMessage::Forked { new_run, .. } => Some(shown_run_json(data_dir, &new_run)),
                 _ => None,
             });
             (
@@ -4477,10 +4593,16 @@ fn api_delete_run(data_dir: &Path, run_id: &str, body: &str) -> (u16, String) {
         },
         Duration::from_secs(15),
     ) {
-        Ok(_) => (
-            200,
-            serde_json::json!({ "ok": true, "run_id": run.id }).to_string(),
-        ),
+        Ok(msgs) => {
+            let stays = msgs.into_iter().find_map(|answer| match answer {
+                ServerMessage::Deleted { run_id, stays, .. } if run_id == run.id => stays,
+                _ => None,
+            });
+            (
+                200,
+                serde_json::json!({ "ok": true, "run_id": run.id, "stays": stays }).to_string(),
+            )
+        }
         Err(err) if err.contains(workspace::FORCE_HINT) => {
             // The page names what would be lost and offers to delete it too.
             let folder = run.worktree_path.unwrap_or_default();
@@ -4829,6 +4951,10 @@ fn session_files_store(data_dir: &Path, id: &str) -> Result<(SqliteStore, RunRec
 fn run_file(data_dir: &Path, id: &str, query: &str) -> Result<(RunRecord, PathBuf), String> {
     let (store, run) = session_files_store(data_dir, id)?;
     let named = query_param(query, "path").ok_or("missing path")?;
+    // The page asks for a file of a private session by the name that the user sees.
+    let view = View::of(data_dir, &run.project_root);
+    let in_copy = view.file_in_copy(Path::new(&named));
+    let named = in_copy.map_or(named, |path| path.to_string_lossy().into_owned());
     let path = crate::preview::open_path(&store, &run, &named)?;
     Ok((run, path))
 }
@@ -4862,8 +4988,18 @@ fn api_run_file(
     edit: Option<&str>,
 ) -> Result<serde_json::Value, String> {
     let (run, path) = run_file(data_dir, id, query)?;
-    let editable = crate::preview::may_edit(&run, &path);
+    let view = View::of(data_dir, &run.project_root);
+    let folder = path.parent().unwrap_or(&path);
+    // With the real names on the screen, only the masked copy may be written.
+    let is_open =
+        !view.is_private() || view.names_are_hidden().is_none() && is_private(data_dir, folder);
+    let editable = is_open && crate::preview::may_edit(&run, &path);
     if let Some(body) = edit {
+        if let Some(why) = view.names_are_hidden() {
+            return Err(format!(
+                "The file was not changed, because Dingo cannot read the real names. {why}"
+            ));
+        }
         if !editable {
             return Err(
                 "This file is outside the session's folder. Ask the agent to change it.".into(),
@@ -4873,8 +5009,24 @@ fn api_run_file(
         let (Some(text), Some(seen)) = (edit["text"].as_str(), edit["version"].as_str()) else {
             return Err("missing text or version".into());
         };
-        let version = crate::preview::save(&path, text, seen)?;
-        return Ok(serde_json::json!({ "ok": true, "version": version }));
+        // The folder of the file decides, since an ordinary project can have a masked copy in it.
+        let accepted = UserText::from(text).accept(data_dir, folder);
+        let accepted = accepted.map_err(|why| {
+            let why = why.to_string();
+            let why = why.trim_start_matches(private_chat::NOT_SENT);
+            format!("The file was not changed.{why}")
+        })?;
+        let version = crate::preview::save(&path, accepted.text(), seen)?;
+        let mut saved = serde_json::json!({ "ok": true, "version": version });
+        if view.is_private() {
+            let left = private_chat::about_left(accepted.left());
+            let left = left.map(|left| format!(" {left}")).unwrap_or_default();
+            saved["text"] = serde_json::json!(view.text(accepted.text()));
+            saved["note"] = serde_json::json!(format!(
+                "Saved for the agent. The file in your own folder stays as it was.{left}"
+            ));
+        }
+        return Ok(saved);
     }
     let count = |name| {
         query_param(query, name)
@@ -4886,7 +5038,7 @@ fn api_run_file(
         shown["editable"] = serde_json::json!(false);
     }
     shown["path"] = serde_json::json!(path);
-    Ok(shown)
+    Ok(view.all(shown).on_screen())
 }
 
 /// What the last `days` days used, and what each skill costs: `listed` tokens in every
@@ -4942,6 +5094,8 @@ fn read_decisions(data_dir: &Path, query: &str) -> Result<Vec<serde_json::Value>
                 "name": run.display_name(), "project_root": run.project_root,
                 "role": run.role_name, "can_try_both": run.bot_id.as_deref() == Some("alpha")
             });
+            let view = View::of(data_dir, &run.project_root);
+            *row = view.all(std::mem::take(row)).on_screen();
         }
     }
     Ok(rows)
@@ -4964,7 +5118,10 @@ fn api_reply_decision(data_dir: &Path, id: i64, body: &str) -> (u16, String) {
         ClientRequest::ReplyDecision { id, reply },
         Duration::from_secs(5),
     ) {
-        Ok(_) => (200, serde_json::json!({ "ok": true }).to_string()),
+        Ok(msgs) => (
+            200,
+            serde_json::json!({ "ok": true, "left": left_of(&msgs) }).to_string(),
+        ),
         Err(err) => (400, json_error(&err)),
     }
 }
@@ -6631,34 +6788,35 @@ fn api_post_diff_review(data_dir: &Path, run_id: &str, body: &str) -> (u16, Stri
     )
 }
 
+/// With the real names of a private session, so it is only for the screen.
 fn compute_run_retrospective(
     data_dir: &Path,
     run_id: &str,
 ) -> Result<(RunRecord, RetrospectiveProposal, String), (u16, String)> {
     let run = resolve_run_checked(data_dir, run_id)?;
     let store = crate::open_store(data_dir).map_err(|err| (500, json_error(&err)))?;
-    let mut events = store
+    let events = store
         .list_events(&run.id)
         .map_err(|err| (500, json_error(&err.to_string())))?;
-    events.retain(|ev| !matches!(ev.event, AgentEvent::Thinking { .. }));
-    if events.len() > RETROSPECTIVE_EVENT_LIMIT {
-        let drop_count = events.len() - RETROSPECTIVE_EVENT_LIMIT;
-        events.drain(..drop_count);
-    }
-    let proposal = generate_retrospective(&run, &events);
+    let counts = |ev: &StoredEvent| !matches!(ev.event, AgentEvent::Thinking { .. });
+    let newest = events.iter().rev().filter(|ev| counts(ev));
+    let first = newest.take(RETROSPECTIVE_EVENT_LIMIT).last();
+    let first = first.map_or(0, |ev| ev.seq);
+    // The proposal cuts texts short, and half a pseudonym can be that of somebody else. So the
+    // names come back before.
+    let view = View::of(data_dir, &run.project_root);
+    let events = view.events(events, is_working(&run), |ev| counts(ev) && ev.seq >= first);
+    let events: Vec<_> = events.into_iter().map(|ev| ev.on_screen()).collect();
+    let proposal = generate_retrospective(&view.all(run.clone()).on_screen(), &events);
     let markdown = format_retrospective_memory(&proposal);
     Ok((run, proposal, markdown))
 }
 
 fn api_get_retrospective(data_dir: &Path, run_id: &str) -> (u16, String) {
     match compute_run_retrospective(data_dir, run_id) {
-        Ok((_run, proposal, markdown)) => (
+        Ok((_, proposal, markdown)) => (
             200,
-            serde_json::json!({
-                "proposal": proposal,
-                "markdown": markdown,
-            })
-            .to_string(),
+            serde_json::json!({ "proposal": proposal, "markdown": markdown }).to_string(),
         ),
         Err(err) => err,
     }
@@ -6676,6 +6834,9 @@ fn api_save_retrospective(data_dir: &Path, run_id: &str, body: &str) -> (u16, St
         Ok(data) => data,
         Err(err) => return err,
     };
+    if let Err(why) = private_chat::refuse_to_keep(data_dir, &run.project_root, "A note") {
+        return (409, json_error(&why));
+    }
 
     let title = val
         .get("title")
@@ -7546,6 +7707,10 @@ mod tests {
     #[test]
     fn api_inbox_and_steer_roundtrip_over_tcp() {
         let dir = temp_data_dir("inbox-steer");
+        let store = SqliteStore::open(&dir.join("state.db")).unwrap();
+        let mut run = make_run();
+        run.id = "run-1".to_owned();
+        store.insert_run(&run).unwrap();
         let addr = start_server(&dir);
         let host = format!("127.0.0.1:{}", addr.port());
         let origin = format!("http://{host}");
@@ -7902,6 +8067,20 @@ mod tests {
             );
             assert!(resp.starts_with("HTTP/1.1 401"), "{resp}");
         }
+    }
+
+    #[test]
+    fn a_refused_text_is_told_apart_from_a_lost_answer() {
+        let refused = format!(
+            "invalid persisted data in state.db: {} Why.",
+            private_chat::NOT_SENT
+        );
+        let answer: serde_json::Value = serde_json::from_str(&json_error(&refused)).unwrap();
+        assert_eq!(answer["not_sent"], true);
+        assert_eq!(answer["error"], format!("{} Why.", private_chat::NOT_SENT));
+        let lost: serde_json::Value =
+            serde_json::from_str(&json_error("daemon write failed")).unwrap();
+        assert_eq!(lost, serde_json::json!({ "error": "daemon write failed" }));
     }
 
     /// The browser gets a file, because its command line is public. This needs

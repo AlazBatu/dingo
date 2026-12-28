@@ -338,9 +338,10 @@ pub(crate) fn execute_input_action(
             };
             match dingo_core::store::SqliteStore::open(&data_dir.join("state.db"))
                 .map_err(|e| e.to_string())
-                .and_then(|store| dingo_core::replay::build_replay_timeline(&store, &run_id))
+                .and_then(|store| dingo_core::replay::replay_on_screen(&store, data_dir, &run_id))
             {
                 Ok(timeline) => {
+                    let timeline = timeline.on_screen();
                     let text = dingo_core::replay::format_replay_terminal(&timeline);
                     state
                         .buffers
@@ -371,7 +372,7 @@ pub(crate) fn execute_input_action(
                 writer,
                 &ClientRequest::Follow {
                     run_id: run.id.clone(),
-                    prompt: run.prompt.clone(),
+                    prompt: run.prompt.clone().into(),
                     no_review: matches!(
                         dingo_core::role_id_for_name(&run.role_name).as_str(),
                         "alpha" | "scout"
@@ -477,13 +478,14 @@ pub(crate) fn execute_input_action(
                 })
                 .unwrap_or(provider);
             let (expanded_prompt, attached) = expand_prompt_references(&project_root, &prompt);
+            state.unconfirmed = Some((String::new(), prompt));
             if state.send_or_warn(
                 writer,
                 &ClientRequest::Start {
                     bot_id: state.draft_bot.as_ref().map(|(id, _)| id.clone()),
                     trigger: None,
                     project_root,
-                    prompt: expanded_prompt,
+                    prompt: expanded_prompt.into(),
                     provider: effective_provider,
                     watchdog: None,
                     no_review,
@@ -540,7 +542,7 @@ pub(crate) fn execute_input_action(
                     bot_id: None,
                     trigger: None,
                     project_root,
-                    prompt: expanded_prompt,
+                    prompt: expanded_prompt.into(),
                     provider: effective_provider,
                     watchdog: None,
                     no_review: false,
@@ -968,7 +970,7 @@ pub(crate) fn execute_input_action(
                             &ClientRequest::FollowOnce {
                                 run_id: run_id.clone(),
                                 message_id,
-                                prompt: expanded_prompt,
+                                prompt: expanded_prompt.into(),
                                 no_review: is_direct,
                             },
                         ) {
@@ -1005,7 +1007,7 @@ pub(crate) fn execute_input_action(
                         bot_id: None,
                         trigger: None,
                         project_root: state.project_root.clone(),
-                        prompt: expanded_prompt,
+                        prompt: expanded_prompt.into(),
                         provider: effective_provider,
                         watchdog: None,
                         no_review: true,
@@ -1101,7 +1103,7 @@ pub(crate) fn execute_input_action(
                         bot_id: None,
                         trigger: None,
                         project_root: state.project_root.clone(),
-                        prompt: expanded_prompt.clone(),
+                        prompt: expanded_prompt.clone().into(),
                         provider: Some(w),
                         watchdog: None,
                         no_review: false,
@@ -1134,7 +1136,7 @@ pub(crate) fn execute_input_action(
                     bot_id: None,
                     trigger: None,
                     project_root,
-                    prompt: expanded_prompt,
+                    prompt: expanded_prompt.into(),
                     provider: Some(provider),
                     watchdog: None,
                     no_review: true,
@@ -1362,7 +1364,7 @@ pub(crate) fn send_follow(
         &ClientRequest::FollowOnce {
             run_id: run_id.to_owned(),
             message_id: message_id.clone(),
-            prompt: expanded,
+            prompt: expanded.into(),
             no_review,
         },
     );
