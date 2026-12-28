@@ -1252,7 +1252,8 @@ fn clip_utf8(input: &str, max_bytes: usize) -> String {
     while !input.is_char_boundary(end) {
         end -= 1;
     }
-    format!("{}...", &input[..end])
+    let kept = crate::output_spill::without_half_a_number(input, end);
+    format!("{kept}...")
 }
 
 // ============================================================================
@@ -3826,6 +3827,30 @@ mod tests {
         assert_eq!(shown, input);
         let huge = serde_json::json!({ "content": "x".repeat(MAX_INPUT_BYTES) });
         assert!(preview_tool_input(&huge).len() <= MAX_INPUT_BYTES + 3);
+    }
+
+    /// The screen turns pseudonyms back after the cut, and `Kişi_01` is somebody else.
+    #[test]
+    fn a_cut_leaves_no_part_of_a_pseudonym() {
+        for before in 200..MAX_PREVIEW_BYTES + 8 {
+            let command = format!("{}Kişi_0147 {}", "x".repeat(before), "y".repeat(80));
+            let summary = summarize_tool_call("bash", &json!({ "command": command }));
+            let (_, number) = summary.rsplit_once("Kişi_").unwrap_or(("", "..."));
+            assert!(
+                number.starts_with("0147") || number == "...",
+                "{before}: {summary}"
+            );
+        }
+        let long = "x".repeat(MAX_INPUT_BYTES - 12) + "Kişi_0147";
+        let preview = preview_tool_input(&json!({ "a": long }));
+        assert!(
+            preview.ends_with("Kişi_..."),
+            "{}",
+            &preview[MAX_INPUT_BYTES - 20..]
+        );
+        // A long word of an ordinary command stays.
+        let word = summarize_tool_call("bash", &json!({ "command": "x".repeat(300) }));
+        assert_eq!(word, format!("bash: {}...", "x".repeat(MAX_PREVIEW_BYTES)));
     }
 
     #[test]

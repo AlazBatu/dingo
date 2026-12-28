@@ -210,3 +210,99 @@ fn the_user_finds_a_file_under_its_real_name() {
     assert_eq!(view.file_in_copy(&desk.work().join(&shown)), Some(file));
     assert_eq!(view.file_in_copy(Path::new("alt/yok.md")), None);
 }
+
+/// The page sends these IDs back, and the store only knows them as the agent wrote them.
+#[test]
+fn a_decision_can_be_answered_with_what_the_screen_has() {
+    let desk = Desk::new();
+    let run = desk.run(&desk.options(&desk.work(), "alpha")).unwrap();
+    let (ayse, kaan) = (desk.code(AYSE), desk.code(KAAN));
+    let question = json!({
+        "title":format!("{ayse} mi, {kaan} mı?"),
+        "options":[
+            {"id":ayse,"label":ayse,"parts":{&ayse:format!("{ayse} burada")}},
+            {"id":kaan,"label":kaan}
+        ],
+        "recommended":ayse,"reversible":false,
+        "diagram":{
+            "parts":[{"id":ayse,"label":ayse},{"id":kaan,"label":kaan}],
+            "links":[{"from":ayse,"to":kaan}]
+        }
+    });
+    let asked = (desk.store).decision_tool(&run.id, "ask_user", question, &Default::default(), 1);
+    asked.unwrap();
+    let shown = || {
+        let rows = desk.store.run_decisions(&run.id).unwrap();
+        view(&desk).all(rows).on_screen().remove(0)
+    };
+
+    let card = shown();
+    let body = &card["body"];
+    assert_eq!(body["title"], format!("{AYSE} mi, {KAAN} mı?"));
+    assert_eq!(body["options"][0]["label"], AYSE);
+    assert_eq!(body["options"][0]["parts"][&ayse], format!("{AYSE} burada"));
+    assert_eq!(body["recommended"], body["options"][0]["id"]);
+    let diagram = &body["diagram"];
+    assert_eq!(diagram["parts"][1]["label"], KAAN);
+    assert_eq!(diagram["links"][0]["from"], diagram["parts"][0]["id"]);
+    assert_eq!(diagram["links"][0]["to"], diagram["parts"][1]["id"]);
+
+    let reply = json!({
+        "action":"answer","options":[body["recommended"]],"note":format!("{KAAN} değil"),
+        "parts":{diagram["links"][0]["to"].as_str().unwrap():"kalsın"}
+    });
+    let reply = serde_json::from_value(reply).unwrap();
+    (desk.store)
+        .reply_decision(card["id"].as_i64().unwrap(), &reply, 2)
+        .unwrap();
+    let answer = &shown()["answer"];
+    assert_eq!(answer["options"][0], body["options"][0]["id"]);
+    assert_eq!(answer["note"], format!("{KAAN} değil"));
+    assert_eq!(answer["parts"][&kaan], "kalsın");
+}
+
+/// Tools have fields with the names that a decision has for its IDs.
+#[test]
+fn the_same_words_in_another_tool_are_texts() {
+    let desk = Desk::new();
+    let (ayse, kaan) = (desk.code(AYSE), desk.code(KAAN));
+    let of = |from: &str, to: &str| json!({"from":from,"to":to,"links":[from],"options":[to],"recommended":from});
+    let shown = view(&desk).all(of(&ayse, &kaan)).on_screen();
+    assert_eq!(shown, of(AYSE, KAAN));
+}
+
+/// Whoever asks keeps what the user typed on the disk, or lets them edit a file.
+#[test]
+fn a_session_that_nobody_can_name_counts_as_private() {
+    let desk = Desk::new();
+    let data = desk.path("home/data");
+    let link = |name: &str, to: &str| {
+        let link = desk.path(name);
+        std::os::unix::fs::symlink(desk.path(to), &link).unwrap();
+        link
+    };
+    let hidden = |folder: &Path| {
+        assert!(is_private(&data, folder), "{}", folder.display());
+        let view = View::of(&data, folder);
+        assert!(view.is_private(), "{}", folder.display());
+        assert!(view.names_are_hidden().is_some(), "{}", folder.display());
+        assert_eq!(view.file_in_copy(Path::new("a.md")), None);
+    };
+    // A link to the copy is the copy.
+    let to_copy = link("to-copy", "home/data/private/s1/work");
+    assert!(is_private(&data, &to_copy));
+    assert_eq!(View::of(&data, &to_copy).names_are_hidden(), None);
+
+    hidden(&data.join("private/s1/../s2/work"));
+    hidden(&data.join("private/no name/work"));
+    link("home/data/private/s1/lost", "home/data/private/s1/gone");
+    hidden(&data.join("private/s1/lost"));
+    hidden(&link("to-lost", "home/data/private/s1/lost"));
+
+    // Nobody can follow these either, but no copy is near.
+    desk.write("file", "");
+    for ordinary in [link("broken", "gone"), desk.path("file/project")] {
+        assert!(!is_private(&data, &ordinary), "{}", ordinary.display());
+        assert!(!View::of(&data, &ordinary).is_private());
+    }
+}

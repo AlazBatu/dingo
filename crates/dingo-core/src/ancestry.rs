@@ -45,9 +45,10 @@ impl Program {
             && (self.args.is_empty() || !matches!(self.subcommand(), None | Some("attach" | "web")))
     }
 
-    /// Whether it answers everybody, whoever happened to start it.
+    /// Whether it answers everybody, whoever happened to start it. The pages of `dingo web` do not
+    /// count: they show real names, so an agent that starts it must not get them.
     fn is_shared(&self) -> bool {
-        self.is_dingo() && matches!(self.subcommand(), Some("serve" | "web"))
+        self.is_dingo() && self.subcommand() == Some("serve")
     }
 
     /// In a debug build a test program, `name-<hash>`, stands for the user's terminal. Without
@@ -212,6 +213,18 @@ mod tests {
         // A daemon serves everybody, also when a command that works on a run started it.
         assert!(!inside(&["dingo serve", "dingo dispatch task", "-zsh"]));
         assert!(!inside(&[approve, "dingo-helper serve", "launchd"]));
+    }
+
+    /// Its pages show the real names of private sessions to whoever opens them.
+    #[test]
+    fn a_page_that_an_agent_serves_is_inside() {
+        let serve = "/Applications/Dingo.app/Contents/MacOS/dingo serve";
+        for web in ["dingo web", "dingo -p work web --port 0"] {
+            assert!(inside(&[web, "env", "sh", "claude -p", serve, "launchd"]));
+            assert!(inside(&[web, "sh", "codex app-server", "dingo run task"]));
+            assert!(!inside(&[web, "-zsh", "login", "Terminal", "launchd"]));
+            assert!(!inside(&[web, "dingo-desktop", "launchd"]));
+        }
     }
 
     #[test]

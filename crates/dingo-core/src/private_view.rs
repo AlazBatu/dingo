@@ -34,7 +34,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
@@ -43,10 +43,10 @@ use dingo_mask::chat::{unmask, Pieces};
 use dingo_mask::Vault;
 use serde::de::DeserializeOwned;
 use serde::{Serialize, Serializer};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::adapter::AgentEvent;
-use crate::private_workspace::{PrivateWorkspaces, Turn, COPIES};
+use crate::private_workspace::{resolve, Error, PrivateWorkspaces, Turn, COPIES};
 use crate::store::{RunRecord, StoredEvent};
 
 /// How long an open vault stays after its last use.
@@ -61,7 +61,8 @@ pub struct View {
 #[derive(Clone)]
 struct Session {
     all: PrivateWorkspaces,
-    name: String,
+    /// Nothing when the folder leads to the copies and nobody can say to which.
+    name: Option<String>,
     /// Or why the names stay hidden, without a name in it.
     vault: Result<Arc<Vault>, String>,
 }
@@ -110,29 +111,39 @@ impl<T: Serialize> Serialize for Shown<T> {
     }
 }
 
-/// Whether `folder` belongs to a private session. It opens no vault, and for an ordinary folder it
-/// looks at nothing but the path.
+/// Whether `folder` belongs to a private session, also when nobody can say to which. Then nothing
+/// that the user types for it may be kept as it is. It opens no vault, and for an ordinary folder
+/// it only looks where the path leads.
 pub fn is_private(data_dir: &Path, folder: &Path) -> bool {
-    session_in(&PrivateWorkspaces::new(data_dir), folder).is_some()
+    !matches!(
+        session_in(&PrivateWorkspaces::new(data_dir), folder),
+        Ok(None)
+    )
 }
 
-fn session_in(all: &PrivateWorkspaces, folder: &Path) -> Option<String> {
-    let can_be_a_copy = |part: Component<'_>| part.as_os_str() == COPIES;
-    let is_worth_a_look = folder.components().any(can_be_a_copy);
-    is_worth_a_look.then(|| all.session_at(folder).ok().flatten())?
+fn session_in(all: &PrivateWorkspaces, folder: &Path) -> Result<Option<String>, Error> {
+    let has_copies = |path: &Path| path.components().any(|part| part.as_os_str() == COPIES);
+    // A link can lead to a copy as well.
+    let is_elsewhere = !has_copies(folder) && resolve(folder).is_ok_and(|real| !has_copies(&real));
+    match is_elsewhere {
+        true => Ok(None),
+        false => all.session_at(folder),
+    }
 }
 
 impl View {
     /// The view of the session in `folder`, the project root of its run. For an ordinary one this
-    /// looks at nothing but the path.
+    /// only looks where the path leads.
     pub fn of(data_dir: &Path, folder: &Path) -> Self {
         let all = PrivateWorkspaces::new(data_dir);
-        let Some(name) = session_in(&all, folder) else {
-            return Self { session: None };
-        };
-        let vault = match is_for_the_user() {
-            true => open(&all, &name).map_err(|why| why.to_string()),
-            false => Err("An agent works here.".to_owned()),
+        let (name, vault) = match session_in(&all, folder) {
+            Ok(None) => return Self { session: None },
+            Ok(Some(name)) if is_for_the_user() => {
+                let vault = open(&all, &name).map_err(|why| why.to_string());
+                (Some(name), vault)
+            }
+            Ok(name) => (name, Err("An agent works here.".to_owned())),
+            Err(why) => (None, Err(why.to_string())),
         };
         let session = Some(Session { all, name, vault });
         Self { session }
@@ -183,8 +194,12 @@ impl View {
             Value::String(text) => *text = self.turn_back(text),
             Value::Array(items) => items.iter_mut().for_each(|item| self.turn_json(item)),
             Value::Object(fields) => {
+                let of_decision = ids_of_a_decision(fields);
                 for (name, mut field) in std::mem::take(fields) {
-                    let is_id = name == "id" || name.ends_with("_id") || name == "project_root";
+                    let is_id = name == "id"
+                        || name.ends_with("_id")
+                        || name == "project_root"
+                        || of_decision == Some(name.as_str());
                     // The names in here are IDs of parts of a diagram.
                     if let (true, Value::Object(parts)) = (name == "parts", &mut field) {
                         parts.values_mut().for_each(|part| self.turn_json(part));
@@ -233,10 +248,8 @@ impl View {
         };
         // These names never came through the vault.
         session.vault.as_ref().map_err(String::clone)?;
-        let mut turns = session
-            .all
-            .turns(&session.name)
-            .map_err(|err| err.to_string())?;
+        let name = session.name.as_deref().unwrap_or_default();
+        let mut turns = session.all.turns(name).map_err(|err| err.to_string())?;
         turns.retain(|turn| turn.run_id == run.id);
         Ok(turns.into_iter().map(|turn| self.all(turn)).collect())
     }
@@ -244,8 +257,24 @@ impl View {
     /// The file in the masked copy that the user knows as `shown`.
     pub fn file_in_copy(&self, shown: &Path) -> Option<PathBuf> {
         let session = self.session.as_ref()?;
+        let name = session.name.as_deref()?;
         let turn_back = |name: &str| self.turn_back(name);
-        (session.all).file_shown_as(&session.name, shown, turn_back)
+        (session.all).file_shown_as(name, shown, turn_back)
+    }
+}
+
+/// The field that names options or parts by their IDs, when `fields` are a question, an answer or a
+/// diagram, see [`decisions`](crate::store::decisions). In a tool the same field can have a text.
+fn ids_of_a_decision(fields: &Map<String, Value>) -> Option<&'static str> {
+    let is_list = |name: &str| fields.get(name).is_some_and(Value::is_array);
+    if is_list("options") && fields.contains_key("title") && fields.contains_key("recommended") {
+        Some("recommended")
+    } else if is_list("options") && fields.get("action").is_some_and(|it| it == "answer") {
+        Some("options")
+    } else if is_list("parts") && is_list("links") {
+        Some("links")
+    } else {
+        None
     }
 }
 

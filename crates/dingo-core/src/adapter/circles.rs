@@ -136,7 +136,7 @@ fn command(input: &Value) -> Option<String> {
 fn shown(name: &str, input: &Value) -> String {
     const MAX: usize = 100;
     let input = command(input).unwrap_or_else(|| input.to_string());
-    let mut short: String = input.chars().take(MAX).collect();
+    let mut short = crate::output_spill::first_chars(&input, MAX).to_owned();
     if short.len() < input.len() {
         short.push('…');
     }
