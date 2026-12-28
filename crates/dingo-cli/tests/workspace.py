@@ -7791,16 +7791,18 @@ def test_private_names_stay_in_the_page():
             expect(page.locator('#timeline a[href*="example.test"]')).to_have_count(0 if private else 1)
             done(page)
 
-        # What masking may have missed is said once, with the number, and not when there is nothing.
-        for left, says in ((None, None), (0, None), (1, "at 1 place."), (3, "at 3 places.")):
+        # What Dingo found is said once, and that there can be more. Without a find it promises nothing.
+        for left, says in ((None, None), (0, None), (1, "1 place"), (3, "3 places")):
             page = chat(True)
             send(page, "Ask Mira")
             page.held.pop().fulfill(json=dict(ok=True, run_id="zephyr", left=left))
             page.wait_for_timeout(300)
-            warning = page.locator(".toast", has_text="Your text may still show a name")
+            warning = page.locator(".toast", has_text="may still show a name")
             expect(warning).to_have_count(1 if says else 0)
+            expect(page.locator(".toast")).to_have_count(1 if says else 0)
             if says:
-                expect(warning).to_have_text(f"Your text may still show a name {says}")
+                expect(warning).to_have_text(
+                    f"Dingo found {says} in your text that may still show a name. There can be others that it does not recognize.")
                 expect(warning).to_have_attribute("role", "status")
                 page.wait_for_timeout(3600)
                 expect(warning).to_be_visible()
