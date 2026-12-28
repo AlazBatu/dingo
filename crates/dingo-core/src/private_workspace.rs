@@ -58,6 +58,7 @@ pub use turns::{Brought, Turn};
 use crate::config::{resolve_data_dir, user_home_dir};
 use crate::process::{lock_file_shared, try_lock_file_exclusive};
 use crate::sandbox::PrivateFolders;
+use crate::store::SqliteStore;
 pub(crate) use files::resolve;
 use files::{private_folder, Hashes};
 use questions::Questions;
@@ -93,6 +94,8 @@ pub enum Error {
     OtherFolder,
     #[error("Dingo is still working on the files of this session.")]
     Busy,
+    #[error("This private session already has a chat. Its masked copy stays as it is.")]
+    Started,
     #[error("This folder belongs to a private session, but Dingo has no record of it. Nothing may start here.")]
     NoRecord,
     #[error("The record of this private session is damaged. Nothing may start here.")]
@@ -276,9 +279,10 @@ impl PrivateWorkspaces {
         }
     }
 
-    /// Makes the masked copy of `folder` for `session`, from the start each time: an older copy of
-    /// the session goes, with everything an agent did in it. Without an `Ok` there is no copy that
-    /// [`locked`](Self::locked) lets an agent use.
+    /// Makes the masked copy of `folder` for `session`, from the start each time while the session
+    /// has not started a chat: an older copy of the session goes, with everything an agent did in
+    /// it. Once a chat was accepted, the copy stays and this refuses. Without an `Ok` there is no
+    /// copy that [`locked`](Self::locked) lets an agent use.
     pub fn prepare(&self, session: &str, folder: &Path) -> Result<Prepared> {
         if !cfg!(target_os = "macos") {
             return Err(Error::NotMac);
@@ -286,11 +290,44 @@ impl PrivateWorkspaces {
         let folder = self.check_folder(folder)?;
         let path = self.record_path(session)?;
         let _busy = Busy::with(&path)?;
-        self.check_key(&folder)?;
+        self.prepare_while_busy(session, &folder)
+    }
+
+    /// Same as [`prepare`](Self::prepare), for the start of the first chat. Keeps the session locked
+    /// for a start until the returned [`StartLock`] drops, and refuses when a chat already exists.
+    pub fn prepare_to_start(&self, session: &str, folder: &Path) -> Result<(Prepared, StartLock)> {
+        if !cfg!(target_os = "macos") {
+            return Err(Error::NotMac);
+        }
+        let folder = self.check_folder(folder)?;
+        let path = self.record_path(session)?;
+        let _busy = Busy::with(&path)?;
+        let prepared = self.prepare_while_busy(session, &folder)?;
+        let starting = Starting::with(&path)?;
+        Ok((
+            prepared,
+            StartLock {
+                _starting: starting,
+                record: path,
+                started: self.started_path(session)?,
+                session: session.to_owned(),
+            },
+        ))
+    }
+
+    fn prepare_while_busy(&self, session: &str, folder: &Path) -> Result<Prepared> {
+        let path = self.record_path(session)?;
+        if Starting::is_held(&path) {
+            return Err(Error::Busy);
+        }
+        self.check_key(folder)?;
         let old = Record::find(&path, session)?;
         let is_new = old.is_none();
-        if old.is_some_and(|old| old.folder != folder) {
+        if old.is_some_and(|old| old.folder != *folder) {
             return Err(Error::OtherFolder);
+        }
+        if self.has_chat(session)? {
+            return Err(Error::Started);
         }
         for place in ["", "folders", "sessions", "staging"] {
             private_folder(&self.data.join(SECRETS).join(place))?;
@@ -298,7 +335,7 @@ impl PrivateWorkspaces {
         private_folder(&self.data.join(COPIES))?;
 
         // From here on the session is locked, until the copy is finished.
-        let mut record = Record::new(session, &folder)?;
+        let mut record = Record::new(session, folder)?;
         record.save(&path)?;
         step();
         self.clear(session)?;
@@ -313,6 +350,31 @@ impl PrivateWorkspaces {
             let _ = files::remove(&path);
         }
         made
+    }
+
+    /// Whether `session` already has a chat or a start that was accepted. Then its masked copy must
+    /// not be replaced or deleted.
+    pub fn has_chat(&self, session: &str) -> Result<bool> {
+        if files::is_there(&self.started_path(session)?) {
+            return Ok(true);
+        }
+        let database = self.data.join("state.db");
+        if !database.is_file() {
+            return Ok(false);
+        }
+        let store = SqliteStore::open(&database)
+            .map_err(|err| Error::Io(io::Error::other(err.to_string())))?;
+        let roots = store
+            .project_roots()
+            .map_err(|err| Error::Io(io::Error::other(err.to_string())))?;
+        for root in roots {
+            match self.session_at(&root) {
+                Ok(Some(found)) if found == session => return Ok(true),
+                Ok(_) => {}
+                Err(why) => return Err(why),
+            }
+        }
+        Ok(false)
     }
 
     fn make_copy(&self, session: &str, record: &mut Record) -> Result<Prepared> {
@@ -481,11 +543,15 @@ impl PrivateWorkspaces {
     pub fn delete(&self, session: &str) -> Result<()> {
         let path = self.record_path(session)?;
         let _busy = Busy::with(&path)?;
+        if Starting::is_held(&path) {
+            return Err(Error::Busy);
+        }
         // First, so that nothing starts in the rest of a copy.
         files::remove(&path)?;
         step();
         files::remove(&self.turns_path(session)?)?;
         files::remove(&path.with_extension(TURN))?;
+        files::remove(&self.started_path(session)?)?;
         self.clear(session)
     }
 
@@ -612,6 +678,11 @@ impl PrivateWorkspaces {
         Ok(sessions.join(format!("{session}.json")))
     }
 
+    /// Says that a first chat of `session` was accepted, even before its run is on record.
+    fn started_path(&self, session: &str) -> Result<PathBuf> {
+        Ok(self.record_path(session)?.with_extension("started"))
+    }
+
     fn vault_folder(&self, vault: &str) -> PathBuf {
         self.data.join(SECRETS).join("folders").join(vault)
     }
@@ -629,6 +700,23 @@ impl PrivateWorkspaces {
             }
         }
         Ok(Vault::open_to_write(&path, &self.keys)?)
+    }
+}
+
+/// Keeps the first start of a session apart from every other call, and records once it was
+/// accepted.
+pub struct StartLock {
+    _starting: Starting,
+    record: PathBuf,
+    started: PathBuf,
+    session: String,
+}
+
+impl StartLock {
+    /// Records that the first chat of this session was accepted, so the copy stays from now on.
+    pub fn mark_started(&self) -> Result<()> {
+        Record::read(&self.record, &self.session)?;
+        Ok(crate::trust::write_atomic(&self.started, &[])?)
     }
 }
 
@@ -692,6 +780,31 @@ impl Drop for Busy {
     fn drop(&mut self) {
         let mut busy = BUSY.lock().unwrap_or_else(|err| err.into_inner());
         busy.remove(&self.0);
+    }
+}
+
+/// Keeps a session locked from the preparation before its first start until the daemon answers.
+struct Starting(PathBuf);
+
+static STARTING: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+impl Starting {
+    fn with(record: &Path) -> Result<Self> {
+        let mut starting = STARTING.lock().unwrap_or_else(|err| err.into_inner());
+        let is_free = starting.insert(record.to_owned());
+        is_free.then(|| Self(record.to_owned())).ok_or(Error::Busy)
+    }
+
+    fn is_held(record: &Path) -> bool {
+        let starting = STARTING.lock().unwrap_or_else(|err| err.into_inner());
+        starting.contains(record)
+    }
+}
+
+impl Drop for Starting {
+    fn drop(&mut self) {
+        let mut starting = STARTING.lock().unwrap_or_else(|err| err.into_inner());
+        starting.remove(&self.0);
     }
 }
 

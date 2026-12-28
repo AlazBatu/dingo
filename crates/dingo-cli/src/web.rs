@@ -4163,6 +4163,7 @@ fn api_start_run(data_dir: &Path, body: &str) -> (u16, String) {
         .map(str::to_owned);
 
     let mut project_root = project_root;
+    let mut private_start = None;
     if let Some(session) = private_session.as_deref() {
         if parent_run_id.is_some() {
             return (
@@ -4183,7 +4184,10 @@ fn api_start_run(data_dir: &Path, body: &str) -> (u16, String) {
             }
         }
         match private_sessions::prepared_for_start(data_dir, session, &project_root) {
-            Ok(prepared) => project_root = prepared.work,
+            Ok((prepared, guard)) => {
+                project_root = prepared.work;
+                private_start = Some(guard);
+            }
             Err(err) => return err,
         }
     }
@@ -4208,7 +4212,22 @@ fn api_start_run(data_dir: &Path, body: &str) -> (u16, String) {
         soul,
     };
 
-    match daemon_call(data_dir, req, Duration::from_secs(10)) {
+    let started = daemon_call(data_dir, req, Duration::from_secs(10));
+    if let Some(guard) = private_start {
+        let accepted = matches!(
+            &started,
+            Ok(msgs) if msgs
+                .iter()
+                .any(|message| matches!(message, ServerMessage::Started { .. }))
+        );
+        if accepted {
+            if let Err(err) = guard.mark_started() {
+                return (500, json_error(&err.to_string()));
+            }
+        }
+        drop(guard);
+    }
+    match started {
         Ok(msgs) => {
             let left = left_of(&msgs);
             let run_id = msgs.into_iter().find_map(|m| match m {
