@@ -16,6 +16,7 @@ use std::fmt;
 use std::ops::Range;
 
 pub use judge::{sort_with, Judge, JudgeError, Judged};
+use serde::Serialize;
 
 use crate::fold;
 use crate::pseudonym::Labels;
@@ -23,20 +24,23 @@ use endings::Letters;
 use line::Line;
 
 /// Something that can be a name, with all its places in one entry.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Serialize)]
 pub struct Suspect {
     /// As the text writes it in its first place, without endings where they are plain to see.
     pub name: String,
     pub places: usize,
+    /// Whether a place has it without a capital, so that `umut` can be a name there.
+    pub small: bool,
     pub example: Example,
     /// The strongest of the reasons in all its places.
     pub reason: Reason,
     /// What a [`Judge`] said, if one was asked.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub judged: Option<Judged>,
 }
 
 /// A few words around the first place with the strongest reason.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
 pub struct Example {
     pub before: String,
     pub name: String,
@@ -44,7 +48,8 @@ pub struct Example {
 }
 
 /// Why something is on the list. The most likely names come first.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Reason {
     Title,
     Company,
@@ -112,19 +117,55 @@ pub fn list<'a>(
     own_labels: &[&str],
     harmless: &Harmless,
 ) -> Vec<Suspect> {
-    let labels = Labels::new(own_labels.iter().copied());
-    let mut found = Found::default();
-    for text in texts {
-        let letters = letters_of(text);
+    let mut listing = Listing::new(own_labels.iter().copied(), harmless);
+    texts.into_iter().for_each(|text| listing.read(text));
+    listing.finish()
+}
+
+/// The list while the texts are read.
+pub(crate) struct Listing<'a> {
+    labels: Labels,
+    harmless: &'a Harmless,
+    found: Found,
+}
+
+impl<'a> Listing<'a> {
+    pub fn new<'b>(own_labels: impl Iterator<Item = &'b str>, harmless: &'a Harmless) -> Self {
+        Self {
+            labels: Labels::new(own_labels),
+            harmless,
+            found: Found::default(),
+        }
+    }
+
+    pub fn read(&mut self, text: &str) {
+        if text.contains(char::is_alphabetic) {
+            self.read_as(text, letters_of(text));
+        }
+    }
+
+    /// Reads the name of a file, which many people write without Turkish letters: `musteriler`.
+    pub fn read_file_name(&mut self, name: &str) {
+        let letters = match letters_of(name) {
+            Letters::Turkish if !name.contains(is_turkish) => Letters::Plain,
+            letters => letters,
+        };
+        self.read_as(name, letters);
+    }
+
+    fn read_as(&mut self, text: &str, letters: Letters) {
         for line in text.lines() {
-            for (range, reason) in Line::read(line, &labels, letters).suspects(harmless) {
-                found.add(line, range, reason);
+            for (range, reason) in Line::read(line, &self.labels, letters).suspects(self.harmless) {
+                self.found.add(line, range, reason);
             }
         }
     }
-    let mut all: Vec<_> = found.0.into_values().collect();
-    all.sort_by_key(|(order, one)| (one.reason, std::cmp::Reverse(one.places), *order));
-    all.into_iter().map(|(_, one)| one).collect()
+
+    pub fn finish(self) -> Vec<Suspect> {
+        let mut all: Vec<_> = self.found.0.into_values().collect();
+        all.sort_by_key(|(order, one)| (one.reason, std::cmp::Reverse(one.places), *order));
+        all.into_iter().map(|(_, one)| one).collect()
+    }
 }
 
 /// Whether `word` is ordinary Turkish, whatever its capitals. Many names are too.
@@ -137,16 +178,19 @@ pub(crate) fn is_name(word: &str) -> bool {
     words::is_a_name(word, Letters::Turkish)
 }
 
+fn is_turkish(c: char) -> bool {
+    "çğışöüÇĞİŞÖÜ".contains(c)
+}
+
 /// How a text is to be read. One of some length without any letter that only Turkish has was typed
 /// without them: `musteri` is meant to be `müşteri`.
 fn letters_of(text: &str) -> Letters {
     let words = || text.split_whitespace();
     let is_english =
         |word: &&str| context::has(context::ENGLISH, &word.to_lowercase(), Letters::English);
-    let turkish = |c: char| "çğışöüÇĞİŞÖÜ".contains(c);
     if words().filter(is_english).count() * 10 > words().count() {
         Letters::English
-    } else if words().nth(3).is_none() || text.contains(turkish) {
+    } else if words().nth(3).is_none() || text.contains(is_turkish) {
         Letters::Turkish
     } else {
         Letters::Plain
@@ -165,6 +209,7 @@ impl Found {
         let new = || Suspect {
             name: name.to_owned(),
             places: 0,
+            small: false,
             example: Example::of(line, range.clone()),
             reason,
             judged: None,
@@ -172,6 +217,7 @@ impl Found {
         let key = fold::same_value_key(name);
         let (_, one) = self.0.entry(key).or_insert_with(|| (order, new()));
         one.places += 1;
+        one.small |= !name.contains(char::is_uppercase);
         if reason < one.reason {
             one.reason = reason;
             one.example = Example::of(line, range);

@@ -5,6 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::leak::{Numbers, Search, Seen, Text};
+use crate::names::Reader;
 use crate::rules::Rules;
 use crate::turn::{Masker, Refusal, Turn, Unmasker};
 use crate::vault::Vault;
@@ -207,10 +208,7 @@ pub fn unmask(
     let mut unmasker = Unmasker::new(vault);
     let mut taken = BTreeSet::new();
     for file in &walk.files {
-        let parts: Vec<_> = turned_parts(&mut unmasker, &file.parts)
-            .iter()
-            .map(|part| file_name(part))
-            .collect();
+        let parts = real_parts(&mut unmasker, &file.parts);
         let written = read(&file.path)
             .and_then(|bytes| {
                 turn_file(&mut unmasker, &bytes, &parts, rules, &mut Notes::default())
@@ -224,6 +222,41 @@ pub fn unmask(
     report.turned_back = unmasker.turned;
     report.unknown = unmasker.unknown;
     Ok(report)
+}
+
+/// Shows `reader` every text of a masked folder and the names in it, at the places where masking
+/// hides something. Gives the files that cannot be read, and why.
+pub(crate) fn read_masked(
+    masked: &Path,
+    rules: &Rules,
+    vault: &Vault,
+    reader: &mut Reader<'_>,
+) -> Result<Vec<(String, String)>> {
+    if !masked.is_dir() {
+        return Err(Error::Folder("the masked folder does not exist"));
+    }
+    let mut unmasker = Unmasker::new(vault);
+    let mut unread = Vec::new();
+    let mut folders = BTreeSet::new();
+    for file in Walk::of(masked)?.files {
+        let (name, inside) = file.parts.split_last().expect("a file has a name");
+        for length in 1..=inside.len() {
+            if folders.insert(inside[..length].to_vec()) {
+                reader.file_name(&inside[length - 1]);
+            }
+        }
+        reader.file_name(split_ending(name).0);
+        // The rules know the real path.
+        let parts = real_parts(&mut unmasker, &file.parts);
+        let done = read(&file.path).and_then(|bytes| match Kind::of(&parts) {
+            Some(Kind::Xlsx) => xlsx::read(reader, &bytes, &parts.join("/"), rules),
+            _ => turn_file(reader, &bytes, &parts, rules, &mut Notes::default()).map(drop),
+        });
+        if let Err(Refusal(why)) = done {
+            unread.push((file.parts.join("/"), why));
+        }
+    }
+    Ok(unread)
 }
 
 /// Searches the names of a file and its folders, and gives the path as it can be shown.
@@ -383,6 +416,12 @@ fn turned_parts(turn: &mut dyn Turn, parts: &[String]) -> Vec<String> {
         name + &ending
     });
     turned.collect()
+}
+
+/// The path that a masked file has when it is turned back.
+fn real_parts(unmasker: &mut Unmasker<'_>, parts: &[String]) -> Vec<String> {
+    let parts = turned_parts(unmasker, parts).into_iter();
+    parts.map(|part| file_name(&part)).collect()
 }
 
 /// A real value can have signs that no file name has. A `/` in it must not lead to another folder.
