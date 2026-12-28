@@ -1188,6 +1188,7 @@ impl Drop for QuotaRefreshGuard {
 pub fn run_server(data_dir: &Path) -> Result<(), ServerError> {
     // Capture the build identity before the binary on disk can be replaced.
     let _ = daemon_build_id();
+    crate::process::make_room_for_files();
     fs::create_dir_all(data_dir)?;
     #[cfg(unix)]
     {

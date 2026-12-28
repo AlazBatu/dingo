@@ -104,6 +104,36 @@ pub fn configure_process_group(cmd: &mut Command) {
     }
 }
 
+/// Lets this process have more files open than macOS gives it, 256 at first. What it starts gets the
+/// same limit, as from a terminal where somebody has raised it. The hard limit stays as it is.
+pub(crate) fn make_room_for_files() {
+    #[cfg(unix)]
+    {
+        // macOS refuses more than 10240 where the hard limit is "unlimited".
+        const WANTED: libc::rlim_t = 8192;
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: both calls only read or write `limit`, which outlives them.
+        let done = unsafe {
+            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 {
+                return;
+            }
+            let wanted = WANTED.min(limit.rlim_max);
+            if limit.rlim_cur >= wanted {
+                return;
+            }
+            limit.rlim_cur = wanted;
+            libc::setrlimit(libc::RLIMIT_NOFILE, &limit)
+        };
+        if done != 0 {
+            let err = io::Error::last_os_error();
+            eprintln!("dingo: the limit of open files stays as it is: {err}");
+        }
+    }
+}
+
 /// When the process started, in the words of `ps`. Empty when there is none, or only a zombie:
 /// one that has ended and that its parent has not asked about. With the number it names one
 /// process, since numbers are used again.
