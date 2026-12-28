@@ -2,6 +2,7 @@
 //! runs: the database has what one would have left there.
 
 use std::fs;
+use std::io::{BufRead as _, BufReader};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
@@ -14,7 +15,7 @@ use dingo_core::server::ServerMessage;
 use dingo_core::store::{RunRecord, SqliteStore};
 use serde_json::{json, Value};
 
-use crate::attach::{AttachState, Names};
+use crate::attach::{send_follow, AttachState, Names};
 use crate::web::local_request;
 
 const PERSON: &str = "Ayşe Karaduman";
@@ -250,7 +251,7 @@ fn the_terminal_keeps_what_was_typed_and_writes_none_of_it_to_the_disk() {
     let desk = Desk::new();
     let project = desk.base.join("real");
     let mut state = AttachState::new(project, ProviderId::CLAUDE).with_data_dir(desk.data());
-    let (mut writer, _reader) = dingo_core::transport::LocalStream::pair().unwrap();
+    let (mut writer, reader) = dingo_core::transport::LocalStream::pair().unwrap();
     state.show_all_projects = true;
     let runs = ServerMessage::Snapshot {
         runs: vec![desk.run.clone()],
@@ -265,10 +266,17 @@ fn the_terminal_keeps_what_was_typed_and_writes_none_of_it_to_the_disk() {
     assert!(!desk.data().join("prompt-history.jsonl").exists());
 
     state.input_buf.clear();
-    state.unconfirmed = Some(("run-1".to_owned(), PERSON.to_owned()));
+    state.active_run_ids.clear();
+    assert!(send_follow(&mut state, "run-1", PERSON, &mut writer));
+    let sent = BufReader::new(reader).lines().map(Result::unwrap);
+    let sent = sent.map(|line| serde_json::from_str::<Value>(&line).unwrap());
+    let id = { sent }.find_map(|sent| sent["req_id"].as_str().map(str::to_owned));
     let message = format!("{} x", dingo_core::private_chat::NOT_SENT);
-    state.apply_server_message(ServerMessage::Error { message }, &mut writer);
+    let refused = ServerMessage::Error { message };
+    state.apply_reply(id.as_deref(), refused, &mut writer);
     assert_eq!(state.input_buf.as_str(), PERSON);
+    state.persist_drafts();
+    desk.check_store();
 }
 
 #[test]
