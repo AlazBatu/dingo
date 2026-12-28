@@ -178,17 +178,33 @@ fn a_value_without_a_name_of_its_own_stays_hidden_too() {
 fn a_number_that_is_also_open_is_read_from_its_line_or_refused() {
     let work = Work::new();
     let s42 = &work.s42;
-    let copy = format!("Sicil: {s42}\nSayfa: 42\nson\n");
-    assert_eq!(work.shown(&copy), "Sicil: 42\nSayfa: 42\nson\n");
-    // Whole lines say it, wherever they are, and so does the start of a line.
-    let text = "Sayfa: 42\nSicil: 42\nSicil: 42 tamam\nSayfa: 42 / 50\n";
-    let wanted = format!("Sayfa: 42\nSicil: {s42}\nSicil: {s42} tamam\nSayfa: 42 / 50\n");
+    let copy = format!("bir\nSicil: {s42}\nara\nSayfa: 42\nson\n");
+    // A hidden one is known by its line wherever that is, and by the start of it.
+    let text = "Sicil: 42\nbir\nSicil: 42 tamam\nara\nSayfa: 42\nson\n";
+    let wanted = format!("Sicil: {s42}\nbir\nSicil: {s42} tamam\nara\nSayfa: 42\nson\n");
     assert_eq!(work.edit(&copy, text), wanted);
-    // The end of the second line is the one of the open number, but it can be the hidden one.
-    assert_eq!(
-        work.lines_unclear(&copy, "Sicil: 42\nSicil no: 42\nson\n"),
-        [2]
-    );
+    // The open one stays when only other lines change, also on both sides, or go.
+    for (text, wanted) in [
+        (
+            "Sicil: 42\nara\nSayfa: 42\nson\n",
+            "Sicil: @\nara\nSayfa: 42\nson\n",
+        ),
+        (
+            "bir\nSicil: 42\nara, yeni\nSayfa: 42\nson, yeni\n",
+            "bir\nSicil: @\nara, yeni\nSayfa: 42\nson, yeni\n",
+        ),
+        ("bir\nara\nSayfa: 42\nson\n", "bir\nara\nSayfa: 42\nson\n"),
+    ] {
+        assert_eq!(work.edit(&copy, text), wanted.replace('@', s42));
+    }
+    // Where its own line changes or moves, it can be the hidden one.
+    for (text, line) in [
+        ("bir\nSicil: 42\nara\nSayfa: 42 / 50\nson\n", 4),
+        ("Sayfa: 42\nbir\nSicil: 42\nara\nson\n", 1),
+        ("bir\nSicil no: 42\nara\nSayfa yok\nson\n", 2),
+    ] {
+        assert_eq!(work.lines_unclear(&copy, text), [line], "{text}");
+    }
     assert_eq!(work.lines_unclear(&copy, "42\n\n42 adet\n"), [1, 3]);
 
     let err = work.try_edit(&copy, "bir\n42 Karaduman\n").unwrap_err();
@@ -198,6 +214,41 @@ fn a_number_that_is_also_open_is_read_from_its_line_or_refused() {
         !said.contains("42") && !said.contains("Karaduman"),
         "{said}"
     );
+}
+
+/// Deletes the open number, or a column, and leaves the hidden one in a line that looks like an
+/// open one.
+#[test]
+fn what_is_left_of_a_line_is_never_taken_for_the_open_number() {
+    let work = Work::new();
+    for (code, number) in [(&work.s42, "42"), (&work.s1250, "1250")] {
+        for (copy, text) in [
+            // In one line.
+            ("Sayfa # @\nson\n", "Sayfa #\nson\n"),
+            ("Sayfa #, sicil @\nson\n", "Sayfa #\nson\n"),
+            ("| Not | # | @ |\nson\n", "| Not | # |\nson\n"),
+            ("| Not | @ | # |\nson\n", "| Not | # |\nson\n"),
+            ("# @\n", "#\n"),
+            // It becomes the same as an open line.
+            ("Not #\nara\nNot x @\nson\n", "Not #\nara\nNot #\nson\n"),
+            ("Not #\nara\nNot x @\nson\n", "ara\nNot #\nson\n"),
+            ("Not #\nNot x @\nson\n", "Not #\nson\n"),
+            ("Not #\nNot x @\n", "Not #\nNot #\n"),
+            ("Not #\nNot x @", "Not #"),
+            ("K\nNot #\nS\nK\nNot x @\nS\n", "K\nNot #\nS\nK\nNot #\nS\n"),
+            ("K\nNot #\nS\nK\nNot x @\nS\n", "K\nNot #\nS\n"),
+            // It gets the words of an open line.
+            ("Sayfa #\nara\n@\n", "Sayfa #\nara\nSayfa #\n"),
+            ("Sayfa #\nara\n@\n", "Sayfa # / 9\nara\nSayfa # / 8\n"),
+        ] {
+            let copy = copy.replace('#', number).replace('@', code);
+            let text = text.replace('#', number);
+            match work.try_edit(&copy, &text) {
+                Err(Error::Unclear(_)) => {}
+                other => panic!("{copy}\n{text}\n{other:?}"),
+            }
+        }
+    }
 }
 
 #[test]
@@ -216,16 +267,13 @@ fn equal_lines_are_told_apart_by_those_around_them() {
     let work = Work::new();
     let s42 = &work.s42;
     let copy = format!("Sicil\n{s42}\nSayfa\n42\nson\n");
-    let text = "Sayfa\n42\nson\nSicil\n42\nSayfa\n42\nson, yeni\n";
-    // The last one has another line after it.
-    assert_eq!(work.lines_unclear(&copy, text), [7]);
     let text = "Not\nSicil\n42\nSayfa\n42\nson\n";
     let wanted = format!("Not\nSicil\n{s42}\nSayfa\n42\nson\n");
     assert_eq!(work.edit(&copy, text), wanted);
-    // Alone on its line it is not the open one, which has other lines around it.
+    // Each of the two can be what is left of the first line.
     let copy = format!("Sicil: {s42}\n\n42\nson\n");
     let text = "Sicil: yok\n42\n\n42\nson\n";
-    assert_eq!(work.lines_unclear(&copy, text), [2]);
+    assert_eq!(work.lines_unclear(&copy, text), [2, 4]);
     // One of the two is gone, and nothing says which.
     let copy = format!("bir\n{s42}\n42\niki\n");
     assert_eq!(work.lines_unclear(&copy, "bir\n42\niki\n"), [2]);
@@ -344,4 +392,66 @@ fn no_shuffle_shows_a_hidden_value() {
             .find(is_open);
         assert_eq!(open, None, "{text}\n{done}");
     }
+}
+
+/// Words and lines go and new words come. The test knows which numbers were hidden.
+#[test]
+fn no_deletion_shows_a_hidden_number() {
+    let work = Work::new();
+    let mut state = 11_usize;
+    let mut next = |below: usize| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) % below
+    };
+    let mut vault = open(&work.desk);
+    let write = |lines: &[Vec<&str>], hidden: &str| {
+        let lines = lines.iter().map(|line| line.join(" "));
+        let text = lines.collect::<Vec<_>>().join("\n");
+        text.replace('@', hidden).replace('#', "42")
+    };
+    let (mut open_kept, mut refused) = (0, 0);
+    let cases = common::cases(200);
+    for _ in 0..cases {
+        let words = ["@", "#", "a", "b", "|"];
+        let mut lines: Vec<Vec<&str>> = Vec::new();
+        for _ in 0..2 + next(5) {
+            lines.push((0..1 + next(4)).map(|_| words[next(words.len())]).collect());
+        }
+        let copy = write(&lines, &work.s42);
+        for _ in 0..1 + next(3) {
+            let at = next(lines.len());
+            match next(4) {
+                0 if lines.len() > 1 => drop(lines.remove(at)),
+                1 => lines[at].push("yeni"),
+                _ if lines[at].len() > 1 => {
+                    let word = next(lines[at].len());
+                    lines[at].remove(word);
+                }
+                _ => {}
+            }
+        }
+        let text = write(&lines, "42");
+        let edit = Edit {
+            copy: &copy,
+            names_shown: true,
+            text: &text,
+        };
+        let done = match chat::mask_edit(&edit, &rules(), &mut vault) {
+            Ok(done) => done.text,
+            Err(Error::Unclear(_)) => {
+                refused += 1;
+                continue;
+            }
+            Err(other) => panic!("{other}"),
+        };
+        let wanted = lines.iter().flatten();
+        for (word, now) in wanted.zip(done.split([' ', '\n'])) {
+            assert!(*word != "@" || now != "42", "{copy}\n\n{text}\n\n{done}");
+            open_kept += usize::from(*word == "#" && now == "42");
+        }
+    }
+    // It must not pass because everything is refused.
+    assert!(open_kept > 0 && refused < cases, "{open_kept} {refused}");
 }
