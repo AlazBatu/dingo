@@ -301,3 +301,6 @@ pub(crate) fn without_pictures(text: &str) -> (String, bool) {
     }
     (out, has_any)
 }
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests;
