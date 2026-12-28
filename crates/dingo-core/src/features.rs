@@ -143,12 +143,10 @@ pub const FEATURES: &[FeatureDef] = &[
             choices: &[("60", "1 hour"), ("15", "15 minutes"), ("480", "8 hours")],
         }],
     },
-    // Windows shows notifications only of apps that registered for them.
-    #[cfg(not(windows))]
     FeatureDef {
         id: NOTIFY,
         title: "Notifications",
-        about: "Tells you when a session finishes or needs an answer while you look at another app.",
+        about: "Tells you while you look at another app: a session finishes or needs an answer, or a meeting is not recorded completely.",
         switch: true,
         options: &[],
     },

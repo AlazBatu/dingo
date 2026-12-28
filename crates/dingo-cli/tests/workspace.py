@@ -6058,7 +6058,7 @@ def meeting_page(browser, active, saved=()):
 
 def recorded(count=2, **more):
     return dict(id="m1", title="Sync", lang="tr", file_name="now.md", file_path="/tmp/dingo-meetings/now.md", elapsed_secs=61,
-                silent_secs=0, mic_level=10, sys_level=10, warning=None, partial_mic="", partial_system="",
+                silent_secs=0, mic_level=10, sys_level=10, warnings=[], partial_mic="", partial_system="",
                 entries=[dict(channel="Others", timestamp=f"00:{n:02}", text=f"Line {n}") for n in range(count)], **more)
 
 
@@ -6151,6 +6151,52 @@ def test_meeting_while_it_records():
         note.press("Enter")
         expect(note).to_have_value("")
         assert posted.pop() == ("bookmark", {"text": "Ask about the budget"})
+        browser.close()
+    assert not problems, problems
+
+
+def test_meeting_problem_is_seen_everywhere():
+    """A side that is not recorded is told on every page, once, also after a reload."""
+    problems = []
+    with sync_playwright() as playwright:
+        browser = launch(playwright)
+        active = recorded(1)
+        page, _ = meeting_page(browser, active)
+        keep_errors(page, problems)
+        get = page.locator
+        toasts, row = get(".toast.error"), get("#tab-meetings")
+        # The app was opened again during the recording, and nobody has looked at Meetings since.
+        expect(row).to_contain_text("01:01")
+        expect(toasts).to_have_count(0)
+        lost = "The other side is not being recorded. Start a new recording."
+        active["warnings"] = [lost]
+        expect(toasts).to_contain_text(lost)
+        expect(row).to_contain_text("Check")
+        expect(row).to_have_attribute("title", "This meeting is not recorded completely")
+        for elapsed in (70, 80):
+            active["elapsed_secs"] = elapsed
+            expect(row).to_contain_text(f"01:{elapsed - 60}")
+        expect(toasts).to_have_count(1)
+        # A second fault is news. The first is not told again, also not after a reload.
+        mute = "No sound from your microphone yet."
+        active["warnings"] = [lost, mute]
+        expect(toasts).to_have_count(2)
+        expect(toasts.last).to_contain_text(mute)
+        page.reload()
+        expect(row).to_contain_text("01:20")
+        expect(toasts).to_have_count(0)
+        # It leads to the meeting, where both stay until they are over.
+        active["warnings"] = [lost, "A third fault."]
+        toasts.get_by_role("button", name="Show meeting").click()
+        expect(get("#meetings-reader")).to_contain_text(lost)
+        expect(get("#meetings-reader")).to_contain_text("A third fault.")
+        expect(get("#meetings-reader")).not_to_contain_text(mute)
+        # The next meeting tells its own.
+        active.update(id="m2", warnings=[lost])
+        expect(toasts.filter(has_text=lost)).to_have_count(1)
+        # Without a recording nothing is asked again.
+        active.clear()
+        expect(get("#count-meetings")).not_to_contain_text("●")
         browser.close()
     assert not problems, problems
 

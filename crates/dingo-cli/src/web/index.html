@@ -23635,9 +23635,11 @@
       var countEl = document.getElementById('count-meetings');
       if (countEl) {
         var total = (data && data.recent_files) ? data.recent_files.length : 0;
+        var troubled = !!active && !!(active.warnings || []).length;
+        document.getElementById('tab-meetings').title = troubled ? 'This meeting is not recorded completely' : '';
         if (active) {
-          countEl.textContent = '● ' + formatDurationClock(active.elapsed_secs);
-          countEl.style.color = 'var(--red)';
+          countEl.textContent = '● ' + formatDurationClock(active.elapsed_secs) + (troubled ? ' · Check' : '');
+          countEl.style.color = troubled ? 'var(--amber)' : 'var(--red)';
         } else {
           countEl.textContent = total ? String(total) : '';
           countEl.style.color = '';
@@ -23864,7 +23866,27 @@
       syncMeetingControls(data);
       drawMeetingList(data);
       drawMeetingReader(data);
+      if (data.active) tellMeetingProblems(data.active);
       askAgainWhileRecording();
+    }
+
+    /* Says on whatever page is open what is not recorded. Each warning comes once in a meeting, also after a reload. */
+    var MEETING_TOLD_KEY = 'dingo.meetingTold';
+    function tellMeetingProblems(active) {
+      var told = {};
+      try { told = JSON.parse(sessionStorage.getItem(MEETING_TOLD_KEY)) || {}; } catch (_) { /* Then it is told again. */ }
+      if (told.id !== active.id) told = { id: active.id, texts: [] };
+      var news = (active.warnings || []).filter(function (text) { return told.texts.indexOf(text) < 0; });
+      if (!news.length) return;
+      news.forEach(function (text) {
+        toast(text, 'error', ['Show meeting', function () {
+          closeSettingsMenu(false);
+          meetingState.selectedFile = null;
+          document.getElementById('tab-meetings').click();
+        }]);
+      });
+      told.texts = told.texts.concat(news);
+      try { sessionStorage.setItem(MEETING_TOLD_KEY, JSON.stringify(told)); } catch (_) { /* storage may be unavailable */ }
     }
 
     function askAgainWhileRecording() {
@@ -24068,7 +24090,7 @@
       meters.append(mic.node, system.node);
       head.append(info, meters);
 
-      var warning = el('p', 'rewind-error');
+      var warnings = el('div');
       var silence = el('div', 'meetings-silence-banner'), answers = el('div', 'voice-actions');
       answers.append(plainButton('btn-secondary', 'Keep recording', function () {
         meetingState.silenceDismissedFor = active.id;
@@ -24099,7 +24121,7 @@
           .finally(function () { sending = false; });
       });
       form.append(note, add);
-      inner.append(head, warning, silence, empty, list, partials, form);
+      inner.append(head, warnings, silence, empty, list, partials, form);
       return {
         id: active.id,
         node: inner,
@@ -24108,8 +24130,8 @@
           title.set(now.title || 'Live meeting');
           mic.set(now.mic_level);
           system.set(now.sys_level);
-          warning.hidden = !now.warning;
-          warning.textContent = now.warning || '';
+          warnings.hidden = !(now.warnings || []).length;
+          warnings.replaceChildren.apply(warnings, (now.warnings || []).map(function (text) { return el('p', 'rewind-error', text); }));
           silence.hidden = (now.silent_secs || 0) < 600 || meetingState.silenceDismissedFor === now.id;
           syncTranscript(list, rows, now.entries || [], doc);
           empty.hidden = rows.length > 0 || !!now.partial_mic || !!now.partial_system;
@@ -24273,6 +24295,11 @@
         askAgainWhileRecording();
       });
     }
+
+    // A recording goes on when this page is loaded again, so its problems have to reach the user here too.
+    apiGet('/api/meetings?if=recording').then(function (data) {
+      if (data.active) loadMeetings(true);
+    }).catch(function () { /* The page of the meetings asks again. */ });
 
     (function initMeetingsEvents() {
       var toggleBtn = document.getElementById('meeting-toggle-btn');
