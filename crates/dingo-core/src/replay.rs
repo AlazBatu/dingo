@@ -50,7 +50,7 @@ fn clip_one_line(text: &str, max_chars: usize) -> String {
     if single.chars().count() <= max_chars {
         single
     } else {
-        let head: String = single.chars().take(max_chars.saturating_sub(1)).collect();
+        let head = crate::output_spill::first_chars(&single, max_chars.saturating_sub(1));
         format!("{head}…")
     }
 }

@@ -706,7 +706,7 @@ fn clip(text: &str) -> String {
     if text.chars().count() <= MAX_REASON_CHARS {
         return text.to_owned();
     }
-    let mut clipped: String = text.chars().take(MAX_REASON_CHARS).collect();
+    let mut clipped = crate::output_spill::first_chars(text, MAX_REASON_CHARS).to_owned();
     clipped.push('…');
     clipped
 }

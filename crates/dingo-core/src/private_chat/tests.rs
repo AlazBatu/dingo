@@ -494,6 +494,79 @@ fn the_copy_goes_with_its_last_chat_and_the_results_stay() {
         .is_some());
 }
 
+/// The project of an ordinary session can be anywhere, also behind a disk that is gone.
+#[test]
+fn an_ordinary_session_whose_folder_is_broken_can_be_deleted() {
+    let desk = Desk::new();
+    let link = |name: &str, to: PathBuf| {
+        std::os::unix::fs::symlink(to, desk.path(name)).unwrap();
+        desk.path(name)
+    };
+    desk.write("file", "");
+    let copy = desk.work();
+    fs::create_dir(desk.path("later")).unwrap();
+    let mut run = desk
+        .run(&desk.options(&desk.path("project"), "alpha"))
+        .unwrap();
+    for broken in [
+        link("broken", desk.path("gone")),
+        link("to-broken", "broken".into()),
+        link("circle", desk.path("circle")),
+        link("sub", desk.path("gone")).join("project"),
+        desk.path("file/project"),
+        desk.path("nothing"),
+    ] {
+        run.project_root = broken;
+        let deleted = delete_copy_of(&desk.store, &desk.data(), &run);
+        assert_eq!(deleted, Ok(None), "{}", run.project_root.display());
+    }
+    // This one leads to a copy, and nobody knows to which.
+    let lost = link("home/data/private/lost", desk.path("gone"));
+    for unclear in [link("to-lost", lost.join("work")), lost] {
+        run.project_root = unclear;
+        let why = delete_copy_of(&desk.store, &desk.data(), &run).unwrap_err();
+        assert!(why.starts_with("The session was not deleted."), "{why}");
+    }
+    assert!(copy.join("notlar.md").exists());
+}
+
+/// The page or `dingo results` is another process than the one that starts the next turn.
+#[test]
+fn results_are_not_read_while_a_turn_has_the_copy() {
+    let desk = Desk::new();
+    desk.agent("claude", "echo a > a.md", &["tamam"]);
+    let run = desk.run(&desk.options(&desk.work(), "alpha")).unwrap();
+    let again = || bring_results_again(&desk.store, &desk.data(), &run.id);
+    again().unwrap();
+    let data = desk.data();
+    let start = crate::private_run::Start {
+        run_id: &run.id,
+        data_dir: &data,
+        project_root: &desk.work(),
+        provider: crate::adapter::ProviderId::CLAUDE,
+        parent: None,
+        trigger: None,
+    };
+    // Its status does not say yet that it works.
+    let turn = crate::private_run::Place::enter(&start).unwrap();
+    let fork = crate::private_run::Place::enter(&start).unwrap();
+    assert_eq!(again(), Err(Error::Working.to_string()));
+    drop(turn);
+    assert_eq!(again(), Err(Error::Working.to_string()));
+    drop(fork);
+    again().unwrap();
+
+    // The next turn waits until they are read.
+    let reads = desk.all().stop_turns("s1").unwrap();
+    std::thread::scope(|threads| {
+        let turn = threads.spawn(|| crate::private_run::Place::enter(&start).map(drop));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!turn.is_finished());
+        drop(reads);
+        turn.join().unwrap().unwrap();
+    });
+}
+
 /// A client of the daemon, as the page and the terminal are.
 struct Client {
     stream: LocalStream,
