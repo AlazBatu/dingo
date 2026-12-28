@@ -816,6 +816,9 @@ fn no_guess_shows_a_value_of_the_first_row() {
         "Doktor Schmidt",
         "Müşteri-Volkov",
         "VolkovFirma",
+        "Şevki Kalan",
+        "ŞEVKİ MÜDÜR",
+        "Değer Kalan",
         "山田",
     ];
     let below = [
