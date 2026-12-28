@@ -550,6 +550,26 @@ fn an_agent_gets_no_export_with_real_names() {
 }
 
 #[test]
+fn private_json_stream_keeps_the_original_code_even_across_chunks() {
+    let desk = Desk::new();
+    let view = crate::View::of(&desk.data(), &desk.run.project_root);
+    assert_eq!(view.text(&desk.code).on_screen(), PERSON);
+    let mut printer = crate::Printer::new(view, true);
+    let (first, rest) = desk.code.split_at(desk.code.find('_').unwrap() + 1);
+    for text in [first, rest] {
+        printer.print(
+            &desk.run.id,
+            RunProgress::Agent {
+                role: "alpha".into(),
+                event: AgentEvent::TextDelta { text: text.into() },
+            },
+        );
+    }
+    assert_eq!(printer.json.unwrap().seq, 2);
+    assert!(printer.live.finish().is_none());
+}
+
+#[test]
 fn results_that_nobody_can_name_are_no_success() {
     let desk = Desk::new();
     let done = RunStatus::Completed;

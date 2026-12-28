@@ -2230,30 +2230,28 @@ impl Printer {
     }
 
     fn print(&mut self, run_id: &str, progress: RunProgress) {
+        // Send the original masked event to automation before the terminal restores names.
+        if let Some(json) = &mut self.json {
+            json.emit_progress(run_id, &progress);
+            return;
+        }
         if let RunProgress::Agent { role, event } = progress {
             for (role, event) in self.live.next(&role, event) {
                 let event = event.on_screen();
-                self.print_shown(run_id, &RunProgress::Agent { role, event });
+                print_progress(&RunProgress::Agent { role, event });
             }
             return;
         }
-        self.finish(run_id);
+        self.finish();
         let shown = self.view.all(progress).on_screen();
-        self.print_shown(run_id, &shown);
+        print_progress(&shown);
     }
 
     /// Prints the end of an answer that broke off in the middle of a word.
-    fn finish(&mut self, run_id: &str) {
+    fn finish(&mut self) {
         if let Some((role, event)) = self.live.finish() {
             let event = event.on_screen();
-            self.print_shown(run_id, &RunProgress::Agent { role, event });
-        }
-    }
-
-    fn print_shown(&mut self, run_id: &str, progress: &RunProgress) {
-        match &mut self.json {
-            Some(json) => json.emit_progress(run_id, progress),
-            None => print_progress(progress),
+            print_progress(&RunProgress::Agent { role, event });
         }
     }
 }
