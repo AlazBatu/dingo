@@ -22,6 +22,7 @@ pub mod columns;
 mod csv;
 mod decode;
 mod detect;
+mod edit;
 mod files;
 mod fold;
 mod folder;
@@ -64,8 +65,26 @@ pub enum Error {
     /// The text must not be given to an agent.
     #[error("the text was not masked: {0}")]
     Text(String),
+    /// The lines, counted from 1, with a value of which nobody can say what the copy has for it.
+    #[error("{}", unclear(.0))]
+    Unclear(Vec<usize>),
     #[error("{0}")]
     Folder(&'static str),
     #[error("{0}")]
     Io(#[from] std::io::Error),
+}
+
+/// Without a value, because it can get into a log.
+fn unclear(lines: &[usize]) -> String {
+    const MOST: usize = 5;
+    let shown = lines.iter().take(MOST).map(usize::to_string);
+    let mut shown = shown.collect::<Vec<_>>().join(", ");
+    if lines.len() > MOST {
+        shown.push_str(" and more");
+    }
+    let (word, has) = match lines {
+        [_] => ("Line", "has"),
+        _ => ("Lines", "have"),
+    };
+    format!("{word} {shown} {has} a word or number that is hidden from the agent in one place, and is open or means something else in another. Dingo cannot tell which one you mean. Write it in another way, or ask the agent to make this change.")
 }

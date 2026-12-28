@@ -342,6 +342,8 @@ fn at_most(path: &Path, max: u64) -> Result<(), String> {
 /// What the page needs to draw `path`. `part` picks a sheet or page, `from` a first row.
 pub fn show(path: &Path, part: usize, from: usize) -> Result<Value, String> {
     let kind = Kind::of(path).ok_or("There is no preview for this kind of file.")?;
+    // Before the text, so that an edit is refused when the file changes while it is read.
+    let version = version(path);
     let mut out = match kind {
         Kind::Media(_) => {
             at_most(path, MAX_MEDIA_BYTES)?;
@@ -361,7 +363,7 @@ pub fn show(path: &Path, part: usize, from: usize) -> Result<Value, String> {
         }
     };
     out["kind"] = json!(kind.name());
-    out["version"] = json!(version(path));
+    out["version"] = json!(version);
     Ok(out)
 }
 
@@ -435,14 +437,29 @@ fn media_before(
     Ok((content_type, out.stdout))
 }
 
-/// Replaces a text file, unless someone changed it since `seen` was read.
-pub fn save(path: &Path, text: &str, seen: &str) -> Result<String, String> {
+fn check_seen(path: &Path, seen: &str) -> Result<(), String> {
     if !matches!(Kind::of(path), Some(Kind::Text(_))) {
         return Err("Only text files can be edited here.".into());
     }
     if version(path) != seen {
         return Err("The file changed meanwhile. Open it again before you edit it.".into());
     }
+    Ok(())
+}
+
+/// The text that the user saw as `seen`, before their edit replaces it.
+pub fn read_seen(path: &Path, seen: &str) -> Result<String, String> {
+    check_seen(path, seen)?;
+    at_most(path, MAX_TEXT_BYTES)?;
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    check_seen(path, seen)?;
+    String::from_utf8(bytes)
+        .map_err(|_| "This file is not saved as UTF-8, so it cannot be edited here.".into())
+}
+
+/// Replaces a text file, unless someone changed it since `seen` was read.
+pub fn save(path: &Path, text: &str, seen: &str) -> Result<String, String> {
+    check_seen(path, seen)?;
     let meta = path.metadata().map_err(|e| e.to_string())?;
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let part = path.with_file_name(format!(".{name}.{}.part", uuid::Uuid::new_v4()));

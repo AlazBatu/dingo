@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use dingo_core::adapter::{AgentEvent, ProviderId};
 use dingo_core::engine::{RunProgress, RunStatus};
 use dingo_core::private_chat::UserText;
+use dingo_core::private_workspace::columns::{self, Holds};
 use dingo_core::private_workspace::names::{Answer, Answered};
 use dingo_core::private_workspace::{KeySource, PrivateWorkspaces};
 use dingo_core::server::ServerMessage;
@@ -37,6 +38,11 @@ impl Drop for Desk {
 
 impl Desk {
     fn new() -> Self {
+        Self::with_table(None)
+    }
+
+    /// A real folder that also has this table of companies and numbers.
+    fn with_table(table: Option<&str>) -> Self {
         let base = fs::canonicalize(std::env::temp_dir()).unwrap();
         let base = base.join(format!("dingo-pt-{}", dingo_core::store::now_ms()));
         let base = base.with_extension(crate::new_uuid_v4());
@@ -47,6 +53,9 @@ impl Desk {
         fs::write(&key, "0f".repeat(32)).unwrap();
         fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
         fs::write(base.join("real/notlar.md"), format!("{PERSON} aradı.\n")).unwrap();
+        if let Some(table) = table {
+            fs::write(base.join("real/liste.csv"), table).unwrap();
+        }
         let data = base.join("data");
         let store = SqliteStore::open(&data.join("state.db")).unwrap();
         let all = PrivateWorkspaces::with_keys(&data, KeySource::File(key));
@@ -55,6 +64,23 @@ impl Desk {
             if made.ready {
                 break made.work;
             }
+            let tables = made.unconfirmed_tables().map(|one| one.place.clone());
+            let tables: Vec<_> = tables.collect();
+            if !tables.is_empty() {
+                let real = base.join("real");
+                all.confirm_headers(&made, &real, &tables).unwrap();
+                continue;
+            }
+            let columns = made.open_columns().map(|column| columns::Answer {
+                column: column.name.clone(),
+                place: None,
+                holds: match column.name.as_str() {
+                    "Firma" => Holds::Company,
+                    label => Holds::Kind(label.to_owned()),
+                },
+            });
+            let columns: Vec<_> = columns.collect();
+            all.answer_columns(&made, &columns).unwrap();
             let open = made.names.open.iter().map(|one| Answered {
                 name: one.name.clone(),
                 answer: match one.name == PERSON {
@@ -96,6 +122,12 @@ impl Desk {
 
     fn get(&self, path: &str) -> Value {
         local_request(&self.data(), "GET", path, None).unwrap()
+    }
+
+    /// Saves what the user has made of a file, as the page does.
+    fn save(&self, shown: &str, text: &str, version: &Value) -> Result<Value, String> {
+        let edit = json!({"text":text,"version":version});
+        local_request(&self.data(), "POST", &file_path(shown), Some(&edit))
     }
 
     fn export(&self, file: &Path, real_names: bool) -> Result<(), String> {
@@ -204,6 +236,16 @@ fn a_file_is_edited_with_the_real_names_and_the_copy_gets_pseudonyms() {
     assert_eq!(fs::read_to_string(&file).unwrap(), masked);
     assert_eq!(saved["text"], text);
     assert!(saved["note"].as_str().unwrap().contains("your own folder"));
+    let note = saved["note"].as_str().unwrap();
+    assert!(note.ends_with("the agent can read a new one."), "{note}");
+
+    // A name that nobody knows is no reason to refuse, and the page does not say that all is hidden.
+    let text = format!("{text}Zerrin Bulut da gelsin.\n");
+    let saved = save(&text, &saved["version"]).unwrap();
+    let masked = format!("{masked}Zerrin Bulut da gelsin.\n");
+    assert_eq!(fs::read_to_string(&file).unwrap(), masked);
+    let note = saved["note"].as_str().unwrap();
+    assert!(note.ends_with("the agent can read a new one."), "{note}");
     assert_eq!(desk.get(&path)["text"], text);
 
     // The agent was faster.
@@ -216,6 +258,114 @@ fn a_file_is_edited_with_the_real_names_and_the_copy_gets_pseudonyms() {
     let original = fs::read_to_string(desk.base.join("real/notlar.md")).unwrap();
     assert_eq!(original, format!("{PERSON} aradı.\n"));
     desk.check_store();
+}
+
+/// The search for names leaves these open in a message, but the copy has pseudonyms for them.
+const SHORT: &str = "Firma,Sicil\nLG,42\nHP,1250\n";
+
+/// The pseudonyms of a row of [`SHORT`].
+fn codes(desk: &Desk, row: usize) -> [String; 2] {
+    let table = fs::read_to_string(desk.run.project_root.join("liste.csv")).unwrap();
+    let row = table.lines().nth(row).unwrap().split(',');
+    let codes: Vec<_> = row.map(str::to_owned).collect();
+    codes.try_into().unwrap()
+}
+
+#[test]
+fn an_edit_keeps_short_names_and_numbers_hidden() {
+    let desk = Desk::with_table(Some(SHORT));
+    let ([lg, s42], [hp, s1250]) = (codes(&desk, 1), codes(&desk, 2));
+    let file = desk.run.project_root.join("plan.md");
+    let before = format!("# Plan\n{lg}: {s42}\n{hp}: {s1250}\nson\n");
+    fs::write(&file, &before).unwrap();
+    let on_disk = || fs::read_to_string(&file).unwrap();
+    let path = file_path("plan.md");
+
+    let got = desk.get(&path);
+    let shown = "# Plan\nLG: 42\nHP: 1250\nson\n";
+    assert_eq!(got["text"], shown);
+    let same = desk.save("plan.md", shown, &got["version"]).unwrap();
+    assert_eq!(on_disk(), before);
+
+    // Something else changes, then lines and values move and are there twice.
+    let text = "# Yeni plan\nLG: 42\nHP: 1250\nson\n";
+    let saved = desk.save("plan.md", text, &same["version"]).unwrap();
+    assert_eq!(on_disk(), before.replace("# Plan", "# Yeni plan"));
+    assert_eq!(saved["text"], text);
+    let text = "HP: 1250\nson\nLG: 42\nLG: 42\n1250, 42, HP ve LG\n";
+    let saved = desk.save("plan.md", text, &saved["version"]).unwrap();
+    let masked =
+        format!("{hp}: {s1250}\nson\n{lg}: {s42}\n{lg}: {s42}\n{s1250}, {s42}, {hp} ve {lg}\n");
+    assert_eq!(on_disk(), masked);
+    assert_eq!(saved["text"], text);
+
+    // Opened again it is what the user wrote, and the next edit starts from there.
+    let again = desk.get(&path);
+    assert_eq!(
+        (&again["text"], &again["version"]),
+        (&saved["text"], &saved["version"])
+    );
+    let cut = desk.save("plan.md", "son\n", &again["version"]).unwrap();
+    assert_eq!(on_disk(), "son\n");
+    let back = desk
+        .save("plan.md", "son\nLG: 1250\n", &cut["version"])
+        .unwrap();
+    assert_eq!(on_disk(), format!("son\n{lg}: {s1250}\n"));
+    assert_eq!(back["text"], "son\nLG: 1250\n");
+}
+
+#[test]
+fn an_edit_with_an_unclear_value_writes_nothing() {
+    let desk = Desk::with_table(Some(SHORT));
+    let [_, sicil] = codes(&desk, 1);
+    let file = desk.run.project_root.join("plan.md");
+    let before = format!("Sicil: {sicil}\nSayfa: 42\n");
+    fs::write(&file, &before).unwrap();
+    let got = desk.get(&file_path("plan.md"));
+    let text = "Sicil: 42\nSayfa: 42\nToplam 42\n";
+    let refused = desk.save("plan.md", text, &got["version"]).unwrap_err();
+    assert!(
+        refused.starts_with("The file was not changed. Line 3 has a word or number"),
+        "{refused}"
+    );
+    assert!(
+        !refused.contains("42") && !refused.contains("Toplam"),
+        "{refused}"
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), before);
+    // The file is as the page knows it, so the user can go on with their text.
+    let text = "Sayfa: 42\nToplam yok\nSicil: 42\n";
+    desk.save("plan.md", text, &got["version"]).unwrap();
+    let masked = format!("Sayfa: 42\nToplam yok\nSicil: {sicil}\n");
+    assert_eq!(fs::read_to_string(&file).unwrap(), masked);
+
+    // The agent was faster. What it wrote stays, and nothing is masked by the older file.
+    let version = desk.get(&file_path("plan.md"))["version"].clone();
+    let newer = "ajan yazdı, daha uzun bir metin, başka satır yok\n";
+    fs::write(&file, newer).unwrap();
+    let refused = desk.save("plan.md", "LG 42\n", &version).unwrap_err();
+    assert!(refused.contains("changed meanwhile"), "{refused}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), newer);
+}
+
+#[test]
+fn an_ordinary_session_keeps_the_pseudonyms_that_it_shows() {
+    let desk = Desk::with_table(Some(SHORT));
+    let [lg, s42] = codes(&desk, 1);
+    let mut run = desk.run.clone();
+    run.id = "run-2".into();
+    run.project_root = desk.base.clone();
+    desk.store.insert_run(&run).unwrap();
+    let file = desk.run.project_root.join("plan.md");
+    let before = format!("{lg}: {s42}\n");
+    fs::write(&file, &before).unwrap();
+    let path = file_path(file.to_str().unwrap()).replace("run-1", "run-2");
+    let seen = desk.get(&path);
+    assert_eq!(seen["text"], before);
+    let edit = json!({"text":format!("yeni\n{before}LG\n"),"version":seen["version"]});
+    local_request(&desk.data(), "POST", &path, Some(&edit)).unwrap();
+    let masked = format!("yeni\n{before}{lg}\n");
+    assert_eq!(fs::read_to_string(&file).unwrap(), masked);
 }
 
 #[test]

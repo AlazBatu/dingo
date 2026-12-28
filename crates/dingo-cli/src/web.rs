@@ -5009,8 +5009,9 @@ fn api_run_file(
         let (Some(text), Some(seen)) = (edit["text"].as_str(), edit["version"].as_str()) else {
             return Err("missing text or version".into());
         };
+        let copy = crate::preview::read_seen(&path, seen)?;
         // The folder of the file decides, since an ordinary project can have a masked copy in it.
-        let accepted = UserText::from(text).accept(data_dir, folder);
+        let accepted = UserText::from(text).accept_edit(data_dir, folder, &copy, view.is_private());
         let accepted = accepted.map_err(|why| {
             let why = why.to_string();
             let why = why.trim_start_matches(private_chat::NOT_SENT);
@@ -5019,11 +5020,17 @@ fn api_run_file(
         let version = crate::preview::save(&path, accepted.text(), seen)?;
         let mut saved = serde_json::json!({ "ok": true, "version": version });
         if view.is_private() {
-            let left = private_chat::about_left(accepted.left());
-            let left = left.map(|left| format!(" {left}")).unwrap_or_default();
+            // The count is of names that Dingo knows. It cannot count the others.
+            let left = match accepted.left().unwrap_or(0) {
+                0 => String::new(),
+                1 => " One that it knows may still show at 1 place.".to_owned(),
+                left => format!(" One that it knows may still show at {left} places."),
+            };
+            // The edit can have put new names into the vault.
+            let view = View::of(data_dir, &run.project_root);
             saved["text"] = serde_json::json!(view.text(accepted.text()));
             saved["note"] = serde_json::json!(format!(
-                "Saved for the agent. The file in your own folder stays as it was.{left}"
+                "Saved for the agent. The file in your own folder stays as it was. Dingo hides only names it knows, so the agent can read a new one.{left}"
             ));
         }
         return Ok(saved);
