@@ -10,6 +10,7 @@ Every request is intercepted. No real sessions, messages or Git operations.
 
 import re
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -7912,7 +7913,7 @@ def test_sent_message_when_the_answer_fails():
 
 
 def main(words):
-    """Runs the tests in the named engines, or in both, one after the other."""
+    """Runs the tests in the named engines, or in both, each engine in its own process."""
     global engine
     asked = [word for word in words if word not in ENGINES]
     tests = [run for name, run in globals().items() if name.startswith("test_")
@@ -7920,11 +7921,18 @@ def main(words):
     # It leaves its sessions and settings behind, so it comes last.
     tests.sort(key=lambda run: run is test_workspace)
     assert tests, f"no test has one of these words: {asked}"
-    for engine in [name for name in ENGINES if name in words] or ENGINES:
-        for run in tests:
-            began = time.monotonic()
-            run()
-            print(f"{engine}: {run.__name__} passed in {time.monotonic() - began:.0f} s", flush=True)
+    engines = [name for name in ENGINES if name in words] or list(ENGINES)
+    if len(engines) > 1:
+        for name in engines:
+            result = subprocess.run([sys.executable, str(Path(__file__).resolve()), *asked, name])
+            if result.returncode:
+                sys.exit(result.returncode)
+        return
+    engine = engines[0]
+    for run in tests:
+        began = time.monotonic()
+        run()
+        print(f"{engine}: {run.__name__} passed in {time.monotonic() - began:.0f} s", flush=True)
 
 
 if __name__ == "__main__":
