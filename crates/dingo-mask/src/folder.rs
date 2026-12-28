@@ -201,6 +201,7 @@ pub fn unmask(
 ) -> Result<Report> {
     check(source, target, vault, existing)?;
     let walk = Walk::of(source)?;
+    let rules = &rules.for_unmasking();
     let mut report = Report {
         left_out: walk.left_out.iter().map(|parts| parts.join("/")).collect(),
         ..Report::default()
