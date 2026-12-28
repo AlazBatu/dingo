@@ -215,27 +215,34 @@ fn child(xml: &Xml<'_>, cell: &CellAt, name: &str) -> Option<usize> {
     (cell.open + 1..cell.close).find(|at| xml.is_open(*at, name))
 }
 
-/// The text of the cells in the header row, by column.
+/// The text of the cells in the header row, by column, and whether [`texts`] has it too.
 pub fn headers(
     xml: &Xml<'_>,
     strings: &Strings,
     header_row: u32,
-) -> Result<BTreeMap<u32, String>, Refusal> {
+) -> Result<BTreeMap<u32, (String, bool)>, Refusal> {
     let mut headers = BTreeMap::new();
     for cell in cells(xml)?.iter().filter(|cell| cell.row == header_row) {
         if let Some(text) = cell_text(xml, strings, cell)? {
-            headers.insert(cell.column, text);
+            headers.insert(cell.column, (text, !is_fixed(xml, cell)?));
         }
     }
     Ok(headers)
 }
 
-/// The text of every cell with its row and column. A cell with True, False or an error in it is left
-/// out, because masking never changes one.
+/// Whether a cell has True, False or an error in it, which masking never changes.
+fn is_fixed(xml: &Xml<'_>, cell: &CellAt) -> Result<bool, Refusal> {
+    Ok(matches!(
+        xml.attr(cell.open, "t")?.as_deref(),
+        Some("b" | "e")
+    ))
+}
+
+/// The text of every cell that masking can change, with its row and column.
 pub fn texts(xml: &Xml<'_>, strings: &Strings) -> Result<Vec<(u32, u32, String)>, Refusal> {
     let mut texts = Vec::new();
     for cell in cells(xml)? {
-        if matches!(xml.attr(cell.open, "t")?.as_deref(), Some("b" | "e")) {
+        if is_fixed(xml, &cell)? {
             continue;
         }
         if let Some(text) = cell_text(xml, strings, &cell)? {

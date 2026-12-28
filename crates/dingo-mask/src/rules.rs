@@ -1,4 +1,14 @@
 //! The rules file: what the columns of which files hold.
+//!
+//! A file that somebody writes by hand says it for every table that fits a pattern, and the row with
+//! the names of the columns is `header_row`, or the first. Whoever writes the name of a column
+//! there has seen it, so nothing more is asked, and such a file works as it always did.
+//!
+//! A screen asks about each table instead. What the user confirms there is kept as `header_row` with
+//! its `headings`, and `only_confirmed = true` stands at the top. Then the columns of a table only
+//! count as long as exactly these headings stand in the row. In every other table masking hides
+//! all, also where a rule of the same file names a column: a file that lost its header has data in
+//! that row. `headings` alone turn `only_confirmed` on too.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -140,12 +150,16 @@ pub(crate) enum Rule {
 
 /// The rules of a folder. Its `Debug` output has no name of a column, a sheet or a file.
 #[derive(Default, Clone)]
-pub struct Rules(Vec<FileRules>);
+pub struct Rules {
+    /// Whether a table without confirmed headings is hidden as a whole.
+    only_confirmed: bool,
+    files: Vec<FileRules>,
+}
 
 impl fmt::Debug for Rules {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Rules")
-            .field("files", &self.0.len())
+            .field("files", &self.files.len())
             .finish_non_exhaustive()
     }
 }
@@ -158,17 +172,21 @@ struct FileRules {
     whole_path: bool,
     sheet: Option<(String, GlobMatcher)>,
     style: Option<Style>,
+    /// The keys of the confirmed headings. None are never the same as those of a table.
+    headings: BTreeSet<String>,
     columns: BTreeMap<String, Rule>,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawRules {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    only_confirmed: bool,
     #[serde(default)]
     file: Vec<RawFile>,
 }
 
-#[derive(Default, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawFile {
     r#match: String,
@@ -176,6 +194,9 @@ struct RawFile {
     sheet: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     header_row: Option<u32>,
+    /// What the user confirmed to stand in that row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    headings: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     decimal: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -205,20 +226,30 @@ impl Rules {
             let line = before.matches('\n').count() + 1;
             Error::Rules(format!("line {line}: {}", without_names(err.message())))
         })?;
-        Self::of(raw.file)
+        Self::of(raw)
     }
 
-    fn of(raw: Vec<RawFile>) -> Result<Self> {
-        let files = raw.into_iter().zip(1..);
+    fn of(raw: RawRules) -> Result<Self> {
+        let is_confirmed = raw.file.iter().any(|file| file.headings.is_some());
+        let files = raw.file.into_iter().zip(1..);
         let files = files.map(|(raw, number)| FileRules::parse(raw, number));
-        files.collect::<Result<_>>().map(Self)
+        Ok(Self {
+            only_confirmed: raw.only_confirmed || is_confirmed,
+            files: files.collect::<Result<_>>()?,
+        })
+    }
+
+    fn raw(&self) -> RawRules {
+        RawRules {
+            only_confirmed: self.only_confirmed,
+            file: self.files.iter().map(|rules| rules.raw.clone()).collect(),
+        }
     }
 
     /// The text of a `dingo-mask.toml` with these rules. Comments of a file that they were read
     /// from are not in it.
     pub fn to_toml(&self) -> Result<String> {
-        let file = self.0.iter().map(|rules| rules.raw.clone()).collect();
-        let text = toml::to_string(&RawRules { file });
+        let text = toml::to_string(&self.raw());
         // The error would repeat a name.
         let text = text.map_err(|_| Error::Rules("they cannot be written".to_owned()))?;
         Ok(format!("{ABOUT}{text}"))
@@ -229,29 +260,36 @@ impl Rules {
         files::replace(path, self.to_toml()?.as_bytes())
     }
 
-    /// Says in which row of a table the names of its columns are, counted from 1.
+    /// Says in which row of a table the names of its columns are, counted from 1. The user has to
+    /// see and [confirm](crate::columns::confirm) that row, and until then the table is hidden.
     pub fn set_header_row(&mut self, place: &Place, row: u32) -> Result<()> {
         let mut raw = self.raw();
-        section(&mut raw, place).header_row = Some(row);
+        raw.only_confirmed = true;
+        let own = section(&mut raw.file, place);
+        (own.header_row, own.headings) = (Some(row), None);
         *self = Self::of(raw)?;
         Ok(())
     }
 
-    fn raw(&self) -> Vec<RawFile> {
-        self.0.iter().map(|rules| rules.raw.clone()).collect()
+    /// The same rules for every table, confirmed or not. An agent can add a column to a masked
+    /// table, and its amounts have to be turned back all the same.
+    pub(crate) fn for_unmasking(&self) -> Self {
+        Self {
+            only_confirmed: false,
+            ..self.clone()
+        }
     }
 
     /// These rules with `changes`, which win over what was there.
     pub(crate) fn with(&self, changes: &Changes<'_>) -> Result<Self> {
-        let mut raw = self.raw();
+        let mut rules = self.raw();
+        let raw = &mut rules.file;
         let everywhere = changes.everywhere.iter();
         let everywhere: BTreeSet<_> = everywhere.map(|(name, _)| header_key(name)).collect();
-        raw.retain_mut(|file| {
-            let before = file.columns.len();
-            file.columns
-                .retain(|name, _| !everywhere.contains(&header_key(name)));
-            file.columns.len() == before || !file.says_nothing()
-        });
+        for file in raw.iter_mut() {
+            let columns = &mut file.columns;
+            columns.retain(|name, _| !everywhere.contains(&header_key(name)));
+        }
         if !changes.everywhere.is_empty() {
             let all = |file: &RawFile| file.r#match == "*" && file.sheet.is_none();
             let at = raw.iter().position(all).unwrap_or_else(|| {
@@ -265,23 +303,24 @@ impl Rules {
             raw[at].columns.extend(new);
         }
         for (place, name, holds) in &changes.here {
-            let columns = &mut section(&mut raw, place).columns;
+            let columns = &mut section(raw, place).columns;
             let key = header_key(name);
             columns.retain(|name, _| header_key(name) != key);
             columns.insert(name.clone(), holds.clone());
         }
-        for (place, row) in &changes.header_rows {
-            section(&mut raw, place).header_row = Some(*row);
+        for (place, row, headings) in &changes.confirmed {
+            let own = section(raw, place);
+            (own.header_row, own.headings) = (Some(*row), Some(headings.to_vec()));
         }
         for place in &changes.with_comma {
-            section(&mut raw, place).decimal = Some(",".to_owned());
+            section(raw, place).decimal = Some(",".to_owned());
         }
-        Self::of(raw)
+        Self::of(rules)
     }
 
-    /// What these rules say about a column of `place`.
+    /// What these rules say about a column of `place` when its header is confirmed.
     pub(crate) fn holds(&self, place: &Place, column: &str) -> Option<Holds> {
-        self.at(place).rule(column).map(Holds::of)
+        self.at(place).named(column).map(Holds::of)
     }
 
     pub(crate) fn at(&self, place: &Place) -> Table<'_> {
@@ -290,14 +329,18 @@ impl Rules {
 
     /// The names of columns and sheets that the rules show to the agent.
     pub(crate) fn shown(&self) -> impl Iterator<Item = &str> {
-        let columns = self.0.iter().flat_map(|rules| rules.raw.columns.keys());
-        let sheets = self.0.iter().filter_map(|rules| rules.raw.sheet.as_ref());
+        let columns = self.files.iter();
+        let columns = columns.flat_map(|rules| rules.raw.columns.keys());
+        let sheets = self
+            .files
+            .iter()
+            .filter_map(|rules| rules.raw.sheet.as_ref());
         columns.chain(sheets).map(String::as_str)
     }
 
     /// The labels that columns of these rules give to their pseudonyms.
     pub(crate) fn labels(&self) -> impl Iterator<Item = &str> {
-        let columns = self.0.iter().flat_map(|rules| rules.columns.values());
+        let columns = self.files.iter().flat_map(|rules| rules.columns.values());
         columns.filter_map(|rule| match rule {
             Rule::Kind(label) => Some(label.as_str()),
             _ => None,
@@ -307,17 +350,21 @@ impl Rules {
     /// The rules for one table: a csv file, or one sheet of a workbook. `path` is the real path
     /// inside the folder, with `/` between its parts.
     pub(crate) fn table(&self, path: &str, sheet: Option<&str>) -> Table<'_> {
+        let name = name_key(path.rsplit('/').next().unwrap_or(path));
+        let (path, sheet) = (name_key(path), sheet.map(name_key));
         let fits = |rules: &&FileRules| {
-            let name = path.rsplit('/').next().unwrap_or(path);
-            let sheet_fits = match (&rules.sheet, sheet) {
+            let sheet_fits = match (&rules.sheet, &sheet) {
                 (None, _) => true,
-                (Some((_, glob)), Some(sheet)) => glob.is_match(name_key(sheet)),
+                (Some((_, glob)), Some(sheet)) => glob.is_match(sheet),
                 (Some(_), None) => false,
             };
-            let path = if rules.whole_path { path } else { name };
-            sheet_fits && rules.file.is_match(name_key(path))
+            let path = if rules.whole_path { &path } else { &name };
+            sheet_fits && rules.file.is_match(path)
         };
-        Table(self.0.iter().filter(fits).collect())
+        Table {
+            files: self.files.iter().filter(fits).collect(),
+            is_open: !self.only_confirmed,
+        }
     }
 }
 
@@ -328,7 +375,8 @@ pub(crate) struct Changes<'a> {
     pub everywhere: Vec<(String, Holds)>,
     /// Columns of one table. They count before the others.
     pub here: Vec<(&'a Place, String, Holds)>,
-    pub header_rows: Vec<(&'a Place, u32)>,
+    /// The header rows that the user confirmed, with what stands in them.
+    pub confirmed: Vec<(&'a Place, u32, &'a [String])>,
     /// Csv files that write their numbers as `1.234,50`.
     pub with_comma: Vec<&'a Place>,
 }
@@ -369,6 +417,7 @@ fn only(name: &str) -> String {
 const ABOUT: &str = "\
 # What the columns of your files hold. dingo-mask reads it for mask and unmask.
 # The pattern {a.csv,/} is only the file a.csv in the folder itself, not one in a folder below.
+# With only_confirmed a table is hidden as a whole when other headings stand in its header_row.
 
 ";
 
@@ -394,12 +443,41 @@ fn without_names(message: &str) -> String {
 
 /// The rules that fit one table. Where several name the same thing, the first one counts.
 #[derive(Clone)]
-pub(crate) struct Table<'a>(Vec<&'a FileRules>);
+pub(crate) struct Table<'a> {
+    files: Vec<&'a FileRules>,
+    /// Whether the rules of the columns count.
+    is_open: bool,
+}
 
 impl<'a> Table<'a> {
+    /// Nothing as long as [`Table::with_header`] has not seen the headings that were confirmed.
     pub fn rule(&self, header: &str) -> Option<&'a Rule> {
+        self.named(header).filter(|_| self.is_open)
+    }
+
+    fn named(&self, header: &str) -> Option<&'a Rule> {
         let key = header_key(header);
-        self.0.iter().find_map(|rules| rules.columns.get(&key))
+        self.files.iter().find_map(|rules| rules.columns.get(&key))
+    }
+
+    /// The rules for the table when these are the cells of its header row.
+    pub fn with_header(mut self, cells: &[impl AsRef<str>]) -> Self {
+        self.is_open = self.is_open || self.is_confirmed(cells);
+        self
+    }
+
+    /// Whether the user confirmed exactly these cells of the header row. One that is missing counts
+    /// too: a row with data can have one word of the header and nothing else.
+    pub fn is_confirmed(&self, cells: &[impl AsRef<str>]) -> bool {
+        let cells = cells.iter().map(|cell| header_key(cell.as_ref()));
+        let cells: BTreeSet<_> = cells.filter(|cell| !cell.is_empty()).collect();
+        let mut files = self.files.iter();
+        let own = files.find(|rules| rules.raw.header_row.is_some());
+        !cells.is_empty() && own.is_some_and(|own| own.headings == cells)
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.is_open
     }
 
     /// The row with the names of the columns, counted from 1.
@@ -408,7 +486,7 @@ impl<'a> Table<'a> {
     }
 
     pub fn given_header_row(&self) -> Option<u32> {
-        self.0.iter().find_map(|rules| rules.raw.header_row)
+        self.files.iter().find_map(|rules| rules.raw.header_row)
     }
 
     pub fn style(&self) -> Style {
@@ -416,25 +494,25 @@ impl<'a> Table<'a> {
     }
 
     pub fn given_style(&self) -> Option<Style> {
-        self.0.iter().find_map(|rules| rules.style)
+        self.files.iter().find_map(|rules| rules.style)
     }
 
     pub fn delimiter(&self) -> Option<char> {
-        self.0.iter().find_map(|rules| rules.raw.delimiter)
+        self.files.iter().find_map(|rules| rules.raw.delimiter)
     }
 
     /// Whether comments, titles and other text outside the cells are free text. Without this they
     /// are hidden as a whole.
     pub fn other_text(&self) -> bool {
         let is_text = |rules: &&FileRules| rules.raw.other_text == Some(OtherText::Text);
-        self.0.iter().any(is_text)
+        self.files.iter().any(is_text)
     }
 
     /// Whether the user wrote exactly this name of a sheet.
     pub fn names_sheet(&self, sheet: &str) -> bool {
         let key = name_key(sheet);
         let named = |rules: &&FileRules| rules.sheet.as_ref().is_some_and(|(name, _)| *name == key);
-        self.0.iter().any(named)
+        self.files.iter().any(named)
     }
 }
 
@@ -447,20 +525,6 @@ pub(crate) fn header_key(header: &str) -> String {
 /// differs: `ID` and `id`.
 fn name_key(name: &str) -> String {
     fold::same_value_key(name).replace('ı', "i")
-}
-
-impl RawFile {
-    /// Whether nothing is left of what an answer once put here.
-    fn says_nothing(&self) -> bool {
-        // The name of a sheet alone shows it to the agent.
-        let is_pattern = |sheet: &String| sheet.starts_with('{');
-        let own = Self {
-            r#match: self.r#match.clone(),
-            sheet: self.sheet.clone().filter(is_pattern),
-            ..Self::default()
-        };
-        *self == own
-    }
 }
 
 impl FileRules {
@@ -484,6 +548,9 @@ impl FileRules {
         if raw.header_row == Some(0) {
             return Err(Error::Rules("header_row counts from 1".to_owned()));
         }
+        if raw.headings.is_some() && raw.header_row.is_none() {
+            return Err(Error::Rules("headings need a header_row".to_owned()));
+        }
         if raw
             .delimiter
             .is_some_and(|c| !c.is_ascii() || matches!(c, '"' | '\n' | '\r'))
@@ -497,6 +564,12 @@ impl FileRules {
             file: glob(&name_key(&raw.r#match))?,
             sheet: sheet.transpose()?,
             style,
+            headings: raw
+                .headings
+                .iter()
+                .flatten()
+                .map(|name| header_key(name))
+                .collect(),
             columns,
             raw,
         })
@@ -569,6 +642,7 @@ mod tests {
             ("[[file]]\nmatch = \"[\"", "pattern"),
             ("[[file]]\nmatch = \"*\"\ndecimal = \";\"", "decimal"),
             ("[[file]]\nmatch = \"*\"\nheader_row = 0", "header_row"),
+            ("[[file]]\nmatch = \"*\"\nheadings = [\"A\"]", "header_row"),
         ] {
             let err = Rules::parse(text).unwrap_err().to_string();
             assert!(err.contains(part), "{err}");
