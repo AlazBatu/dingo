@@ -90,6 +90,8 @@ pub enum Error {
     Damaged,
     #[error("This folder has the real names of private sessions. Nothing may start here.")]
     Secret,
+    #[error("This path leads to another place than it says. Nothing may start here.")]
+    Unclear,
     #[error("The private session is not ready: its copy is not finished, or questions are open.")]
     NotReady,
     #[error("The real folder of this private session was moved, replaced or deleted. Put it back, or start a new session.")]
@@ -284,13 +286,25 @@ impl PrivateWorkspaces {
     /// Whether `work_dir` belongs to a private session, and what has to be closed there. Everything
     /// that is not sure is an error, and then nothing may start: a private session never runs open.
     pub fn locked(&self, work_dir: &Path) -> Result<Lock> {
-        if self.below(SECRETS, work_dir)?.is_some() {
+        let secret = self.below(SECRETS, work_dir)?;
+        if secret.written.is_some() || secret.real.is_some() {
             return Err(Error::Secret);
         }
-        let Some(rest) = self.below(COPIES, work_dir)? else {
-            return Ok(Lock::NotPrivate);
+        let below = self.below(COPIES, work_dir)?;
+        let Some(real) = &below.real else {
+            let is_apart = below.written.is_none();
+            return is_apart.then_some(Lock::NotPrivate).ok_or(Error::Unclear);
         };
-        let session = rest.components().next().ok_or(Error::NoRecord)?;
+        // Only where the path really leads says which session it is. Through `..` or a link it can
+        // name another one, and then whoever uses it may mean that one.
+        let session = real.components().next();
+        if below
+            .written
+            .is_some_and(|written| written.components().next() != session)
+        {
+            return Err(Error::Unclear);
+        }
+        let session = session.ok_or(Error::NoRecord)?;
         let session = session.as_os_str().to_str().ok_or(Error::NoRecord)?;
         let record = Record::read(&self.record_path(session)?, session)?;
         record.check_usable()?;
@@ -375,18 +389,15 @@ impl PrivateWorkspaces {
         checked.map_err(|_| Error::CannotClose)
     }
 
-    /// Where `path` lies below one of the two places, or nothing when it lies elsewhere.
-    fn below(&self, place: &str, path: &Path) -> Result<Option<PathBuf>> {
+    /// Where `path` lies below one of the two places.
+    fn below(&self, place: &str, path: &Path) -> Result<Below> {
         let place = self.data.join(place);
-        // As it is written, in case the place is gone or was replaced.
         let written = std::path::absolute(path)?;
-        if let Ok(rest) = written.strip_prefix(std::path::absolute(&place)?) {
-            return Ok(Some(rest.to_owned()));
-        }
-        Ok(files::inside(
-            &files::resolve(path)?,
-            &files::resolve(&place)?,
-        ))
+        let written = written.strip_prefix(std::path::absolute(&place)?);
+        Ok(Below {
+            written: written.ok().map(Path::to_owned),
+            real: files::inside(&files::resolve(path)?, &files::resolve(&place)?),
+        })
     }
 
     fn work(&self, session: &str) -> PathBuf {
@@ -425,6 +436,14 @@ impl PrivateWorkspaces {
         }
         Ok(Vault::open_to_write(&path, &self.keys)?)
     }
+}
+
+/// The path inside of a place, or nothing where it lies elsewhere.
+struct Below {
+    /// As it is written, with every `..` and link in it.
+    written: Option<PathBuf>,
+    /// Where it leads.
+    real: Option<PathBuf>,
 }
 
 /// Copies the real folder without the results of earlier sessions, which `dingo-mask` cannot leave

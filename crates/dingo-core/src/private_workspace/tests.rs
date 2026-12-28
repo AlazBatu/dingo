@@ -393,6 +393,63 @@ mod on_macos {
     }
 
     #[test]
+    fn a_path_through_one_session_never_gets_the_lock_of_it_for_another() {
+        let desk = Desk::new();
+        let all = desk.all();
+        let work = desk.ready("s1").work;
+        desk.write("Başka/liste.csv", LIST);
+        let asking = all.prepare("s2", &desk.path("Başka")).unwrap();
+        assert!(!asking.ready);
+        symlink(&asking.work, work.join("s2")).unwrap();
+        symlink(desk.path("data/private/s2"), desk.path("data/private/link")).unwrap();
+        symlink(desk.path("Başka"), work.join("real")).unwrap();
+        symlink(&asking.work, desk.path("outside")).unwrap();
+        let elsewhere = [
+            "data/private/s1/../s2/work",
+            "data/private/s1/work/../../s2/work",
+            "data/private/s1/../s2/work/not/there",
+            "data/private/s1/../s9/work",
+            "data/private/s1/missing/../../s2/work",
+            "data/private/s1/work/s2",
+            "data/private/s1/work/s2/not/there",
+            "data/private/link/work",
+            "outside",
+            // These lead out of the copies.
+            "data/private/s1/work/real",
+            "data/private/s1/../../../Başka",
+            "data/private/../../Başka",
+            "data/private-vault/../../Başka",
+        ];
+        for path in elsewhere {
+            let lock = all.locked(&desk.path(path));
+            assert!(lock.is_err(), "{path}: {lock:?}");
+        }
+
+        // When the other session is ready, the lock is its own or there is none.
+        for _ in 0..5 {
+            let prepared = all.prepare("s2", &desk.path("Başka")).unwrap();
+            if prepared.ready {
+                break;
+            }
+            desk.answer(&prepared);
+        }
+        let other = Lock::Private {
+            session: "s2".to_owned(),
+            closed: vec![desk.path("Başka"), desk.path("data/private-vault")],
+        };
+        for path in ["data/private/s2/work", "data/private/s2/work/..", "outside"] {
+            assert_eq!(all.locked(&desk.path(path)).unwrap(), other, "{path}");
+        }
+        for path in &elsewhere[..8] {
+            let lock = all.locked(&desk.path(path));
+            assert!(
+                matches!(lock, Err(Error::Unclear | Error::Io(_))),
+                "{path}: {lock:?}"
+            );
+        }
+    }
+
+    #[test]
     fn without_a_sound_record_nothing_starts() {
         let desk = Desk::new();
         let all = desk.all();
