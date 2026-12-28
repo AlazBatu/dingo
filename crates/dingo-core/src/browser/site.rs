@@ -42,6 +42,8 @@ pub(super) struct Site {
 struct State {
     port: u16,
     workspace: PathBuf,
+    /// The one file the browser may have, when it is not the whole workspace.
+    only: Option<PathBuf>,
     policy: PermissionPolicy,
     /// Folder of the page that was opened last.
     folder: Mutex<Option<PathBuf>>,
@@ -53,10 +55,26 @@ struct State {
 
 impl Site {
     pub(super) fn start(workspace: &Path, policy: PermissionPolicy) -> std::io::Result<Self> {
+        Self::serve(workspace, None, policy)
+    }
+
+    /// For a page outside of every workspace: nothing beside it can be read.
+    pub(super) fn start_alone(page: &Path, policy: PermissionPolicy) -> std::io::Result<Self> {
+        let page = page.canonicalize()?;
+        let folder = page.parent().unwrap_or(&page).to_path_buf();
+        Self::serve(&folder, Some(page), policy)
+    }
+
+    fn serve(
+        workspace: &Path,
+        only: Option<PathBuf>,
+        policy: PermissionPolicy,
+    ) -> std::io::Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let state = Arc::new(State {
             port: listener.local_addr()?.port(),
             workspace: workspace.canonicalize()?,
+            only,
             policy,
             folder: Mutex::default(),
             allowed: Mutex::default(),
@@ -263,8 +281,12 @@ impl State {
         let is_plain = inside.components().all(|part| {
             matches!(part, Component::Normal(name) if !name.to_string_lossy().starts_with('.'))
         });
-        (is_plain && real.is_file() && !self.policy.is_path_denied(&real, &self.workspace))
-            .then_some(real)
+        let is_meant = self.only.as_ref().map_or(true, |only| *only == real);
+        (is_plain
+            && is_meant
+            && real.is_file()
+            && !self.policy.is_path_denied(&real, &self.workspace))
+        .then_some(real)
     }
 }
 
@@ -471,6 +493,19 @@ mod tests {
         }
         for path in ["../outside.html", ".env", "/etc/hosts", "pages/link.html"] {
             assert!(site.show(path).is_err(), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_page_outside_the_workspace_gets_nothing_beside_it() {
+        let workspace = Workspace::new();
+        let page = workspace.0.join("ws/pages/a b.html");
+        let site = Site::start_alone(&page, PermissionPolicy::default()).unwrap();
+        site.show("a b.html").unwrap();
+        assert!(get(&site, "/a%20b.html").ends_with("spaced"));
+        for path in ["/", "/app.js", "/shared/style.css"] {
+            let answer = get(&site, path);
+            assert!(answer.starts_with("HTTP/1.1 404"), "{path}: {answer}");
         }
     }
 

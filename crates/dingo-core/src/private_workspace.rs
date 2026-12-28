@@ -161,6 +161,13 @@ pub(crate) fn find(data: Option<&Path>, dir: &Path) -> Result<Option<Found>> {
     Ok(None)
 }
 
+/// Whether `path` surely belongs to no private session, so that something may read it that does not
+/// close the real files.
+#[must_use]
+pub fn is_apart(data: &Path, path: &Path) -> bool {
+    matches!(find(Some(data), path), Ok(None))
+}
+
 /// Whether a folder belongs to a private session.
 #[derive(Clone, PartialEq, Eq)]
 #[must_use]
