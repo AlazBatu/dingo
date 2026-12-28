@@ -2568,6 +2568,7 @@
        list of names, the columns and the answers are never written to storage or the title. */
     var privatePrep = null;
     var privateLeft = {};
+    var privateStarting = false;
 
     /* -------------------------------------------------------------------
        Helpers
@@ -3400,7 +3401,13 @@
       return apiPost('/api/projects/pick', { current: getProjectRoot() }).then(function (r) { return r.path || ''; });
     }
     function useFolder(path) {
-      if (privatePrep && !getRun(state.selectedId)) cancelPrivatePrep();
+      if (privatePrep && !getRun(state.selectedId) && !privateStarting) {
+        if (!state.selectedId) {
+          var draft = document.getElementById('main-input');
+          if (draft && draft.value) { draft.value = ''; growInput(draft); setComposerMode(); }
+        }
+        cancelPrivatePrep();
+      }
       state.draftProject = path;
       rememberFolder(path);
       renderWelcomeStatus();
@@ -7840,6 +7847,15 @@
     function cancelPrivatePrep() {
       var old = privatePrep;
       if (!old) { setPrivateSwitch(false); renderWelcomeStatus(); return; }
+      if (privateStarting) return;
+      if (old.restoredText && !state.selectedId) {
+        var draft = document.getElementById('main-input');
+        if (draft && draft.value === old.restoredText) {
+          draft.value = '';
+          growInput(draft);
+          setComposerMode();
+        }
+      }
       privatePrep = null;
       setPrivateSwitch(false);
       old.keepOnClose = true;
@@ -7974,13 +7990,19 @@
       p.error = null;
       renderPrivateWizard();
       apiPost(path, Object.assign({ session: p.session, folder: p.folder }, body || {})).then(function (data) {
-        if (privatePrep !== p) return;
+        if (privatePrep !== p) {
+          deletePreparedCopy((data && data.session) || p.session);
+          return;
+        }
         p.busy = false;
         p.session = data.session || p.session;
         p.data = data;
         privateEnterStep();
       }).catch(function (e) {
-        if (privatePrep !== p) return;
+        if (privatePrep !== p) {
+          deletePreparedCopy(p.session);
+          return;
+        }
         p.busy = false;
         p.error = (e && e.message) || 'The answer could not be saved.';
         renderPrivateWizard();
@@ -8239,7 +8261,7 @@
     }
 
     function beginSession(projectRoot) {
-      if (privatePrep) cancelPrivatePrep();
+      if (privatePrep && !privateStarting) cancelPrivatePrep();
       state.draftProject = projectRoot !== undefined
         ? (String(projectRoot || '').trim() || state.cwd || '.')
         : getProjectRoot();
@@ -8332,7 +8354,17 @@
 
     function selectRun(runId) {
       if (dictation && runId !== state.selectedId) cancelDictation();
-      if (runId && privatePrep && privatePrep.on) cancelPrivatePrep();
+      if (runId && privatePrep && privatePrep.on && !privateStarting) {
+        if (!state.selectedId) {
+          var privateInput = document.getElementById('main-input');
+          if (privateInput && privateInput.value) {
+            privateInput.value = '';
+            growInput(privateInput);
+            setComposerMode();
+          }
+        }
+        cancelPrivatePrep();
+      }
       if (runId) { state.draftProject = null; state.meetingDraft = null; }
       var changed = state.selectedId !== runId;
       var begun = !!starting && !!runId && starting.runId === runId;
@@ -8343,8 +8375,21 @@
           cacheRunEvents(state.selectedId, state.events, state.lastSeq, state.eventsTruncated);
         }
         var editor = document.getElementById('main-input');
-        drafts.set(begun ? runId : state.selectedId, editor.value);
-        if (!begun) editor.value = drafts.get(runId) || '';
+        var leavingPrivateDraft = !state.selectedId && privatePrep && privatePrep.on;
+        if (leavingPrivateDraft) {
+          if (editor.value) privatePrep.heldText = editor.value;
+        } else {
+          drafts.set(begun ? runId : state.selectedId, editor.value);
+        }
+        if (!begun) {
+          if (!runId && privatePrep && privatePrep.on) {
+            editor.value = privatePrep.heldText || '';
+            privatePrep.heldText = '';
+            if (editor.value) privatePrep.restoredText = editor.value;
+          } else {
+            editor.value = drafts.get(runId) || '';
+          }
+        }
         growInput(editor);
         closeSlashPopup();
         while (popovers.length) closePopover(false);
@@ -10106,6 +10151,13 @@
 
     function selectBot(botId) {
       if (dictation && state.selectedBotId !== botId) cancelDictation();
+      if (privatePrep && privatePrep.on && !privateStarting) {
+        if (!state.selectedId) {
+          var draft = document.getElementById('main-input');
+          if (draft && draft.value) { draft.value = ''; growInput(draft); setComposerMode(); }
+        }
+        cancelPrivatePrep();
+      }
       var bot = botForId(botId);
       if (!bot) return;
       state.selectedBotId = bot.bot_id;
@@ -16164,7 +16216,7 @@
       var rawText = inp.value.trim();
       var text = resolveAttachmentPrompt(rawText, attached);
       var quoted = activeQuoteList();
-      var privateDraft = !destination && privatePrep && privatePrep.on;
+      var privateDraft = !destination && privatePrep && privatePrep.on && !state.directBotDraftId && !state.meetingDraft;
       var selectedRun = destination ? getRun(destination) : null;
       if (privateDraft && (!privatePrep.ready || !privatePrep.session)) {
         if (!privatePrep.busy) privateOpenWizard();
@@ -16427,12 +16479,14 @@
       } else {
         var directBot = state.directBotDraftId ? botForId(state.directBotDraftId) : null;
         var meetingDraft = state.meetingDraft || null;
-        var privateStart = !!(privatePrep && privatePrep.on && privatePrep.ready && privatePrep.session);
-        var startPayload = privateStart && !directBot && !meetingDraft ? {
+        var privateStart = !!(privatePrep && privatePrep.on && privatePrep.ready && privatePrep.session && !directBot && !meetingDraft);
+        var startPayload = privateStart ? {
           project_root: privatePrep.folder || getProjectRoot(),
           private_session: privatePrep.session,
           prompt: text,
-          provider: 'claude'
+          role_name: planMode ? 'scout' : 'alpha',
+          provider: 'claude',
+          no_review: noReview
         } : {
           project_root: getProjectRoot(),
           prompt: text,
@@ -16456,11 +16510,13 @@
           }
           startPayload.trigger = 'meeting_notes';
         }
+        if (privateStart) privateStarting = true;
         showStarting(text, startPayload.role_name || 'alpha');
         chatEnd.go();
         sendOff('prompt', document.getElementById('timeline'), chatEnd, from);
         setComposerMode();
         apiPost('/api/runs', startPayload).then(function (r) {
+          if (privateStart) privateStarting = false;
           if (starting) starting.runId = r.run_id;
           prompt.run = r.run_id;
           if (privateStart) {
@@ -16480,6 +16536,26 @@
             else if (starting) selectRun(null);
           });
         }).catch(function (e) {
+          if (privateStart) {
+            privateStarting = false;
+            if (state.selectedId === null && !state.directBotDraftId && !state.meetingDraft) {
+              if (starting) selectRun(null);
+              if (privatePrep) {
+                privatePrep.restoredText = rawText;
+                privatePrep.heldText = '';
+              }
+              if (!inp.value && rawText) {
+                inp.value = rawText;
+                growInput(inp);
+                setComposerMode();
+              }
+            } else if (privatePrep) {
+              if (state.selectedId === null) cancelPrivatePrep();
+              else privatePrep.heldText = rawText;
+            }
+            toast(e.message, 'error');
+            return;
+          }
           if (starting) selectRun(null);
           recoverDraft();
           toast(e.message, 'error');
