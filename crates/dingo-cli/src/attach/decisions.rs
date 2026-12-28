@@ -330,7 +330,7 @@ impl AttachState {
         if settled {
             let note = self.questions.notes.remove(&id).unwrap_or_default();
             if !note.as_str().trim().is_empty() {
-                self.record_prompt_history(note.as_str());
+                self.remember_note(note.as_str());
                 self.set_banner("↑ brings your note back".to_owned());
             }
         }

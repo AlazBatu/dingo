@@ -14,6 +14,7 @@ use thiserror::Error;
 
 use crate::adapter::{AgentEvent, ProviderId};
 use crate::engine::RunStatus;
+use crate::private_chat::{refuse_to_keep, Accepted, UserText};
 use crate::workspace::{MergePolicy, VerificationResult};
 
 pub mod board;
@@ -1636,6 +1637,17 @@ impl SqliteStore {
         append_event_conn(&conn, run_id, seq, role, event)
     }
 
+    /// Puts a message of the user into the chat.
+    pub fn append_user_message(
+        &self,
+        run_id: &str,
+        seq: i64,
+        message: &Accepted,
+    ) -> Result<(), StoreError> {
+        let text = message.text().to_owned();
+        self.append_event(run_id, seq, "user", &AgentEvent::TextDelta { text })
+    }
+
     /// Preserve raw events for audit, but atomically advance the active transcript and set
     /// aside any provider state that contains the abandoned suffix.
     pub(crate) fn record_message_rewind(
@@ -1761,7 +1773,8 @@ impl SqliteStore {
 
     /// Renames a run (found by ID, prefix, or existing callsign) to a unique display name.
     pub fn rename_run(&self, id_or_name: &str, new_name: &str) -> Result<RunRecord, StoreError> {
-        let trimmed = new_name.trim();
+        let accepted = self.accept_for(id_or_name, new_name)?;
+        let trimmed = accepted.trim();
         if trimmed.is_empty()
             || trimmed.chars().count() > 32
             || trimmed.chars().any(char::is_control)
@@ -2450,6 +2463,9 @@ impl SqliteStore {
         source_run_id_or_prefix: &str,
         new_prompt: Option<&str>,
     ) -> Result<RunRecord, StoreError> {
+        let new_prompt = new_prompt
+            .map(|prompt| self.accept_for(source_run_id_or_prefix, prompt))
+            .transpose()?;
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let source = find_run_by_prefix_conn(&tx, source_run_id_or_prefix)?
@@ -2477,6 +2493,7 @@ impl SqliteStore {
             role_name: source.role_name.clone(),
             project_root: source.project_root.clone(),
             prompt: new_prompt
+                .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&source.prompt)
@@ -2720,6 +2737,23 @@ impl SqliteStore {
         Ok(count)
     }
 
+    /// `typed` as the database may have it for a run.
+    fn accept_for(&self, id_or_name: &str, typed: &str) -> Result<String, StoreError> {
+        let run = self.find_run_by_prefix(id_or_name)?;
+        let (Some(data_dir), Some(run)) = (self.data_dir(), run) else {
+            return Ok(typed.to_owned());
+        };
+        let accepted = UserText::from(typed).accept(data_dir, &run.project_root)?;
+        Ok(accepted.into_text())
+    }
+
+    /// Refuses what other sessions would read, when `folder` belongs to a private session.
+    fn refuse_to_keep(&self, folder: &Path, what: &str) -> Result<(), StoreError> {
+        let data_dir = self.data_dir();
+        let refused = data_dir.map(|data_dir| refuse_to_keep(data_dir, folder, what));
+        refused.unwrap_or(Ok(())).map_err(StoreError::InvalidData)
+    }
+
     /// Inserts a persistent project memory entry and updates the FTS index.
     #[allow(clippy::too_many_arguments)]
     pub fn add_memory(
@@ -2733,6 +2767,7 @@ impl SqliteStore {
         files: &[String],
         pinned: bool,
     ) -> Result<MemoryEntry, StoreError> {
+        self.refuse_to_keep(project_root, "A note")?;
         let conn = self.lock_conn()?;
         add_memory_conn(
             &conn,
@@ -4986,7 +5021,8 @@ pub(crate) mod tests {
                 )
                 .unwrap();
         }
-        let own = ["replacement ".to_owned()];
+        let (elsewhere, own) = (Path::new("/"), UserText::from("replacement "));
+        let own = [own.accept(elsewhere, elsewhere).unwrap()];
         let undo = |target, seen| {
             crate::rewind::Messages::find(&store, &run, target, seen, &own)?
                 .take_back(&store, &run, false)

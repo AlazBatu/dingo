@@ -17,6 +17,8 @@ use dingo_core::engine::{RunProgress, RunStatus};
 use dingo_core::goals::{format_goal_iteration_summary, GoalIterationOutcome};
 use dingo_core::mcp::discover_mcp_servers;
 use dingo_core::permissions::{load_permission_policy, ApprovalRequest, PermissionMode};
+use dingo_core::private_chat;
+use dingo_core::private_view::is_private;
 use dingo_core::quota::{format_header_quota_badge, format_quota_lines, QuotaSnapshot};
 use dingo_core::server::{socket_path, ClientRequest, ServerMessage};
 use dingo_core::skills::{discover_skills, load_skill};
@@ -39,6 +41,7 @@ mod keys;
 mod login;
 mod logo;
 mod mouse;
+mod names;
 mod pages;
 mod paste_image;
 mod protocol;
@@ -63,6 +66,7 @@ pub(crate) use self::keys::*;
 pub(crate) use self::login::*;
 pub(crate) use self::logo::*;
 pub(crate) use self::mouse::*;
+pub(crate) use self::names::Names;
 pub(crate) use self::pages::*;
 pub(crate) use self::paste_image::*;
 pub(crate) use self::protocol::*;
@@ -155,6 +159,7 @@ pub fn run_attach(project_root: &Path, data_dir: &Path) -> Result<(), String> {
     }
     state.send_or_warn(&mut writer, &ClientRequest::GetQuota { refresh: false });
 
+    let mut names = Names::new(data_dir);
     let mut reconnect_attempt: u32 = 0;
     let mut next_reconnect_at: Option<Instant> = None;
     let mut last_spinner = Instant::now();
@@ -164,7 +169,9 @@ pub fn run_attach(project_root: &Path, data_dir: &Path) -> Result<(), String> {
         while let Ok(msg) = rx.try_recv() {
             match msg {
                 ReaderMsg::Server(server_msg) => {
-                    state.apply_server_message(*server_msg, &mut writer)
+                    for shown in names.shown(*server_msg) {
+                        state.apply_server_message(shown, &mut writer);
+                    }
                 }
                 ReaderMsg::Disconnected(reason) => {
                     if !state.reconnecting {

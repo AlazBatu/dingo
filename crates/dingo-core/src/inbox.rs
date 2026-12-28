@@ -22,6 +22,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::private_chat::{UserText, NOT_SENT};
+
 /// Directory under the data dir that holds per-run inbox files.
 pub const INBOX_DIR: &str = "inbox";
 
@@ -125,7 +127,7 @@ pub fn load_inbox(data_dir: &Path, run_id: &str) -> io::Result<InboxState> {
 ///
 /// Re-enqueueing a known id never appends a second copy and never consumes a sequence number, so
 /// callers can retry safely. A fresh message receives the state's `next_seq` and advances it.
-pub fn enqueue_message(
+pub(crate) fn enqueue_message(
     data_dir: &Path,
     run_id: &str,
     id: &str,
@@ -141,7 +143,7 @@ pub fn enqueue_message(
 /// Enqueues a message and reports whether this call actually inserted it (`false` when an
 /// identical id was already pending). Callers that also emit a side effect (such as a parent
 /// event) use the flag to keep retries idempotent under concurrency.
-pub fn enqueue_message_with_status(
+pub(crate) fn enqueue_message_with_status(
     data_dir: &Path,
     run_id: &str,
     id: &str,
@@ -185,6 +187,43 @@ pub fn enqueue_message_with_status(
     state.messages.push(message.clone());
     persist(data_dir, &state)?;
     Ok((message, true))
+}
+
+/// Enqueues what the user wrote to a run. This is the way for all text from outside of this crate.
+/// In a private session it gives
+/// [`Accepted::left`](crate::private_chat::Accepted::left). After an error nothing is stored, and a run
+/// that Dingo does not know is one: nobody can say whether its session is private.
+pub fn enqueue_from_user(
+    data_dir: &Path,
+    run_id: &str,
+    id: &str,
+    text: &UserText,
+    wake_on_restart: bool,
+    now_ms: i64,
+) -> io::Result<(InboxMessage, Option<u64>)> {
+    inbox_path(data_dir, run_id)?;
+    let state = data_dir.join("state.db");
+    let run = match state.is_file() {
+        true => crate::store::SqliteStore::open(&state)
+            .and_then(|store| store.find_run_by_prefix(run_id))
+            .map_err(io::Error::other)?,
+        false => None,
+    };
+    let unknown = || {
+        let why = format!("{NOT_SENT} There is no session '{run_id}'.");
+        io::Error::new(io::ErrorKind::NotFound, why)
+    };
+    let run = run.ok_or_else(unknown)?;
+    let accepted = text.accept(data_dir, &run.project_root)?;
+    let (body, left) = (accepted.text(), accepted.left());
+    // Under a part of the ID or a name nobody would read it, and it would stay there for good.
+    let run_id = match left {
+        Some(_) => &run.id,
+        None => run_id,
+    };
+    let (lane, wake) = (DeliveryLane::Steer, wake_on_restart);
+    let message = enqueue_message(data_dir, run_id, id, lane, body, wake, now_ms)?;
+    Ok((message, left))
 }
 
 /// How the ID of a message begins that the user wrote while the agent was working.

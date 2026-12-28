@@ -194,7 +194,7 @@ impl Session {
             data_dir: self.data.clone(),
             parent_run_id: None,
             role_name: "alpha".to_owned(),
-            prompt: prompt.to_owned(),
+            prompt: prompt.to_owned().into(),
             provider: ProviderId::CLAUDE,
             watchdog: None,
             merge_policy: MergePolicy::ManualApproval,
@@ -225,7 +225,7 @@ impl Session {
     fn say(&self, message: &str) -> String {
         let options = ContinueOptions {
             data_dir: self.data.clone(),
-            follow_up_prompt: message.to_owned(),
+            follow_up_prompt: message.to_owned().into(),
             watchdog: None,
             max_retries: 0,
             max_tool_calls: 20,

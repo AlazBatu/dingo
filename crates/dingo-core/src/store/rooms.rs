@@ -55,6 +55,10 @@ impl SqliteStore {
                     .ok_or("Project folder unavailable")
             })
             .transpose()?;
+        if let Some(root) = &project {
+            let refused = self.refuse_to_keep(root, "A room");
+            refused.map_err(|e| e.to_string())?;
+        }
         let mut members = BTreeMap::new();
         for id in ids {
             let rev = self.bot_snapshot(&id, None).map_err(|e| e.to_string())?;

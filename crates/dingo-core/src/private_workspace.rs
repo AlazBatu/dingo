@@ -19,12 +19,13 @@
 //! 3. [`PrivateWorkspaces::locked`] before everything that starts in a folder. An error means that
 //!    nothing may start. The folders go to
 //!    [`PrivateFolders::close`](crate::sandbox::PrivateFolders::close).
-//! 4. [`PrivateWorkspaces::results`] after each turn, when the agent has stopped.
+//! 4. [`PrivateWorkspaces::results`] after each turn, when the agent has stopped. The engine does it
+//!    itself, and keeps what came of it for [`turns`](PrivateWorkspaces::turns).
 //! 5. [`PrivateWorkspaces::delete`] with the session.
 //!
 //! # Real names
 //!
-//! [`Prepared`], [`Results`] and [`Lock`] have real names in them. They are for the eyes of the
+//! [`Prepared`], [`Results`], [`Turn`] and [`Lock`] have real names in them. They are for the eyes of the
 //! user: do not log them, and do not give them to an agent. Their `Debug` output and every [`Error`]
 //! have none.
 
@@ -34,21 +35,24 @@ mod record;
 mod results;
 #[cfg(test)]
 mod tests;
+mod turns;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use dingo_mask::chat::{self, Masked};
 use dingo_mask::columns::{Column, Columns, Table};
 use dingo_mask::names::List;
-use dingo_mask::{Existing, Vault};
+use dingo_mask::{Existing, Rules, Vault};
 
 pub use dingo_mask::{columns, names, KeySource, Report};
 pub use record::Stage;
 pub use results::Results;
+pub use turns::{Brought, Turn};
 
 use crate::config::{resolve_data_dir, user_home_dir};
 use crate::sandbox::PrivateFolders;
@@ -57,7 +61,7 @@ use files::{private_folder, Hashes};
 use questions::Questions;
 use record::Record;
 
-const COPIES: &str = "private";
+pub(crate) const COPIES: &str = "private";
 const SECRETS: &str = "private-vault";
 /// The folder for the results, inside the real folder.
 pub const RESULTS: &str = "Dingo sonuçları";
@@ -105,6 +109,8 @@ pub enum Error {
     NoTable,
     #[error("Something else is in the place of a folder that Dingo needs.")]
     Place,
+    #[error("The agent still works in this session. Wait until it is done, or stop it.")]
+    Working,
     #[error("Masking failed: {0}")]
     Mask(#[from] dingo_mask::Error),
     #[error("Dingo could not read or write a file: {0}")]
@@ -235,12 +241,19 @@ impl fmt::Debug for Prepared {
 
 impl PrivateWorkspaces {
     /// Keeps the keys of the vaults in the key store of the system.
+    /// Unless this process has named another place with [`with_keys`](Self::with_keys).
     pub fn new(data_dir: &Path) -> Self {
-        Self::with_keys(data_dir, KeySource::System)
+        let chosen = chosen_keys().get(data_dir).cloned();
+        Self {
+            data: data_dir.to_owned(),
+            keys: chosen.unwrap_or(KeySource::System),
+        }
     }
 
-    /// The same with another place for the key, for tests. A key file may not lie near the vaults.
+    /// The same with another place for the key, for tests. This process then uses it everywhere for
+    /// this data folder. A key file may not lie near the vaults.
     pub fn with_keys(data_dir: &Path, keys: KeySource) -> Self {
+        chosen_keys().insert(data_dir.to_owned(), keys.clone());
         Self {
             data: data_dir.to_owned(),
             keys,
@@ -365,6 +378,65 @@ impl PrivateWorkspaces {
         })
     }
 
+    /// The session that `work_dir` lies in, also when it can no longer be used. The path alone says
+    /// it, so this is no leave to start anything there.
+    pub fn session_at(&self, work_dir: &Path) -> Result<Option<String>> {
+        let below = self.below(COPIES, work_dir)?;
+        let first = |path: &PathBuf| Some(path.components().next()?.as_os_str().to_owned());
+        let session = below.real.as_ref().and_then(first);
+        // As in `locked`: the data folder itself can be reached through a link.
+        if below.written.is_some() && below.written.as_ref().and_then(first) != session {
+            return Err(Error::Unclear);
+        }
+        let Some(session) = session else {
+            return Ok(None);
+        };
+        let session = session.into_string().map_err(|_| Error::BadSession)?;
+        self.record_path(&session)?;
+        Ok(Some(session))
+    }
+
+    /// Gives `texts` of the user the pseudonyms of the copy, or none of them. The vault is opened
+    /// once for all.
+    pub(crate) fn mask(&self, session: &str, texts: &[&str]) -> Result<Vec<Masked>> {
+        let record = Record::read(&self.record_path(session)?, session)?;
+        let rules = Rules::parse(&record.rules)?;
+        let vault = self.vault_folder(&record.vault).join("vault");
+        let mut vault = Vault::open_to_write(&vault, &self.keys)?;
+        let masked = texts
+            .iter()
+            .map(|text| chat::mask(text, &rules, &mut vault));
+        Ok(masked.collect::<dingo_mask::Result<_>>()?)
+    }
+
+    /// Where the vault of `session` lies.
+    pub(crate) fn vault_path(&self, session: &str) -> Result<PathBuf> {
+        let record = Record::read(&self.record_path(session)?, session)?;
+        Ok(self.vault_folder(&record.vault).join("vault"))
+    }
+
+    /// Opens the vault at `path` to read it.
+    pub(crate) fn read_vault(&self, path: &Path) -> Result<Vault> {
+        Ok(Vault::open(path, &self.keys)?)
+    }
+
+    /// The file in the copy of `session` whose path inside of it looks like `shown` with the real
+    /// names, as `turn_back` gives them.
+    pub(crate) fn file_shown_as(
+        &self,
+        session: &str,
+        shown: &Path,
+        turn_back: impl Fn(&str) -> String,
+    ) -> Option<PathBuf> {
+        let work = self.work(session);
+        let real = files::resolve(&work).ok()?;
+        let inside = shown.strip_prefix(&work).or(shown.strip_prefix(&real));
+        let shown = inside.unwrap_or(shown);
+        let mut files = files::walk(&work, None).ok()?.into_iter();
+        let found = files.find(|file| Path::new(&turn_back(&file.name)) == shown)?;
+        Some(found.path)
+    }
+
     /// How far `session` is, or nothing when it is no private session.
     pub fn stage(&self, session: &str) -> Result<Option<Stage>> {
         let record = Record::find(&self.record_path(session)?, session)?;
@@ -379,6 +451,7 @@ impl PrivateWorkspaces {
         // First, so that nothing starts in the rest of a copy.
         files::remove(&path)?;
         step();
+        files::remove(&self.turns_path(session)?)?;
         self.clear(session)
     }
 
@@ -524,6 +597,12 @@ fn originals(source: &Path, questions: &Questions) -> Result<Hashes> {
         }
     }
     Ok(hashes)
+}
+
+/// The places for keys that this process has named, by data folder.
+fn chosen_keys() -> std::sync::MutexGuard<'static, BTreeMap<PathBuf, KeySource>> {
+    static CHOSEN: Mutex<BTreeMap<PathBuf, KeySource>> = Mutex::new(BTreeMap::new());
+    CHOSEN.lock().unwrap_or_else(|err| err.into_inner())
 }
 
 /// Keeps a second call of this process away from a session while one works on its files.

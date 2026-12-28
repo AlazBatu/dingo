@@ -32,6 +32,7 @@ use crate::permissions::{
     actor_tool_denial, evaluate_permission_in_workspace, load_role_permission_policy,
     ApprovalCallback, ApprovalRequest, ControlPaths, PermissionDecision, PermissionMode,
 };
+use crate::private_chat::{Accepted, UserText};
 use crate::quota::{collect_quota_snapshot, QuotaSnapshot};
 use crate::rewind::told;
 use crate::skill_learning::run_due_idle_explore;
@@ -137,9 +138,9 @@ pub struct TakeBack {
     /// The newest event the user has seen.
     pub seen_seq: i64,
     /// Messages the user has sent that were not among those events yet.
-    pub own: Vec<String>,
+    pub own: Vec<UserText>,
     pub restore_files: bool,
-    pub prompt: Option<String>,
+    pub prompt: Option<UserText>,
     pub no_review: bool,
 }
 
@@ -172,7 +173,7 @@ pub enum ClientRequest {
         #[serde(default)]
         trigger: Option<String>,
         project_root: PathBuf,
-        prompt: String,
+        prompt: UserText,
         provider: Option<ProviderId>,
         watchdog: Option<ProviderId>,
         no_review: bool,
@@ -194,12 +195,12 @@ pub enum ClientRequest {
     FollowOnce {
         run_id: String,
         message_id: String,
-        prompt: String,
+        prompt: UserText,
         no_review: bool,
     },
     Follow {
         run_id: String,
-        prompt: String,
+        prompt: UserText,
         no_review: bool,
     },
     Merge {
@@ -439,6 +440,11 @@ pub enum ServerMessage {
         #[serde(default = "default_protocol_version", skip_serializing)]
         protocol_version: u32,
     },
+    /// Comes before the reply when a private session has accepted text of the user. A known name
+    /// can still be at `left` places, such as a first name alone.
+    TextAccepted {
+        left: u64,
+    },
     /// Emitted synchronously in reply to `Start` once the run has begun.
     Started {
         run_id: String,
@@ -494,6 +500,9 @@ pub enum ServerMessage {
     Deleted {
         run_id: String,
         name: String,
+        /// What stays of a private session.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stays: Option<String>,
     },
     ApprovalRequested {
         request: ApprovalRequest,
@@ -1185,6 +1194,7 @@ impl Drop for QuotaRefreshGuard {
 pub fn run_server(data_dir: &Path) -> Result<(), ServerError> {
     // Capture the build identity before the binary on disk can be replaced.
     let _ = daemon_build_id();
+    crate::private_view::never_in_this_process();
     fs::create_dir_all(data_dir)?;
     #[cfg(unix)]
     {
@@ -1264,13 +1274,17 @@ fn recent_projects(store: &SqliteStore) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Collects every project with a run on record that has a `.dingo/schedules.toml` file.
-fn discover_scheduled_projects(data_dir: &Path) -> Vec<PathBuf> {
+/// Collects every project with a run on record that has a `.dingo/schedules.toml` file. The copy
+/// of a private session can have one from the real folder or from its agent, and starts nothing.
+pub(crate) fn discover_scheduled_projects(data_dir: &Path) -> Vec<PathBuf> {
     let Ok(store) = SqliteStore::open(&data_dir.join("state.db")) else {
         return Vec::new();
     };
     let mut projects = store.project_roots().unwrap_or_default();
-    projects.retain(|root| root.join(".dingo").join("schedules.toml").is_file());
+    projects.retain(|root| {
+        root.join(".dingo").join("schedules.toml").is_file()
+            && !crate::private_run::is_private_run(Some(data_dir), root)
+    });
     projects
 }
 
@@ -1338,7 +1352,7 @@ fn run_scheduler_tick(data_dir: &Path, broker: &Arc<Mutex<Broker>>, now_secs: i6
                     data_dir,
                     broker,
                     job.project.clone().unwrap_or_default(),
-                    job.prompt.clone(),
+                    job.prompt.clone().into(),
                     None,
                     None,
                     false,
@@ -1352,6 +1366,7 @@ fn run_scheduler_tick(data_dir: &Path, broker: &Arc<Mutex<Broker>>, now_secs: i6
                     Some(job.bot.clone()),
                     Some(trigger.into()),
                 )
+                .map(|(run_id, _)| run_id)
             })
         })
         .unwrap_or_else(|e| {
@@ -1363,6 +1378,7 @@ fn run_scheduler_tick(data_dir: &Path, broker: &Arc<Mutex<Broker>>, now_secs: i6
         return dispatched;
     }
     let start = |project_root: &Path, job: &crate::schedule::Job| {
+        crate::private_run::check_side_job(data_dir, project_root, "A scheduled job")?;
         let provider = job
             .provider
             .as_deref()
@@ -1373,7 +1389,7 @@ fn run_scheduler_tick(data_dir: &Path, broker: &Arc<Mutex<Broker>>, now_secs: i6
             data_dir,
             broker,
             project_root.to_path_buf(),
-            job.prompt.clone(),
+            job.prompt.clone().into(),
             provider,
             None,
             false,
@@ -1541,6 +1557,13 @@ fn send_reply(writer: &mut ClientWriter, req_id: Option<&str>, msg: &ServerMessa
     };
     if let Ok(line) = serde_json::to_string(&envelope) {
         let _ = writer.try_send_line(format!("{line}\n"));
+    }
+}
+
+/// Says how sure Dingo is about text that a private session has accepted.
+fn tell_accepted(writer: &mut ClientWriter, req_id: Option<&str>, left: Option<u64>) {
+    if let Some(left) = left {
+        send_reply(writer, req_id, &ServerMessage::TextAccepted { left });
     }
 }
 
@@ -1724,11 +1747,14 @@ fn handle_client(
                 bot_id,
                 trigger,
             ) {
-                Ok(run_id) => send_reply(
-                    &mut writer,
-                    req_id.as_deref(),
-                    &ServerMessage::Started { run_id },
-                ),
+                Ok((run_id, left)) => {
+                    tell_accepted(&mut writer, req_id.as_deref(), left);
+                    send_reply(
+                        &mut writer,
+                        req_id.as_deref(),
+                        &ServerMessage::Started { run_id },
+                    );
+                }
                 Err(err) => send_reply(
                     &mut writer,
                     req_id.as_deref(),
@@ -1741,7 +1767,7 @@ fn handle_client(
                 prompt,
                 no_review,
             } => {
-                let result = (|| -> Result<(), String> {
+                let result = (|| -> Result<Option<u64>, String> {
                     let db =
                         SqliteStore::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
                     let resolved_id = db
@@ -1753,7 +1779,7 @@ fn handle_client(
                         .claim_follow(&resolved_id, &message_id)
                         .map_err(|e| e.to_string())?
                     {
-                        Some(true) => return Ok(()),
+                        Some(true) => return Ok(None),
                         Some(false) => return Err("Delivery pending confirmation".into()),
                         None => {}
                     }
@@ -1770,27 +1796,27 @@ fn handle_client(
                     }
                     result
                 })();
-                if let Err(message) = result {
-                    send_reply(
+                match result {
+                    Ok(left) => tell_accepted(&mut writer, req_id.as_deref(), left),
+                    Err(message) => send_reply(
                         &mut writer,
                         req_id.as_deref(),
                         &ServerMessage::Error { message },
-                    );
+                    ),
                 }
             }
             ClientRequest::Follow {
                 run_id,
                 prompt,
                 no_review,
-            } => {
-                if let Err(err) = spawn_follow_run(data_dir, broker, &run_id, prompt, no_review) {
-                    send_reply(
-                        &mut writer,
-                        req_id.as_deref(),
-                        &ServerMessage::Error { message: err },
-                    );
-                }
-            }
+            } => match spawn_follow_run(data_dir, broker, &run_id, prompt, no_review) {
+                Ok(left) => tell_accepted(&mut writer, req_id.as_deref(), left),
+                Err(message) => send_reply(
+                    &mut writer,
+                    req_id.as_deref(),
+                    &ServerMessage::Error { message },
+                ),
+            },
             ClientRequest::Merge { run_id, squash } => {
                 let msg = execute_merge(data_dir, broker, &run_id, squash);
                 send_reply(&mut writer, req_id.as_deref(), &msg);
@@ -1836,6 +1862,10 @@ fn handle_client(
             }
             ClientRequest::TakeBack(ask) => {
                 let changed = execute_take_back(data_dir, broker, &ask);
+                let changed = changed.map(|(run_id, marker, left)| {
+                    tell_accepted(&mut writer, req_id.as_deref(), left);
+                    (run_id, marker)
+                });
                 reply_conversation_changed(data_dir, broker, &mut writer, &req_id, changed);
             }
             ClientRequest::BringBack { run_id, marker } => {
@@ -2222,7 +2252,8 @@ fn handle_client(
                 let saved = SqliteStore::open(&data_dir.join("state.db"))
                     .and_then(|store| store.reply_decision(id, &reply, now_ms()));
                 let response = match saved {
-                    Ok(()) => {
+                    Ok(left) => {
+                        tell_accepted(&mut writer, req_id.as_deref(), left);
                         send_decisions(data_dir, broker);
                         ServerMessage::Pong
                     }
@@ -2643,7 +2674,7 @@ fn prepare_start_run_options(
     data_dir: &Path,
     broker: &Arc<Mutex<Broker>>,
     project_root: PathBuf,
-    prompt: String,
+    prompt: UserText,
     provider: Option<ProviderId>,
     watchdog: Option<ProviderId>,
     no_review: bool,
@@ -2759,11 +2790,11 @@ fn bound_progress_for_wire(mut progress: RunProgress) -> RunProgress {
         ..
     } = &mut progress
     {
-        let (bounded, _) = crate::output_spill::truncate_wire_payload(
-            output,
-            crate::output_spill::DEFAULT_WIRE_LIMIT_BYTES,
-        );
-        *output = bounded;
+        let max = crate::output_spill::DEFAULT_WIRE_LIMIT_BYTES;
+        *output = match crate::private_run::is_private() {
+            true => crate::output_spill::truncate_between_words(output, max),
+            false => crate::output_spill::truncate_wire_payload(output, max).0,
+        };
     }
     progress
 }
@@ -3007,7 +3038,9 @@ where
 }
 
 fn resume_waiting_runs(data_dir: &Path, broker: &Arc<Mutex<Broker>>) {
-    let start = |run_id: &str| spawn_follow_run(data_dir, broker, run_id, String::new(), false);
+    let start = |run_id: &str| {
+        spawn_follow_run(data_dir, broker, run_id, UserText::default(), false).map(drop)
+    };
     if let Err(err) = resume_waiting_runs_with(data_dir, broker, crate::clock::now_ms(), start) {
         eprintln!("dingo: waiting runs could not go on: {err}");
     }
@@ -3071,7 +3104,7 @@ fn wake_run_with_pending_notices(
         broker,
         run_id,
         |data_dir, broker, run_id, prompt, no_review| {
-            spawn_follow_run(data_dir, broker, run_id, prompt, no_review)
+            spawn_follow_run(data_dir, broker, run_id, prompt.into(), no_review).map(drop)
         },
     )
 }
@@ -3382,7 +3415,7 @@ fn spawn_start_run(
     data_dir: &Path,
     broker: &Arc<Mutex<Broker>>,
     project_root: PathBuf,
-    prompt: String,
+    prompt: UserText,
     provider: Option<ProviderId>,
     watchdog: Option<ProviderId>,
     no_review: bool,
@@ -3395,7 +3428,7 @@ fn spawn_start_run(
     soul: Option<String>,
     bot_id: Option<String>,
     trigger: Option<String>,
-) -> Result<String, String> {
+) -> Result<(String, Option<u64>), String> {
     let max_parallel = ProjectConfig::load_from_dir(&project_root)
         .ok()
         .flatten()
@@ -3428,7 +3461,7 @@ fn spawn_start_run(
     if let Some(parent) = &parent_run_id {
         let store = SqliteStore::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
         let role = role_name.as_deref().unwrap_or("hunter");
-        crate::tools::refuse_to_pass_on(&store, parent, role, &prompt)?;
+        crate::tools::refuse_to_pass_on(&store, parent, role, prompt.typed())?;
     }
     let default_alpha = parent_run_id.is_none()
         && role_name
@@ -3498,7 +3531,12 @@ fn spawn_start_run(
     }) {
         options_tuple.0.actor.trigger = Some(kind);
     }
-    let (options, provider_model, watchdog_model) = options_tuple;
+    let (mut options, provider_model, watchdog_model) = options_tuple;
+    // Here and not in the thread, so that whoever has typed the text hears of it.
+    let accepted = options.prompt.accept(data_dir, &options.project_root);
+    let accepted = accepted.map_err(|err| err.to_string())?;
+    let left = accepted.left();
+    options.prompt = accepted.into();
     let thread_data_dir = data_dir.to_path_buf();
     let thread_broker = Arc::clone(broker);
     let (started_tx, started_rx) = mpsc::sync_channel::<Result<String, String>>(1);
@@ -3515,7 +3553,7 @@ fn spawn_start_run(
     });
 
     match started_rx.recv_timeout(Duration::from_secs(5)) {
-        Ok(Ok(run_id)) => Ok(run_id),
+        Ok(Ok(run_id)) => Ok((run_id, left)),
         Ok(Err(err)) => Err(err),
         Err(_) => Err(format!("{} within 5s", crate::schedule::START_UNCONFIRMED)),
     }
@@ -3694,7 +3732,7 @@ fn spawn_workflow_run(
                     &thread_data_dir,
                     &thread_broker,
                     runner_project_root.clone(),
-                    prompt,
+                    prompt.into(),
                     effective_step.provider,
                     None,
                     effective_step.no_review,
@@ -3886,7 +3924,7 @@ fn spawn_retry_workflow_step(
                     &thread_data_dir,
                     &thread_broker,
                     runner_project_root.clone(),
-                    prompt,
+                    prompt.into(),
                     effective_step.provider,
                     None,
                     effective_step.no_review,
@@ -4093,7 +4131,7 @@ fn spawn_goal_run(
                     &thread_data_dir,
                     &thread_broker,
                     project_root.clone(),
-                    prompt,
+                    prompt.into(),
                     Some(resolved_provider),
                     None,
                     true,
@@ -4376,9 +4414,9 @@ fn spawn_follow_run(
     data_dir: &Path,
     broker: &Arc<Mutex<Broker>>,
     run_id_or_prefix: &str,
-    prompt: String,
+    prompt: UserText,
     no_review: bool,
-) -> Result<(), String> {
+) -> Result<Option<u64>, String> {
     let store = SqliteStore::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
     let run = store
         .find_run_by_prefix(run_id_or_prefix)
@@ -4392,6 +4430,10 @@ fn spawn_follow_run(
             run.status.as_str()
         ));
     }
+    // Here and not in the thread of the turn, so that whoever has typed the text hears of it.
+    let accepted = prompt.accept(data_dir, &run.project_root);
+    let accepted = accepted.map_err(|err| err.to_string())?;
+    let left = accepted.left();
     let config =
         ProjectConfig::load_for_new_run(&run.project_root, data_dir).map_err(|e| e.to_string())?;
     // Atomically verify the run is idle and reserve capacity BEFORE mutating the DB
@@ -4403,10 +4445,10 @@ fn spawn_follow_run(
         config.defaults.effective_max_concurrent_runs(),
     )?;
     prepare_follow(
-        data_dir, broker, store, run, config, guard, prompt, no_review,
+        data_dir, broker, store, run, config, guard, accepted, no_review,
     )?
     .start(None);
-    Ok(())
+    Ok(left)
 }
 
 /// A provider, and the model and effort to ask it for.
@@ -4434,7 +4476,7 @@ fn prepare_follow(
     run: RunRecord,
     config: ProjectConfig,
     guard: ActiveRunGuard,
-    prompt: String,
+    prompt: Accepted,
     no_review: bool,
 ) -> Result<NextTurn, String> {
     let cancel_flag = Arc::clone(&guard.cancel_flag);
@@ -4502,7 +4544,7 @@ fn prepare_follow(
     );
     let options = ContinueOptions {
         data_dir: data_dir.to_path_buf(),
-        follow_up_prompt: prompt,
+        follow_up_prompt: prompt.into(),
         watchdog: active_watchdog,
         max_retries: config.defaults.max_retries,
         max_tool_calls: config.defaults.max_tool_calls,
@@ -5386,10 +5428,16 @@ fn execute_take_back(
     data_dir: &Path,
     broker: &Arc<Mutex<Broker>>,
     ask: &TakeBack,
-) -> Result<(String, Option<i64>), String> {
+) -> Result<(String, Option<i64>, Option<u64>), String> {
     let (store, run) = session_to_change(data_dir, &ask.run_id)?;
+    // The chat of a private session has the texts as they were accepted.
+    let typed: Vec<&UserText> = ask.own.iter().chain(&ask.prompt).collect();
+    let accepted = crate::private_chat::accept_all(data_dir, &run.project_root, &typed);
+    let mut own = accepted.map_err(|err| err.to_string())?;
+    let prompt = ask.prompt.as_ref().and_then(|_| own.pop());
+    let left = prompt.as_ref().and_then(Accepted::left);
     let find = |run: &RunRecord| {
-        crate::rewind::Messages::find(&store, run, ask.before_seq, ask.seen_seq, &ask.own)
+        crate::rewind::Messages::find(&store, run, ask.before_seq, ask.seen_seq, &own)
             .map_err(|e| told(&e))
     };
     find(&run)?;
@@ -5404,9 +5452,9 @@ fn execute_take_back(
             .map_err(|e| told(&e))
     };
     let kept = |marker: i64| (!ask.restore_files).then_some(marker);
-    let Some(prompt) = ask.prompt.clone() else {
+    let Some(prompt) = prompt else {
         let marker = take_back(&run)?;
-        return Ok((run.id, kept(marker)));
+        return Ok((run.id, kept(marker), None));
     };
     let id = run.id.clone();
     let turn = prepare_follow(
@@ -5443,7 +5491,7 @@ fn execute_take_back(
             }
         }
     }
-    Ok((id, kept(marker)))
+    Ok((id, kept(marker), left))
 }
 
 fn execute_bring_back(
@@ -5708,6 +5756,9 @@ fn execute_delete(
         force,
     )?;
 
+    // First, since a session without its copy can still be deleted, and a copy without its session
+    // would stay for good.
+    let stays = crate::private_chat::delete_copy_of(&store, data_dir, &run)?;
     let name = run.display_name();
     let left = store
         .delete_run_rows(&run.id)
@@ -5727,6 +5778,7 @@ fn execute_delete(
         b.broadcast(&ServerMessage::Deleted {
             run_id: run.id,
             name,
+            stays: stays.map(str::to_owned),
         });
     }
     let snapshot = build_snapshot(data_dir, 200, broker);
@@ -6506,6 +6558,7 @@ mod tests {
             ServerMessage::Deleted {
                 run_id: "r1".to_owned(),
                 name: "Atlas".to_owned(),
+                stays: None,
             },
             ServerMessage::ApprovalRequested {
                 request: ApprovalRequest {
@@ -7659,7 +7712,7 @@ mod tests {
                 seen_seq: asked,
                 own: Vec::new(),
                 restore_files: false,
-                prompt: prompt.map(str::to_owned),
+                prompt: prompt.map(UserText::from),
                 no_review: true,
             };
             execute_take_back(&dir, &broker, &ask)
@@ -7672,7 +7725,7 @@ mod tests {
         assert!(!turn.is_finished());
 
         say("hunter", "said since the user looked");
-        let (_, marker) = ask(asked, None).unwrap();
+        let (_, marker, _) = ask(asked, None).unwrap();
         turn.join().unwrap();
         assert!(!said());
         assert!(broker.lock().unwrap().active_runs.is_empty());
@@ -7733,7 +7786,7 @@ mod tests {
                 seen_seq: asked,
                 own: Vec::new(),
                 restore_files,
-                prompt: Some("keep them".to_owned()),
+                prompt: Some("keep them".to_owned().into()),
                 no_review: true,
             };
             let case = format!("files: {restore_files}, early end: {ends_early}");
@@ -9302,7 +9355,7 @@ mod tests {
             let opencode = Some(ProviderId::OPENCODE);
             let (goal, solo) = ("g".to_owned(), Some("solo".to_owned()));
             [
-                spawn_follow_run(&data, &broker, "parent", "more".to_owned(), true),
+                spawn_follow_run(&data, &broker, "parent", "more".into(), true).map(drop),
                 spawn_goal_run(
                     &data,
                     &broker,

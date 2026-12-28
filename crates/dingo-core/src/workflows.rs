@@ -2157,7 +2157,7 @@ fn build_workflow_step_run_options(
         data_dir: data_dir.to_path_buf(),
         parent_run_id: step_parent,
         role_name: crate::role_id_for_name(&step.role),
-        prompt,
+        prompt: prompt.into(),
         provider: active_provider,
         watchdog: if skip_nested_review {
             None

@@ -865,7 +865,7 @@ pub fn execute_goal_direct_cancellable(
                 data_dir: data_dir.to_path_buf(),
                 parent_run_id: iter_parent,
                 role_name: options.role.clone(),
-                prompt,
+                prompt: prompt.into(),
                 provider: active_provider,
                 watchdog: None,
                 merge_policy: MergePolicy::ManualApproval,

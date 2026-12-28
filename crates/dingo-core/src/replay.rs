@@ -1,12 +1,14 @@
 //! Session replay and timeline export (Markdown & JSON) from persisted SQLite runs.
 
 use std::fmt::Write as _;
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 use crate::adapter::AgentEvent;
 use crate::permissions::summarize_tool_call;
-use crate::store::SqliteStore;
+use crate::private_view::{Shown, View};
+use crate::store::{RunRecord, SqliteStore, StoredEvent};
 use crate::workspace::VerificationResult;
 
 /// One timestamped step in a replayed run timeline.
@@ -101,10 +103,37 @@ fn summarize_event(event: &AgentEvent) -> String {
 }
 
 /// Builds a [`ReplayTimeline`] for `run_id_or_prefix` (coalescing consecutive `TextDelta` chunks).
+/// It is the one to export: a private session keeps its pseudonyms.
 pub fn build_replay_timeline(
     store: &SqliteStore,
     run_id_or_prefix: &str,
 ) -> Result<ReplayTimeline, String> {
+    let (run, events, verifications) = read_run(store, run_id_or_prefix)?;
+    Ok(timeline_of(run, events, verifications))
+}
+
+/// The same for the eyes of the user, with the real names of a private session.
+pub fn replay_on_screen(
+    store: &SqliteStore,
+    data_dir: &Path,
+    run_id_or_prefix: &str,
+) -> Result<Shown<ReplayTimeline>, String> {
+    let (run, events, verifications) = read_run(store, run_id_or_prefix)?;
+    let view = View::of(data_dir, &run.project_root);
+    // Before the timeline shortens a text, since half a pseudonym can be another one.
+    let events = view.events(events, false, |_| true).into_iter();
+    Ok(Shown::from_parts(
+        view.all(run),
+        events,
+        view.all(verifications),
+        timeline_of,
+    ))
+}
+
+fn read_run(
+    store: &SqliteStore,
+    run_id_or_prefix: &str,
+) -> Result<(RunRecord, Vec<StoredEvent>, Vec<VerificationResult>), String> {
     let run = store
         .find_run_by_prefix(run_id_or_prefix)
         .map_err(|e| e.to_string())?
@@ -113,7 +142,14 @@ pub fn build_replay_timeline(
     let verifications = store
         .list_verifications(&run.id)
         .map_err(|e| e.to_string())?;
+    Ok((run, events, verifications))
+}
 
+fn timeline_of(
+    run: RunRecord,
+    events: Vec<StoredEvent>,
+    verifications: Vec<VerificationResult>,
+) -> ReplayTimeline {
     let mut entries: Vec<ReplayEntry> = Vec::new();
     let mut pending_text: Option<(i64, i64, String, String)> = None;
 
@@ -165,7 +201,7 @@ pub fn build_replay_timeline(
     }
     flush_text(&mut pending_text, &mut entries, run.created_at_ms);
 
-    Ok(ReplayTimeline {
+    ReplayTimeline {
         callsign: run.display_name(),
         run_id: run.id,
         role_name: run.role_name,
@@ -184,7 +220,7 @@ pub fn build_replay_timeline(
         verifications,
         summary: run.summary,
         error: run.error,
-    })
+    }
 }
 
 fn format_elapsed(ms: i64) -> String {
