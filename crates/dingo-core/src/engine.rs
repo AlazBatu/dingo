@@ -31,7 +31,7 @@ use crate::hooks::{load_for_run, run_hooks_in_worktree, HookEvent, HooksConfig};
 use crate::mcp::{discover_runnable_mcp_servers_with, format_mcp_catalog};
 use crate::permissions::{ApprovalCallback, ApprovalRequest, EffectClass, PermissionPolicy};
 use crate::private_chat::UserText;
-use crate::private_run::{check_switch, Place, Start};
+use crate::private_run::{check_switch, is_private_run, Place, Start};
 use crate::process::{run_command_capture, RunCommandOptions};
 use crate::quota::{collect_quota_snapshot, is_provider_exhausted, QuotaSnapshot};
 use crate::rewind::{TurnRecorder, Writes};
@@ -3231,8 +3231,12 @@ fn build_compaction_digest(
     let audit = crate::context_guardian::audit_compaction(&guardian_snapshot, &final_digest);
     let guarded = crate::context_guardian::append_missing_items(&final_digest, &audit);
 
-    let clipped = truncate_utf8_bytes(&guarded, MAX_COMPACT_BYTES).to_owned();
-    Ok(clipped)
+    let mut clipped = truncate_utf8_bytes(&guarded, MAX_COMPACT_BYTES);
+    if clipped.len() < guarded.len() && is_private_run(store.data_dir(), &run.project_root) {
+        // The first half of a pseudonym can be another one.
+        clipped = crate::output_spill::without_half_a_word(clipped);
+    }
+    Ok(clipped.to_owned())
 }
 
 /// Switches a run to a different provider backend mid-conversation.
