@@ -2,6 +2,7 @@
 //! runs: the database has what one would have left there.
 
 use std::fs;
+use std::io::{BufRead as _, BufReader};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
@@ -12,9 +13,10 @@ use dingo_core::private_workspace::names::{Answer, Answered};
 use dingo_core::private_workspace::{KeySource, PrivateWorkspaces};
 use dingo_core::server::ServerMessage;
 use dingo_core::store::{RunRecord, SqliteStore};
+use dingo_core::tools::{enter_run_context, ToolRunContext};
 use serde_json::{json, Value};
 
-use crate::attach::{AttachState, Names};
+use crate::attach::{send_follow, AttachState, Names};
 use crate::web::local_request;
 
 const PERSON: &str = "Ayşe Karaduman";
@@ -94,6 +96,11 @@ impl Desk {
 
     fn get(&self, path: &str) -> Value {
         local_request(&self.data(), "GET", path, None).unwrap()
+    }
+
+    fn export(&self, file: &Path, real_names: bool) -> Result<(), String> {
+        let file = Some(file.to_path_buf());
+        crate::handle_replay(&self.data(), "run-1", file, real_names, None, true).map(|_| ())
     }
 
     fn check_store(&self) {
@@ -392,7 +399,7 @@ fn the_terminal_keeps_what_was_typed_and_writes_none_of_it_to_the_disk() {
     let desk = Desk::new();
     let project = desk.base.join("real");
     let mut state = AttachState::new(project, ProviderId::CLAUDE).with_data_dir(desk.data());
-    let (mut writer, _reader) = dingo_core::transport::LocalStream::pair().unwrap();
+    let (mut writer, reader) = dingo_core::transport::LocalStream::pair().unwrap();
     state.show_all_projects = true;
     let runs = ServerMessage::Snapshot {
         runs: vec![desk.run.clone()],
@@ -407,10 +414,17 @@ fn the_terminal_keeps_what_was_typed_and_writes_none_of_it_to_the_disk() {
     assert!(!desk.data().join("prompt-history.jsonl").exists());
 
     state.input_buf.clear();
-    state.unconfirmed = Some(("run-1".to_owned(), PERSON.to_owned()));
+    state.active_run_ids.clear();
+    assert!(send_follow(&mut state, "run-1", PERSON, &mut writer));
+    let sent = BufReader::new(reader).lines().map(Result::unwrap);
+    let sent = sent.map(|line| serde_json::from_str::<Value>(&line).unwrap());
+    let id = { sent }.find_map(|sent| sent["req_id"].as_str().map(str::to_owned));
     let message = format!("{} x", dingo_core::private_chat::NOT_SENT);
-    state.apply_server_message(ServerMessage::Error { message }, &mut writer);
+    let refused = ServerMessage::Error { message };
+    state.apply_reply(id.as_deref(), refused, &mut writer);
     assert_eq!(state.input_buf.as_str(), PERSON);
+    state.persist_drafts();
+    desk.check_store();
 }
 
 #[test]
@@ -451,9 +465,144 @@ fn a_replay_shows_the_names_and_an_export_does_not() {
     assert!(shown.contains(&format!("{PERSON} selam")), "{shown}");
     assert!(!shown.contains("Kişi_"), "{shown}");
     let file = desk.base.join("replay.md");
-    let _ = crate::handle_replay(&desk.data(), "run-1", Some(file.clone()), None, true).unwrap();
+    desk.export(&file, false).unwrap();
     let exported = fs::read_to_string(file).unwrap();
     assert!(exported.contains(&desk.code) && !exported.contains("Karaduman"));
+}
+
+#[test]
+fn an_export_has_the_real_names_only_when_the_user_asks_for_them() {
+    let desk = Desk::new();
+    // One name in two pieces, as an agent says it.
+    let (start, end) = desk.code.split_at(desk.code.len() - 2);
+    desk.say(start);
+    desk.say(&format!("{end} geldi"));
+    for format in ["md", "json", "jsonl"] {
+        let codes = desk.base.join(format!("codes.{format}"));
+        desk.export(&codes, false).unwrap();
+        let codes = fs::read_to_string(codes).unwrap();
+        assert!(codes.contains(&format!("{} geldi", desk.code)), "{codes}");
+        assert!(!codes.contains("Karaduman"), "{codes}");
+        let names = desk.base.join(format!("names.{format}"));
+        desk.export(&names, true).unwrap();
+        let names = fs::read_to_string(names).unwrap();
+        assert!(names.contains(&format!("{PERSON} geldi")), "{names}");
+        assert!(names.contains(&format!("{PERSON} için yaz")), "{names}");
+        assert!(!names.contains(&desk.code), "{names}");
+    }
+    desk.check_store();
+}
+
+#[test]
+fn an_export_with_real_names_writes_nothing_when_it_cannot_or_may_not() {
+    let desk = Desk::new();
+    desk.say(&desk.code);
+    // The agent reads there, also when a link leads to it.
+    let work = &desk.run.project_root;
+    let link = desk.base.join("link");
+    std::os::unix::fs::symlink(work, &link).unwrap();
+    for folder in [work, &link] {
+        let file = folder.join("replay.md");
+        let refused = desk.export(&file, true).unwrap_err();
+        assert!(refused.contains("can read this place"), "{refused}");
+        assert!(!file.exists());
+    }
+
+    fs::remove_file(desk.base.join("key/key")).unwrap();
+    for format in ["md", "json", "jsonl"] {
+        let file = desk.base.join(format!("new/names.{format}"));
+        let refused = desk.export(&file, true).unwrap_err();
+        assert!(refused.contains("Nothing was exported"), "{refused}");
+        assert!(!refused.contains("Karaduman"), "{refused}");
+        assert!(!desk.base.join("new").exists());
+    }
+    let on_screen = crate::handle_replay(&desk.data(), "run-1", None, true, None, true);
+    assert!(on_screen.is_err());
+    // The codes need no key.
+    desk.export(&desk.base.join("codes.md"), false).unwrap();
+}
+
+#[test]
+fn an_agent_gets_no_export_with_real_names() {
+    let desk = Desk::new();
+    desk.say(&desk.code);
+    let file = desk.base.join("names.md");
+    {
+        let _run = enter_run_context(ToolRunContext {
+            run_id: "run-2".to_owned(),
+            data_dir: desk.data(),
+            project_root: desk.base.join("real"),
+            read_only: false,
+            max_tool_calls: 1,
+            cancel_flag: None,
+            permission_policy: Default::default(),
+            approval_handler: None,
+            actor: dingo_core::actor::ActorContext::user(),
+        });
+        let refused = desk.export(&file, true).unwrap_err();
+        assert!(refused.contains("An agent works here"), "{refused}");
+        assert!(!file.exists());
+        desk.export(&file, false).unwrap();
+        assert!(!fs::read_to_string(&file).unwrap().contains("Karaduman"));
+    }
+    desk.export(&file, true).unwrap();
+    assert!(fs::read_to_string(&file).unwrap().contains(PERSON));
+}
+
+#[test]
+fn results_that_nobody_can_name_are_no_success() {
+    let desk = Desk::new();
+    let done = RunStatus::Completed;
+    desk.store
+        .update_run_status("run-1", done, None, None)
+        .unwrap();
+    let nothing_yet = crate::last_results(&desk.data(), &desk.run);
+    assert!(nothing_yet.as_ref().unwrap_err().contains("no record"));
+    assert_eq!(crate::code_with_results(0, &nothing_yet), 1);
+
+    let file = desk.run.project_root.join(format!("{}.md", desk.code));
+    fs::write(file, "Kişi_987 geldi\n").unwrap();
+    fs::remove_file(desk.run.project_root.join("notlar.md")).unwrap();
+    let ask = || crate::handle_results(&desk.data(), "run-1").unwrap();
+    assert_eq!(ask(), std::process::ExitCode::SUCCESS);
+    let results = crate::last_results(&desk.data(), &desk.run);
+    assert_eq!(crate::code_with_results(0, &results), 0);
+    let text = crate::results_text(results.as_ref().unwrap().as_ref().unwrap());
+    let has = |start: &str, end: &str| {
+        let mut lines = text.lines().map(str::trim);
+        lines.any(|line| line.starts_with(start) && line.ends_with(end))
+    };
+    let shown = format!("{PERSON}.md");
+    assert!(has(&shown, ""), "{text}");
+    assert!(has("no real name is known for Kişi_987", &shown), "{text}");
+    assert!(has("the agent deleted it", ": notlar.md"), "{text}");
+    let line = crate::run_result_json(&desk.run, &[], &results, 0);
+    assert_eq!(line["results"]["deleted"], json!(["notlar.md"]));
+    assert_eq!(line["results"]["unknown"][0][1], "Kişi_987");
+
+    // The files came back before, but without the key nobody can say which.
+    fs::remove_file(desk.base.join("key/key")).unwrap();
+    // An open vault stays until its file changes.
+    for folder in fs::read_dir(desk.data().join("private-vault/folders")).unwrap() {
+        let vault = fs::File::options()
+            .append(true)
+            .open(folder.unwrap().path().join("vault"));
+        vault.unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
+    }
+    assert_eq!(ask(), std::process::ExitCode::FAILURE);
+    let results = crate::last_results(&desk.data(), &desk.run);
+    assert_eq!(crate::code_with_results(0, &results), 1);
+    assert_eq!(
+        crate::code_with_results(4, &results),
+        4,
+        "a stopped run stays one"
+    );
+    let line = crate::run_result_json(&desk.run, &[], &results, 1);
+    assert_eq!(line["results"]["state"], "unknown");
+
+    let mut ordinary = desk.run.clone();
+    ordinary.project_root = desk.base.join("real");
+    assert_eq!(crate::last_results(&desk.data(), &ordinary), Ok(None));
 }
 
 #[test]
