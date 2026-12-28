@@ -177,6 +177,14 @@ fn show_masked(report: &Report) -> ExitCode {
             report.not_numbers
         );
     }
+    if report.not_searched > 0 {
+        println!(
+            "Cells that can hold several names: {}. A part that looks like a department, a place or \
+             a single letter was not searched for in the texts, nor were the names on both sides of \
+             an \"&\" or a \"ve\".",
+            report.not_searched
+        );
+    }
     if !report.unruled.is_empty() {
         println!("No rule for these. Their cells were hidden:");
         for (file, place) in &report.unruled {

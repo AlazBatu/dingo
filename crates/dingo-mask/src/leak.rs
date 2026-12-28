@@ -204,7 +204,7 @@ impl Search {
                 if value.form.shape == Shape::Core && !value.long && !is_apart {
                     continue;
                 }
-                let found = value.at(text, start..last);
+                let found = value.at(text, start..last, is_apart);
                 if found != Seen::default() {
                     worst += found;
                     end = end.max(last);
@@ -361,8 +361,9 @@ impl Value {
         })
     }
 
-    /// What it means that all letters of the value stand at `range`.
-    fn at(&self, text: &Text<'_>, range: Range<usize>) -> Seen {
+    /// What it means that all letters of the value stand at `range`. `starts` tells whether no word
+    /// goes on there.
+    fn at(&self, text: &Text<'_>, range: Range<usize>, starts: bool) -> Seen {
         let whole = text.text;
         let mut seen = Seen::default();
         if self.form.soft {
@@ -392,7 +393,12 @@ impl Value {
             return seen;
         }
         let end = apart::touch(whole, range.end);
-        let touches = [apart::touch(whole, range.start), end];
+        let start = match apart::touch(whole, range.start) {
+            // `ı Kaya` is no `I. Kaya` in `Kişi_014ı Kaya`.
+            Touch::Apart if !starts => Touch::Word,
+            touch => touch,
+        };
+        let touches = [start, end];
         let is_apart = touches == [Touch::Apart; 2];
         // `Depo 1` in `Depo 12` and 45000 in 145000 are other numbers.
         let is_other = touches.contains(&Touch::Number) || self.number;

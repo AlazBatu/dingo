@@ -13,7 +13,7 @@ use crate::detect::{Finder, Who};
 use crate::key::{random_bytes, to_hex, Key, KeySource};
 use crate::leak::{Care, Search};
 use crate::number::Factor;
-use crate::pseudonym::{Found, Labels, Part, IBAN, PHONE, TCKN};
+use crate::pseudonym::{Found, Labels, Part, COMPANY, IBAN, PERSON, PHONE, TCKN};
 use crate::{alias, files, fold, pseudonym, Error, Result};
 
 const MAGIC: &[u8] = b"dingo-mask vault 2\n";
@@ -22,6 +22,24 @@ const MAGIC: &[u8] = b"dingo-mask vault 2\n";
 const MAGIC_1: &[u8] = b"dingo-mask vault 1\n";
 const ID_BYTES: usize = 16;
 const HEADER: usize = MAGIC.len() + ID_BYTES;
+
+/// What the label of a value says that its letters do not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Kind {
+    Person,
+    Company,
+    Other,
+}
+
+impl Kind {
+    fn of(label: &str) -> Self {
+        match label {
+            PERSON => Self::Person,
+            COMPANY => Self::Company,
+            _ => Self::Other,
+        }
+    }
+}
 
 /// Whether a value was a number or text where it was found. A workbook needs to know when the
 /// value goes back into a cell.
@@ -148,7 +166,8 @@ pub struct Vault {
     key: Key,
     key_file: Option<PathBuf>,
     contents: Contents,
-    by_value: HashMap<String, u32>,
+    /// The first value with each key, by its [`Kind`].
+    by_value: HashMap<String, [Option<u32>; 3]>,
     /// The number of each spelling, except for the first one of a whole value.
     by_spelling: HashMap<(u32, Part, String), usize>,
     /// Values of the first version that are another spelling of an earlier one.
@@ -292,10 +311,13 @@ impl Vault {
             value_key(&entry.value, &entry.label)
         };
         let (named, form, value) = (entry.named, entry.form, entry.value.clone());
+        let kind = Kind::of(&entry.label);
         // The first version gave `AYSE YILMAZ` a pseudonym of its own. That one can still be turned
         // back, and new copies use the one of the first spelling.
-        let first = *self.by_value.entry(key).or_insert(at as u32) as usize;
-        if first != at {
+        let first = self.find(kind, &key).unwrap_or(at as u32) as usize;
+        if first == at {
+            self.by_value.entry(key).or_default()[kind as usize] = Some(at as u32);
+        } else {
             self.joined.insert(at as u32);
             let first = &mut self.contents.entries[first];
             first.named |= named;
@@ -390,41 +412,57 @@ impl Vault {
         all
     }
 
-    /// Gives everybody in cells such as `Can Öz / Ece Su` a place of their own, so that they are
-    /// found alone.
-    pub(crate) fn learn_several(&mut self) {
+    /// Everybody in cells such as `Can Öz / Ece Su`, with the label, and whether a rule named it.
+    /// Each is a value of its own, so that it is found alone.
+    pub(crate) fn names_in_cells(&self) -> Vec<(String, String, bool)> {
         let mut found = Vec::new();
         for entry in self.contents.entries.iter().filter(|entry| !entry.unclear) {
             for value in std::iter::once(&entry.value).chain(&entry.also) {
-                for name in alias::several(value, &entry.label) {
+                for name in alias::cell(value, &entry.label).names {
                     found.push((name.to_owned(), entry.label.clone(), entry.named));
                 }
             }
         }
-        for (name, label, named) in found {
-            self.learn(&name, &label, named, Form::Unknown);
-        }
-    }
-
-    /// The places of a cell and of everybody in it.
-    pub(crate) fn everybody(&self, value: &str, label: &str) -> Vec<u32> {
-        let names = alias::several(value, label).into_iter();
-        let all = std::iter::once(value).chain(names);
-        all.filter_map(|name| self.known(name, label)).collect()
+        found
     }
 
     /// The place of a value that has a spelling like `value`.
     pub(crate) fn known(&self, value: &str, label: &str) -> Option<u32> {
-        let find = |value: &str| self.by_value.get(&value_key(value, label)).copied();
+        let find = |value: &str| self.find(Kind::of(label), &value_key(value, label));
         find(value.trim()).or_else(|| find(&fold::unglued(value.trim())?))
+    }
+
+    /// A person and a company with the same name are two. Any other label only says where the value
+    /// was found, so it is the same value.
+    fn find(&self, kind: Kind, key: &str) -> Option<u32> {
+        let [person, company, other] = *self.by_value.get(key)?;
+        match kind {
+            Kind::Person => person.or(other),
+            Kind::Company => company.or(other),
+            Kind::Other => other.or(person).or(company),
+        }
+    }
+
+    /// Whether a value without a rule is both a person and a company, so that nobody can say which.
+    pub(crate) fn is_shared(&self, value: &str, label: &str) -> bool {
+        let is = |label: &str, kind: Kind| {
+            let key = value_key(value.trim(), label);
+            let known = self.by_value.get(&key);
+            known.is_some_and(|known| known[kind as usize].is_some())
+        };
+        Kind::of(label) == Kind::Other
+            && value.contains(char::is_alphabetic)
+            && is(PERSON, Kind::Person)
+            && is(COMPANY, Kind::Company)
+            && !is(label, Kind::Other)
     }
 
     /// The place of a name that fits several values with `label`.
     pub(crate) fn place_unclear(&mut self, text: &str, part: Part, label: &str) -> u32 {
         let label = part.unclear(label);
         let key = unclear_key(text, &label);
-        if let Some(at) = self.by_value.get(&key) {
-            return *at;
+        if let Some(at) = self.find(Kind::Other, &key) {
+            return at;
         }
         self.add(text, &label, &key, true, Form::Unknown)
     }
@@ -646,7 +684,7 @@ fn lock(vault: &Path) -> Result<File> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::detect::Near;
+    use crate::whose::Near;
 
     /// The first version kept `Dr. Selin Aksoy` and `Selin Aksoy` as two values.
     #[test]

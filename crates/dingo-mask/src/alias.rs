@@ -12,7 +12,8 @@ use crate::apart::{self, Touch};
 use crate::fold;
 use crate::pseudonym::{self, Part, PERSON};
 
-/// How a text can name a value. Where two fit the same letters, the first one counts.
+/// How a text can name a value. The order only says which form of one value counts where two fit the
+/// same letters. Whose name it is never depends on it: see [`crate::detect::Finder`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Shape {
     /// All of it.
@@ -88,7 +89,8 @@ impl Form {
         for word in words {
             count += 1;
             form.ordinary &= is_loose_word(&fold::loose(word));
-            form.accents |= !word.is_ascii();
+            // `DENİZ` is `Deniz` in capitals.
+            form.accents |= word.contains(|c: char| !c.is_ascii() && c != 'İ');
         }
         form.single = count == 1;
         form
@@ -126,6 +128,11 @@ static WORDS: LazyLock<Words> = LazyLock::new(|| {
         loose: words().map(fold::loose).collect(),
     }
 });
+
+/// The fewest letters that a text is searched for.
+const SHORTEST: usize = 3;
+/// A name with more words than this is only searched for as a whole.
+const MOST_WORDS: usize = 4;
 
 /// Places, folded. Companies are named after them, and a capital does not tell the two apart.
 static PLACES: LazyLock<HashSet<&str>> = LazyLock::new(|| {
@@ -255,9 +262,39 @@ pub fn company(value: &str) -> Option<(&str, Legal)> {
     })
 }
 
-/// What stands between the names in a cell with several.
+/// Words that stand between two names.
+const JOINS: &str = r"ve|veya|veyahut|yahut|ya\s*da|[iİ]le|and|or|und|hem";
+
+fn pattern(pattern: &str) -> Regex {
+    Regex::new(pattern).expect("the pattern is constant")
+}
+
+/// What surely stands between the names in a cell with several, beside a comma and a new line. No
+/// such list is complete, so [`is_unsure`] looks at what is left.
 static BETWEEN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"[()\[\]/;|+&]|\s(?:ve|[-\x{2013}\x{2014}])\s").expect("the pattern is constant")
+    // Without `\b`, which makes the search slow. The point of `A.Ş. ve` belongs to the name.
+    let words = format!(r"(?:^|[^\w.]+)(?:(?:{JOINS})(?:\W+|$))+");
+    let signs = r"[()\[\]/\\;|+&\t•·=<>~:→]|\s[-\x{2013}\x{2014}]|[-\x{2013}\x{2014}]\s";
+    pattern(&format!("(?i){words}|{signs}"))
+});
+
+/// The signs that no company has in its name.
+static BETWEEN_COMPANIES: LazyLock<Regex> = LazyLock::new(|| pattern(r"[/\\;|\n\t•·=<>~:→]"));
+
+/// Those that one company can have, as in `Örnek Gıda, Tekstil ve İnşaat Ltd. Şti.` Without such an
+/// ending they stand between two.
+static BETWEEN_SHORT_COMPANIES: LazyLock<Regex> = LazyLock::new(|| {
+    pattern(r"[/\\;|\n\t•·=<>~:→,+()\[\]]|\s[-\x{2013}\x{2014}]|[-\x{2013}\x{2014}]\s")
+});
+
+/// What is left of a join at the edges of a company: `Vestel ve`, `ve Vestel`. `And Yapı` is a
+/// name.
+static EDGES: LazyLock<[Regex; 2]> = LazyLock::new(|| {
+    const CAPITALS: &str = r"VE|VEYA|VEYAHUT|YAHUT|YA\s*DA|[İI]LE|AND|OR|UND|HEM";
+    [
+        pattern(&format!(r"^(?:\W|(?:{JOINS}|{CAPITALS})\b)+")),
+        pattern(&format!(r"(?:[^\w.!)]|\b(?:{JOINS}|{CAPITALS}))+$")),
+    ]
 });
 
 /// Words of jobs and departments, folded, which stand beside a name: `Can Öz (Satış Müdürü)`.
@@ -344,80 +381,294 @@ fn is_capitals(text: &str) -> bool {
     text.chars().filter(|c| c.is_alphabetic()).count() > 1 && !text.contains(char::is_lowercase)
 }
 
-/// The parts of a cell that a sign or an `ve` holds apart. A comma or a new line does it only
-/// where no last name stands before it, as in `YILMAZ, Ayşe`.
+/// The parts of a cell with people that a sign, a number or an `ve` holds apart. A comma or a new
+/// line does it only where no last name stands before it, as in `YILMAZ, Ayşe`.
 fn parts(value: &str) -> Vec<&str> {
     if !has_several_parts(value) {
         return vec![value];
     }
     let mut parts = Vec::new();
-    for part in BETWEEN.split(value) {
+    // `Elif Karataş 0532 123 45 67`, `1. Can Öz / 2. Ece Su`
+    let pieces = BETWEEN
+        .split(value)
+        .flat_map(|part| part.split(char::is_numeric))
+        .flat_map(full_names);
+    for part in pieces {
         let lines: Vec<_> = part
             .split([',', '\n'])
             .filter(|line| is_text(line))
             .collect();
-        let is_long = |line: &&&str| name_words(line).len() > 1;
-        let is_split = lines.first().as_ref().is_some_and(is_long)
-            && !(lines.len() == 2 && is_capitals(lines[0]) && !is_capitals(lines[1]));
-        if is_split {
+        let count = |line: &&str| name_words(line).len();
+        let is_split = match lines[..] {
+            [] => continue,
+            [one] => {
+                parts.push(one);
+                continue;
+            }
+            [one, other] => count(&one) > 1 && !(is_capitals(one) && !is_capitals(other)),
+            [one, ..] => count(&one) > 1 || lines.iter().all(|line| count(line) < 2),
+        };
+        if is_split || name_words(part).len() > MOST_WORDS {
             parts.extend(lines);
-        } else if is_text(part) {
+        } else {
             parts.push(part);
         }
     }
     parts
 }
 
-/// Whether one of the signs is there at all. Most cells have none.
+/// `Can Öz` and `Ece Su` of `Can Öz-Ece Su`. A sign that also stands inside a name does it only
+/// between two names in full, so that `Ayşe Kaya-Demir` stays one.
+fn full_names(part: &str) -> Vec<&str> {
+    let words = fold::words(part);
+    let mut names = Vec::new();
+    let (mut start, mut first) = (0, 0);
+    for at in 2..words.len().saturating_sub(1) {
+        let gap = words[at - 1].range.end..words[at].range.start;
+        let before = words[at - 1].folded.as_str();
+        let is_end = before.chars().count() > 1 && !TITLES_BEFORE.contains(&before);
+        let is_sign = match part[gap.clone()].trim_end() {
+            "-" | "_" | "\u{2013}" | "\u{2014}" => true,
+            "." => is_end && part[gap.clone()].contains(char::is_whitespace),
+            _ => false,
+        };
+        if is_sign && at - first > 1 {
+            names.push(&part[start..gap.start]);
+            (start, first) = (gap.end, at);
+        }
+    }
+    names.push(&part[start..]);
+    names
+}
+
+/// Whether something is there that [`parts`] or [`companies`] split at. Most cells have nothing.
 fn has_several_parts(value: &str) -> bool {
-    value.contains([',', '\n', '(', ')', '[', ']', '/', ';', '|', '+', '&'])
-        || value
-            .split_whitespace()
-            .any(|word| matches!(word, "ve" | "-" | "\u{2013}" | "\u{2014}"))
+    let is_sign = |c: char| {
+        matches!(c, ',' | '\n' | '-' | '_' | '.' | '\u{2013}' | '\u{2014}') || c.is_numeric()
+    };
+    value.contains(is_sign) || BETWEEN.is_match(value)
 }
 
 fn is_text(part: &str) -> bool {
     part.contains(char::is_alphanumeric)
 }
 
-/// The people or companies in a cell that names more than one, or nothing. Each of them is a value
-/// of its own.
-pub fn several<'a>(value: &'a str, label: &str) -> Vec<&'a str> {
+/// Who is in a cell. Every part of it that can be a name is in one of the lists, or [`has_more`]
+/// says that it is not, so that none is passed over without a word.
+#[derive(Debug, Default)]
+pub struct Cell<'a> {
+    /// The names of a cell with several. Each is a value of its own.
+    pub names: Vec<&'a str>,
+    /// Single words beside people. Each can be a first name or a department, so it is searched for
+    /// like a first name alone.
+    pub alone: Vec<&'a str>,
+    /// Whether a part was left out that looks like no name. [`has_more`] asks for the rest too.
+    has_more: bool,
+}
+
+/// What [`Cell`] a value with this label is.
+pub fn cell<'a>(value: &'a str, label: &str) -> Cell<'a> {
     if !has_several_parts(value) {
-        return Vec::new();
-    }
-    let names: Vec<_> = if label == PERSON {
-        // `Elif Karataş 0532 123 45 67`
-        let name = |part: &'a str| part.split(|c: char| c.is_numeric()).next();
-        let names = parts(value).into_iter().filter_map(name);
-        names
-            .filter(|part| name_words(part).len() > 1 && !is_job(part))
-            .collect()
+        Cell::default()
+    } else if label == PERSON {
+        people(value)
     } else {
-        let is_company = |part: &&str| company(part).is_some_and(|(_, legal)| legal != Legal::Open);
-        let signs = BETWEEN
-            .split(value)
-            .flat_map(|part| part.split([',', '\n']));
-        let all: Vec<_> = signs.filter(|part| is_text(part)).collect();
-        if all.iter().all(is_company) {
-            all
-        } else if label == crate::pseudonym::COMPANY {
-            // Without an ending only a strong sign tells that a new name starts.
-            let is_name = |part: &&str| fold::words(part).len() > 1 && !is_job(part);
-            let parts = value.split(['/', ';', '|', '\n']);
-            parts
-                .filter(|part| is_company(part) || is_name(part))
-                .collect()
-        } else {
-            Vec::new()
+        companies(value, label == pseudonym::COMPANY)
+    }
+}
+
+/// Whether a cell with this label can hold a name for which nothing searches.
+pub fn has_more(value: &str, label: &str) -> bool {
+    let cell = cell(value, label);
+    let is_unsure = |part: &str| is_unsure(part, label == PERSON);
+    cell.has_more
+        || match label {
+            // `Ayşe Nur-Can Su` can be one or two.
+            PERSON => {
+                BETWEEN.split(value).any(|part| full_names(part).len() > 1)
+                    || parts(value).into_iter().any(is_unsure)
+            }
+            pseudonym::COMPANY if cell.names.is_empty() => is_unsure(value),
+            pseudonym::COMPANY => cell.names.into_iter().any(is_unsure),
+            _ => false,
         }
-    };
-    let names: Vec<_> = names.into_iter().map(str::trim).collect();
-    if names.len() > 1 {
-        names
-    } else {
-        Vec::new()
+}
+
+/// Whether `part`, which is searched for as one name, can be more than one. The question is not
+/// which signs stand between two names, because nobody knows all of them, but whether anything is
+/// there that does not stand inside one.
+fn is_unsure(part: &str, is_person: bool) -> bool {
+    let core = company(part).filter(|_| !is_person);
+    let part = core.map_or(part, |(core, _)| core);
+    let words = fold::words(part);
+    let count = words.len();
+    if is_person && name_words(part).len() > MOST_WORDS || !is_person && can_be_several(part) {
+        return true;
     }
+    let is_strange = |at: usize| {
+        let word = &words[at];
+        let text = &part[word.range.clone()];
+        let number = !is_person && word.folded.bytes().all(|byte| byte.is_ascii_digit());
+        number || is_small_beside_capitals(text, part)
+    };
+    // `Can Öz artı Ece Su`, `1. Vestel 2. Arçelik`
+    if count > 2 && (1..count - 1).any(is_strange) {
+        return true;
+    }
+    let is_long = |word: &fold::Word| word.folded.chars().count() > 1;
+    words.windows(2).any(|pair| {
+        let gap = &part[pair[0].range.end..pair[1].range.start];
+        let has_space = gap.contains(char::is_whitespace);
+        if !has_space && gap.chars().all(|c| "-\u{2013}\u{2014}_".contains(c)) {
+            // `Ayşe Kaya-Demir` is one person, `Ayşe Nur-Can Su` and `Vestel-Arçelik` are two.
+            let is_two = if is_person {
+                count > 3
+            } else {
+                pair.iter().all(is_long) || gap.contains(['\u{2013}', '\u{2014}'])
+            };
+            return is_two;
+        }
+        let before = pair[0].folded.as_str();
+        let is_short = !is_long(&pair[0])
+            || TITLES_BEFORE.contains(&before)
+            || LEGAL.iter().any(|(legal, _)| *legal == before);
+        // `Vestel A.Ş. Arçelik`
+        let ending = legal_ending(&part[pair[0].range.end..]).filter(|_| !is_person);
+        if ending.is_some_and(|(_, legal)| legal != Legal::Open) {
+            return true;
+        }
+        // Somebody set them apart with spaces.
+        if gap.chars().filter(|c| c.is_whitespace()).count() > 2 {
+            return true;
+        }
+        // `Ayşe. Yılmaz` can be the end of one and the start of the next, `Dr. Yılmaz` cannot.
+        let ends = gap.contains('.') && has_space && !is_short
+            || gap.matches('.').count() > 1
+            || gap.starts_with(char::is_whitespace) && gap.contains('.');
+        let inside =
+            |c: char| c.is_whitespace() || ".'’`´\"“”".contains(c) || is_person && c == ',';
+        ends || !gap.chars().all(inside)
+    })
+}
+
+/// Whether `part` is written unlike a name: `izinli` in `Can Öz (izinli)`.
+fn is_small_beside_capitals(part: &str, cell: &str) -> bool {
+    !part.contains(char::is_uppercase) && cell.contains(char::is_uppercase)
+}
+
+fn people(value: &str) -> Cell<'_> {
+    let parts = parts(value);
+    let lines = |part: &&str| {
+        let lines = part.split([',', '\n']);
+        lines.filter(|line| is_text(line)).count()
+    };
+    let mut cell = Cell {
+        // `Kaya, Can Öz, E.` can be a last name with two first names, or three people.
+        has_more: parts.iter().any(|part| lines(part) > 2),
+        ..Cell::default()
+    };
+    if parts.len() < 2 {
+        return cell;
+    }
+    let mut short = Vec::new();
+    for part in parts {
+        let words = name_words(part);
+        let letters: usize = words.iter().map(|word| word.chars().count()).sum();
+        match words.len() {
+            0 => {}
+            _ if is_job(part) => cell.has_more = true,
+            2.. => cell.names.push(part.trim_matches(|c| !fold::in_word(c))),
+            _ if letters < 2 || is_small_beside_capitals(part, value) => cell.has_more = true,
+            // As a value of its own the report counts its places.
+            _ if letters < SHORTEST => short.push(words[0]),
+            _ => cell.alone.push(words[0]),
+        }
+    }
+    if cell.names.len() + cell.alone.len() + short.len() < 2 {
+        // The cell is this person, and has the forms of the name.
+        cell.names.clear();
+    }
+    cell.names.extend(short);
+    cell
+}
+
+fn companies(value: &str, is_company_column: bool) -> Cell<'_> {
+    let is_company = |part: &str| company(part).is_some_and(|(_, legal)| legal != Legal::Open);
+    let signs = BETWEEN
+        .split(value)
+        .flat_map(|part| part.split([',', '\n']));
+    let all: Vec<_> = signs.filter(|part| is_text(part)).collect();
+    let mut cell = Cell::default();
+    if all.len() > 1 && all.iter().all(|part| is_company(part)) {
+        cell.names = all.into_iter().map(str::trim).collect();
+        return cell;
+    }
+    if !is_company_column {
+        return cell;
+    }
+    let between = if company(value).is_some() {
+        &BETWEEN_COMPANIES
+    } else {
+        &BETWEEN_SHORT_COMPANIES
+    };
+    let mut parts: Vec<Range<usize>> = Vec::new();
+    let mut start = 0;
+    let ends = between.find_iter(value).map(|sign| sign.range());
+    for sign in ends.chain(std::iter::once(value.len()..value.len())) {
+        let part = start..sign.start;
+        start = sign.end;
+        match parts.last_mut() {
+            _ if !is_text(&value[part.clone()]) => {}
+            // `Örnek Gıda San. / Tic. A.Ş.`
+            Some(last) if is_legal(&value[part.clone()]) => last.end = part.end,
+            _ => parts.push(part),
+        }
+    }
+    if parts.len() < 2 {
+        return cell;
+    }
+    for part in parts {
+        let part = &value[part];
+        let start = EDGES[0].find(part).map_or(0, |edge| edge.end());
+        let part = &part[start..];
+        let end = EDGES[1].find(part).map_or(part.len(), |edge| edge.start());
+        let part = &part[..end];
+        let letters = part.chars().filter(|c| c.is_alphabetic()).count();
+        if !is_text(part) {
+            continue;
+        }
+        let is_other = !is_company(part) && (is_job(part) || is_small_beside_capitals(part, value));
+        if is_other || letters < 2 {
+            cell.has_more = true;
+        } else {
+            cell.names.push(part);
+        }
+    }
+    cell
+}
+
+/// Whether every word is one of a legal ending.
+fn is_legal(part: &str) -> bool {
+    let words = fold::words(part);
+    let is = |word: &fold::Word| LEGAL.iter().any(|(legal, _)| *legal == word.folded);
+    let is_join = words.iter().all(|word| word.folded == "ve");
+    !is_join && words.iter().all(is) || {
+        let ending = legal_ending(part);
+        ending.is_some_and(|(length, _)| !is_text(&part[length..]))
+    }
+}
+
+/// Whether a sign that one company can have in its name stands before the legal ending. Nothing
+/// tells `Kaya ve Oğulları` from two companies.
+fn can_be_several(company_name: &str) -> bool {
+    let core = company(company_name).map_or(company_name, |(core, _)| core);
+    let parts = BETWEEN.split(core).flat_map(|part| part.split(','));
+    let count = parts.filter(|part| is_text(part)).count();
+    // `Ve Vestel` beside another one: the word at the edge is no name.
+    let words = BETWEEN
+        .find_iter(core)
+        .filter(|join| is_text(join.as_str()));
+    count > 1 || words.count() > 0
 }
 
 /// The words of a person's name with the last name at the end and without titles. A department or
@@ -425,7 +676,7 @@ pub fn several<'a>(value: &'a str, label: &str) -> Vec<&'a str> {
 fn person(value: &str) -> Vec<&str> {
     let parts = parts(value);
     let is_name = |part: &&&str| name_words(part).len() > 1 && !is_job(part);
-    match parts.iter().find(is_name).filter(|_| parts.len() > 1) {
+    match parts.iter().find(is_name) {
         Some(name) => name_words(name),
         None => name_words(value),
     }
@@ -484,7 +735,8 @@ pub fn identity_key(value: &str, label: &str) -> String {
 
 /// Whether a cell holds a short form, so that it can be a value that is known in full.
 pub fn is_short(value: &str, label: &str) -> bool {
-    if !several(value, label).is_empty() {
+    let cell = cell(value, label);
+    if !(cell.names.is_empty() && cell.alone.is_empty()) {
         return false;
     }
     if label != PERSON {
@@ -495,41 +747,63 @@ pub fn is_short(value: &str, label: &str) -> bool {
     words.len() > 1 && words.iter().any(is_initial)
 }
 
+/// The ways to write one value, while they are collected.
+#[derive(Default)]
+struct Forms(Vec<(String, Form)>);
+
+impl Forms {
+    /// Adds the form with these words, also as it is before a vowel: `Kabağ` for `Kabak`.
+    fn add(&mut self, shape: Shape, words: &[&str]) {
+        let is_long = |word: &&&str| word.chars().count() > 1;
+        let letters: String = words.iter().map(|word| fold::loose(word)).collect();
+        if letters.chars().count() < SHORTEST {
+            return;
+        }
+        let form = Form::new(shape, words.iter().filter(is_long).copied());
+        let last = words.last().filter(is_long).map(|word| fold::loose(word));
+        let soft = last.map(|last| before_vowel(&letters, &last));
+        self.push(letters, form);
+        for letters in soft.into_iter().flatten() {
+            self.push(letters, Form { soft: true, ..form });
+        }
+    }
+
+    fn push(&mut self, letters: String, form: Form) {
+        let is_same =
+            |(known, other): &(String, Form)| *known == letters && other.soft == form.soft;
+        if !self.0.iter().any(is_same) {
+            self.0.push((letters, form));
+        }
+    }
+}
+
 /// Every other way to write the value, as folded letters.
 pub fn forms(value: &str, label: &str) -> Vec<(String, Form)> {
-    let mut forms: Vec<(String, Form)> = Vec::new();
-    if !several(value, label).is_empty() {
-        return forms;
-    }
-    let mut add = |shape: Shape, words: &[&str]| {
-        let letters: String = words.iter().map(|word| fold::loose(word)).collect();
-        let is_new = !forms.iter().any(|(known, _)| *known == letters);
-        if is_new && letters.chars().count() > 2 {
-            let long = words.iter().filter(|word| word.chars().count() > 1);
-            forms.push((letters, Form::new(shape, long.copied())));
+    let mut forms = Forms::default();
+    let cell = cell(value, label);
+    if label == PERSON {
+        // Where the cell has a full name of its own, that one has the forms.
+        if !cell.names.iter().any(|name| name_words(name).len() > 1) {
+            add_person(&mut forms, &person(value));
         }
-    };
-    if label != PERSON {
-        if let Some((core, _)) = company(value) {
-            let words = fold::words(core);
-            let last = words.last().map_or("", |word| &word.folded).to_owned();
-            let words: Vec<_> = words.into_iter().map(|word| &core[word.range]).collect();
-            add(Shape::Core, &words);
-            if let Some((letters, form)) = forms.first().cloned() {
-                let form = Form { soft: true, ..form };
-                let soft = before_vowel(&letters, &last).into_iter();
-                forms.extend(soft.map(|letters| (letters, form)));
-            }
+        for word in cell.alone {
+            forms.add(Shape::First, &[word]);
         }
-        return forms;
+    } else if let Some((core, _)) = company(value) {
+        let words = fold::words(core).into_iter();
+        let words: Vec<_> = words.map(|word| &core[word.range]).collect();
+        forms.add(Shape::Core, &words);
     }
-    let words = person(value);
+    forms.0
+}
+
+fn add_person(forms: &mut Forms, words: &[&str]) {
     let is_name = |word: &&str| {
         word.chars()
             .all(|c| c.is_alphabetic() || fold::is_silent(c))
     };
-    if !(2..=4).contains(&words.len()) || !words.iter().all(is_name) {
-        return forms;
+    if !(2..=MOST_WORDS).contains(&words.len()) || !words.iter().all(is_name) {
+        return;
     }
     fn initial(word: &str) -> &str {
         &word[..word.chars().next().map_or(0, char::len_utf8)]
@@ -538,40 +812,30 @@ pub fn forms(value: &str, label: &str) -> Vec<(String, Form)> {
     let last = last[0];
     let initials: Vec<_> = firsts.iter().map(|word| initial(word)).collect();
     if initial(last) == last {
-        return forms;
+        return;
     }
-    add(Shape::Plain, &words);
-    add(Shape::Reversed, &[&[last], firsts].concat());
+    forms.add(Shape::Plain, words);
+    forms.add(Shape::Reversed, &[&[last], firsts].concat());
+    let in_full = || firsts.iter().filter(|first| initial(first) != **first);
     if firsts.len() > 1 {
-        for first in firsts.iter().filter(|first| initial(first) != **first) {
-            add(Shape::Shortened, &[first, last]);
-            add(Shape::ShortenedReversed, &[last, first]);
+        for first in in_full() {
+            forms.add(Shape::Shortened, &[first, last]);
+            forms.add(Shape::ShortenedReversed, &[last, first]);
         }
-        add(
-            Shape::Initials,
-            &[&initials[..1], &firsts[1..], &[last]].concat(),
-        );
-        add(
-            Shape::Initials,
-            &[&firsts[..1], &initials[1..], &[last]].concat(),
-        );
-        add(Shape::First, firsts);
+        let short_first = [&initials[..1], &firsts[1..], &[last]].concat();
+        forms.add(Shape::Initials, &short_first);
+        let short_others = [&firsts[..1], &initials[1..], &[last]].concat();
+        forms.add(Shape::Initials, &short_others);
+        forms.add(Shape::First, firsts);
     }
-    add(Shape::Initials, &[&initials[..], &[last]].concat());
-    add(Shape::Initials, &[initials[0], last]);
-    add(Shape::Initials, &[&[last], &initials[..]].concat());
-    add(Shape::Initials, &[last, initials[0]]);
-    for first in firsts.iter().filter(|first| initial(first) != **first) {
-        add(Shape::First, &[first]);
+    forms.add(Shape::Initials, &[&initials[..], &[last]].concat());
+    forms.add(Shape::Initials, &[initials[0], last]);
+    forms.add(Shape::Initials, &[&[last], &initials[..]].concat());
+    forms.add(Shape::Initials, &[last, initials[0]]);
+    for first in in_full() {
+        forms.add(Shape::First, &[first]);
     }
-    add(Shape::Last, &[last]);
-    let plain = forms.iter().find(|(_, form)| form.shape == Shape::Plain);
-    if let Some((letters, form)) = plain.cloned() {
-        let form = Form { soft: true, ..form };
-        let soft = before_vowel(&letters, &fold::loose(last)).into_iter();
-        forms.extend(soft.map(|letters| (letters, form)));
-    }
-    forms
+    forms.add(Shape::Last, &[last]);
 }
 
 /// Words that lose their last vowel before another one, folded: `şehir` and `şehri`.
@@ -756,6 +1020,9 @@ pub fn is_of_another(shape: Shape, text: &str, range: &Range<usize>) -> bool {
     };
     match shape {
         Shape::First => is_name(next_word(text, range)),
+        Shape::Reversed | Shape::ShortenedReversed => {
+            !text[range.clone()].contains(',') && is_name(next_word(text, range))
+        }
         Shape::Last => {
             let before = last_word(text, range).filter(|word| !text[word.end..].starts_with('.'));
             // At the start of a sentence a capital tells nothing.
@@ -768,7 +1035,7 @@ pub fn is_of_another(shape: Shape, text: &str, range: &Range<usize>) -> bool {
 /// Whether a single name can as well be the first word of a sentence, as in `Deniz çok sakin`. Then
 /// the whole name has to stand in the same paragraph or row.
 pub fn needs_to_be_close(form: Form, text: &str, range: &Range<usize>) -> bool {
-    form.ordinary && starts_sentence(text, range.start)
+    form.ordinary && form.single && starts_sentence(text, range.start)
 }
 
 fn starts_sentence(text: &str, at: usize) -> bool {
@@ -864,11 +1131,14 @@ pub fn read(form: Form, text: &str, range: Range<usize>) -> Reading {
                     Reading::No
                 };
             }
-            let goes_on = is_reversed && is_of_another(Shape::First, text, &range);
-            if !between(" \u{a0},._-/", 3) || sentence_ends() || goes_on {
+            let goes_on = is_of_another(form.shape, text, &range);
+            if !between(" \u{a0},._-/", 3) || sentence_ends() {
                 Reading::No
             } else if form.ordinary && !capital {
                 Reading::Count
+            } else if goes_on {
+                // `Kaya Can Güven` can be somebody called Kaya beside Can Güven.
+                Reading::Near
             } else {
                 Reading::Hide
             }

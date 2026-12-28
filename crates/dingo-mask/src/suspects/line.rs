@@ -8,8 +8,8 @@ use super::context::{
 };
 use super::endings::Letters;
 use super::{words, Harmless, Reason};
-use crate::fold;
 use crate::pseudonym::Labels;
+use crate::{alias, fold};
 
 /// One word of a line.
 struct Token<'a> {
@@ -131,12 +131,22 @@ impl<'a> Line<'a> {
                 at += 1;
                 continue;
             };
+            let legal = self.legal_end(at..end);
+            let (end, reason) = match legal {
+                Some(legal) => {
+                    let inside = |token: &&Token| token.range.start < legal;
+                    let count = self.tokens[at..].iter().take_while(inside).count();
+                    (end.max(at + count), reason.min(Reason::Company))
+                }
+                None => (end, reason),
+            };
             let run = &self.tokens[at..end];
             let last = &run[run.len() - 1];
             // The point of `A.Ş.` belongs to it.
             let point = last.is("ş şti ltd tic san inc corp")
                 && self.text[last.range.end..].starts_with('.');
-            let range = run[0].range.start..last.range.end + usize::from(point);
+            let last = last.range.end + usize::from(point);
+            let range = run[0].range.start..last.max(legal.unwrap_or(0));
             let whole = run.iter().map(|token| token.text).collect::<Vec<_>>();
             if !harmless.has(&whole.join(" ")) && !harmless.has(&self.text[range.clone()]) {
                 found.push((range, reason));
@@ -144,6 +154,18 @@ impl<'a> Line<'a> {
             at = end;
         }
         found
+    }
+
+    /// Where the legal ending of the company in `run` ends: `San. ve Tic. A.Ş.` goes on after its
+    /// `San.`
+    fn legal_end(&self, run: Range<usize>) -> Option<usize> {
+        let name = run.clone().take_while(|at| !self.is_legal(*at)).last()?;
+        let end = self.tokens[name].range.end;
+        if self.tokens[name].has_ending {
+            return None;
+        }
+        let (length, _) = alias::legal_ending(&self.text[end..])?;
+        Some(end + length)
     }
 
     /// The name that starts at token `at`: where it ends, and the reason for it.
@@ -253,6 +275,7 @@ impl<'a> Line<'a> {
         self.capitals_count
             && token.capital
             && !token.is(ROLES)
+            && !token.is(BEFORE_A_PERSON)
             && words::is_root(token.text)
             && plain_name(next)
             && self.reason(at + 1).is_some()
@@ -356,8 +379,10 @@ impl<'a> Line<'a> {
         !token.is(ROLES)
             && (before.is_some_and(|before| {
                 before.is(BEFORE_A_PERSON) && matches!(token.gap, " " | ". " | ".")
-            }) || after
-                .is_some_and(|after| after.gap == " " && after.is_with_endings(AFTER_A_PERSON)))
+            }) || after.is_some_and(|after| {
+                // `Dün Usta Yılmaz aradı`: the title belongs to the name after it.
+                after.gap == " " && after.is_with_endings(AFTER_A_PERSON) && !token.is(STARTERS)
+            }))
     }
 
     /// Whether token `at` is a day, or a month beside a number.
