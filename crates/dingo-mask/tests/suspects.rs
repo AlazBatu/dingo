@@ -79,6 +79,22 @@ fn a_name_of_several_words_is_one_entry() {
         ("Dosyayı Sinéad O'Brien yükledi.", "Sinéad O'Brien"),
         ("12;Ayşe Kılıç;a@zqxw.example;34", "Ayşe Kılıç"),
         ("Dosyayı Genel Müdür Derya Akça imzaladı.", "Derya Akça"),
+        ("Sayın Palet, teklifiniz hazır.", "Palet"),
+        ("Sn. Kutu, teklifiniz hazır.", "Kutu"),
+        ("Dün Usta Yılmaz aradı.", "Yılmaz"),
+        ("Bugün Yılmaz Usta aradı.", "Yılmaz"),
+        (
+            "Malı Örnek Gıda San. ve Tic. A.Ş. gönderdi.",
+            "Örnek Gıda San. ve Tic. A.Ş.",
+        ),
+        (
+            "Örnek Gıda Sanayi ve Ticaret Limited Şirketi aradı.",
+            "Örnek Gıda Sanayi ve Ticaret Limited Şirketi",
+        ),
+        (
+            "Malı Vestell Dış Tic. Ltd. Şti. gönderdi.",
+            "Vestell Dış Tic. Ltd. Şti.",
+        ),
     ] {
         assert_eq!(only(text).name, name, "{text}");
     }

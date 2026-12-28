@@ -4,13 +4,14 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::alias;
-use crate::detect::{self, Finder, Near, Span, Who};
+use crate::detect::{self, Finder, Span, Who};
 use crate::fold;
 use crate::leak::Search;
 use crate::number::{self, Style};
 use crate::pseudonym::{Found, Part, NUMBER, VALUE};
 use crate::rules::Rule;
 use crate::vault::{Form, Vault};
+use crate::whose::Near;
 
 /// Why a file is not turned. It never contains a real value.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,6 +98,8 @@ pub(crate) struct Counts {
     pub other_spelling: u64,
     /// Cells of a `multiply` column that were hidden because they are no number.
     pub not_numbers: u64,
+    /// Cells that can hold a name for which nothing searches, see [`alias::has_more`].
+    pub not_searched: u64,
 }
 
 /// Replaces real values. It goes through all files twice: first to learn what the columns hold,
@@ -117,8 +120,8 @@ pub(crate) struct Masker<'a> {
     named_at: HashMap<(String, String), usize>,
     /// Which of them each file has.
     in_file: Vec<HashSet<usize>>,
-    /// Short forms in columns that are a value which is known in full.
-    short: HashMap<(String, String), Who>,
+    /// Short forms in columns, with everybody whose they can be.
+    short: HashMap<(String, String), Vec<(u32, Part)>>,
     near: Near,
     #[cfg(test)]
     blind: bool,
@@ -154,13 +157,27 @@ impl<'a> Masker<'a> {
         }
         for at in self.in_file.get(number).into_iter().flatten() {
             let (value, label, _) = &self.named[*at];
-            let short = self.short.get(&named_key(value, label));
-            self.near.file.extend(match short {
-                Some(Who::Known(at, _)) => vec![*at],
-                Some(_) => Vec::new(),
-                None => self.vault.everybody(value, label),
-            });
+            let (full, short) = self.everybody(value, label);
+            self.near.file.extend(full);
+            self.near.file_short.extend(short);
         }
+    }
+
+    /// The places of a cell and of everybody in it: those it has in full, and those of which it has
+    /// a short form.
+    fn everybody(&self, value: &str, label: &str) -> (Vec<u32>, Vec<u32>) {
+        let (mut full, mut short) = (Vec::new(), Vec::new());
+        let names = alias::cell(value, label).names;
+        for name in std::iter::once(value).chain(names) {
+            // Most tables have no short form, and then the key is not worth its time.
+            let is_short = !self.short.is_empty();
+            let who = is_short.then(|| self.short.get(&named_key(name, label)));
+            match who.flatten() {
+                Some(all) => short.extend(all.iter().map(|(at, _)| *at)),
+                None => full.extend(self.vault.known(name, label)),
+            }
+        }
+        (full, short)
     }
 
     fn learn_named(&mut self, value: &str, label: &str, form: Form) {
@@ -186,6 +203,7 @@ impl<'a> Masker<'a> {
         };
         // Names in full come first: `Örnek Gıda` in one table is `Örnek Gıda A.Ş.` in another.
         let mut short = Vec::new();
+        let mut parts = Vec::new();
         for (value, label, form) in &named {
             if is_short(self.vault, value, label) {
                 short.push((value, label, *form));
@@ -199,23 +217,27 @@ impl<'a> Masker<'a> {
         for (value, label, form) in std::mem::take(&mut self.unnamed).into_values() {
             self.vault.learn(&value, label, false, form);
         }
-        self.vault.learn_several();
+        for (name, label, is_named) in self.vault.names_in_cells() {
+            if is_short(self.vault, &name, &label) {
+                parts.push((name, label));
+            } else {
+                self.vault.learn(&name, &label, is_named, Form::Unknown);
+            }
+        }
         // Whose the short forms are is asked anew each time: somebody else can have come since.
         let cells = self.vault.take_cells();
-        let cells = cells
-            .iter()
-            .map(|(cell, label)| (cell, label, Form::Unknown));
-        short.extend(cells);
+        let cells = parts.iter().chain(&cells);
+        short.extend(cells.map(|(cell, label)| (cell, label, Form::Unknown)));
         self.finder = self.vault.finder(&self.shown);
         let is_final = short.is_empty();
         let (mut known, mut unknown) = (Vec::new(), Vec::new());
         for (value, label, form) in short {
-            match &self.finder.find(value, &Near::default())[..] {
-                [one] if one.range == (0..value.len()) && one.who != Who::New => {
-                    self.short.insert(named_key(value, label), one.who);
-                    known.push((value, label, one.who));
-                }
-                _ => unknown.push((value, label, form)),
+            let whose = self.finder.whose_cell(value, label);
+            if whose.is_empty() {
+                unknown.push((value, label, form));
+            } else {
+                known.push((value, label, one_of(&whose)));
+                self.short.insert(named_key(value, label), whose);
             }
         }
         for (value, label, form) in unknown {
@@ -268,9 +290,12 @@ impl<'a> Masker<'a> {
             return None;
         }
         if named && !self.short.is_empty() {
-            if let Some(who) = self.short.get(&named_key(value, label)) {
-                return Some(self.replace_with(*who, text, label));
+            if let Some(whose) = self.short.get(&named_key(value, label)) {
+                return Some(self.replace_with(one_of(whose), text, label));
             }
+        }
+        if self.vault.is_shared(value, label) {
+            return Some(self.replace_with(Who::Unclear(Part::Whole), text, label));
         }
         let at = self.vault.place(value, label, named, form);
         Some(self.replace_with(Who::Known(at, Part::Whole), text, label))
@@ -386,7 +411,12 @@ impl Turn for Masker<'_> {
                 });
             }
             (rule, Some(_)) => self.hide_number(text, rule, form),
-            (Some(Rule::Kind(label)), None) => self.hide(text, label, form),
+            (Some(Rule::Kind(label)), None) => {
+                if !self.learning && alias::has_more(text, label) {
+                    self.counts.not_searched += 1;
+                }
+                self.hide(text, label, form)
+            }
             (Some(Rule::Multiply), None) => {
                 self.counts.not_numbers += 1;
                 self.hide_unnamed(text, VALUE, form)
@@ -430,9 +460,12 @@ impl Turn for Masker<'_> {
             return;
         }
         self.near.row.clear();
+        self.near.row_short.clear();
         for (rule, value) in cells {
             if let Rule::Kind(label) = rule {
-                self.near.row.extend(self.vault.everybody(value, label));
+                let (full, short) = self.everybody(value, label);
+                self.near.row.extend(full);
+                self.near.row_short.extend(short);
             }
         }
     }
@@ -445,6 +478,15 @@ impl Turn for Masker<'_> {
 
     fn has_key_in(&self, text: &str) -> bool {
         self.vault.has_key_in(text)
+    }
+}
+
+/// Who a short form in a cell is, when it can be each of `whose`.
+fn one_of(whose: &[(u32, Part)]) -> Who {
+    match *whose {
+        [(at, part)] => Who::Known(at, part),
+        [(_, part), ..] => Who::Unclear(part),
+        [] => Who::New,
     }
 }
 
