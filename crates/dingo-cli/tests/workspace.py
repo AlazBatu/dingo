@@ -4772,7 +4772,7 @@ def check_dictation_draft(page, port):
     # A microphone that goes away without a sound says so.
     page.evaluate("window.testTone = null")
     mic.click()
-    page.wait_for_function("window.testTone?.context.currentTime > 0.3")
+    page.wait_for_function("window.testTone?.context.currentTime > 1")
     expect(status).to_have_text("Waiting…")
     page.evaluate("window.testTrack.dispatchEvent(new Event('ended'))")
     expect(page.locator("#toast-host")).to_contain_text("The microphone sent no sound.")
