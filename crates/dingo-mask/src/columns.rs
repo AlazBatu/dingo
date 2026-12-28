@@ -8,10 +8,15 @@
 //!
 //! It is the row that the rules name. Without one it is the first of the first 20 rows in which
 //! more than half of the columns have something, counted by the fullest of these rows. So a title
-//! and empty rows above the header are passed over, but a row above it that is as full as the header
-//! is taken for it, and so is the first row of a table without any header. [`Table::header`] tells
-//! which of these it was. When the user points to another row, call [`Rules::set_header_row`] and
-//! [`read`] again.
+//! and empty rows above the header are passed over.
+//!
+//! In a table without any header that is a row with data. An answer shows a heading to the agent, so
+//! nothing of such a row may be taken for one. The row counts only when most of its cells are words
+//! that headings have, none looks like a value, and no row above it can be the header. Any other row
+//! is [`Header::Doubtful`], and the table stays hidden as a whole: [`answer`] takes no answer that is
+//! only about such tables. Show the user the row. When it is the header, or when they point to
+//! another one, call [`Rules::set_header_row`] and [`read`] again. A table without a header stays as
+//! it is.
 //!
 //! # Real names
 //!
@@ -76,6 +81,8 @@ pub struct ColumnPlace {
     /// What the rules say about it already. Nothing when the column is new since they were made, or
     /// when masking would not find it, because they name another row as the header.
     pub answer: Option<Holds>,
+    /// Whether the header of the table is [`Header::Doubtful`], so that the name can be a value.
+    pub doubtful: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -100,6 +107,9 @@ pub enum Header {
     First,
     /// It stands below others. The user should have a look.
     Found,
+    /// It can be a row with data. Nothing in the table can be answered until
+    /// [`Rules::set_header_row`] names the row.
+    Doubtful,
 }
 
 /// What a column looks like. When nothing is sure it is [`Guess::Unsure`], and that means hidden.
@@ -123,14 +133,15 @@ impl Guess {
         self != Self::Unsure
     }
 
-    /// The answer that fits, or nothing for money.
+    /// The answer that fits. There is none for money, which is a choice, and none for
+    /// [`Guess::Unsure`]: a column is hidden without an answer, and then its heading is too.
     pub fn holds(self) -> Option<Holds> {
         Some(match self {
             Self::Person => Holds::Person,
             Self::Company => Holds::Company,
-            Self::Money => return None,
+            Self::Money | Self::Unsure => return None,
             Self::Open => Holds::Keep,
-            Self::Hide | Self::Unsure => Holds::Code,
+            Self::Hide => Holds::Code,
         })
     }
 }
@@ -167,6 +178,11 @@ impl Column {
     pub fn is_answered(&self) -> bool {
         self.places.iter().all(|place| place.answer.is_some())
     }
+
+    /// Whether the name is surely a heading in one of the tables. [`answer`] refuses the others.
+    pub fn can_be_answered(&self) -> bool {
+        self.places.iter().any(|place| !place.doubtful)
+    }
 }
 
 /// Reads the columns of the real `folder`. `rules` are those of the last time, or
@@ -183,7 +199,9 @@ pub fn read(folder: &Path, rules: &Rules) -> Result<Columns> {
         found.refused.push(Refused { file, why, for_now });
     })?;
     let columns = found.columns.into_iter().map(|(mut column, values)| {
-        column.guess = guess(&column.name, &values);
+        if column.can_be_answered() {
+            column.guess = guess(&column.name, &values);
+        }
         column.examples = values.examples;
         column
     });
@@ -199,7 +217,8 @@ pub fn read(folder: &Path, rules: &Rules) -> Result<Columns> {
 /// signs of `columns`. An answer replaces what the rules said about the column. One about a single
 /// table counts before one about all, and of two about the same the last one counts.
 ///
-/// The agent sees the heading of every column with an answer, also of a hidden one.
+/// The agent sees the heading of every column with an answer, also of a hidden one. So an answer
+/// about a name that only stands in a [`Header::Doubtful`] row is wrong.
 pub fn answer(columns: &Columns, answers: &[Answer], rules: &mut Rules) -> Result<()> {
     let wrong = |number: usize, why: &str| Error::Answers(format!("number {number} {why}"));
     let listed = columns.columns.iter();
@@ -208,9 +227,17 @@ pub fn answer(columns: &Columns, answers: &[Answer], rules: &mut Rules) -> Resul
     for (answer, number) in answers.iter().zip(1..) {
         let column = listed.get(&header_key(&answer.column));
         let column = column.ok_or_else(|| wrong(number, "is about a column that is not there"))?;
-        let has = |place: &Place| column.places.iter().any(|one| one.place == *place);
-        if !answer.place.as_ref().is_none_or(has) {
-            return Err(wrong(number, "is about a table without this column"));
+        let is_doubtful = match &answer.place {
+            None => !column.can_be_answered(),
+            Some(place) => {
+                let one = column.places.iter().find(|one| one.place == *place);
+                let why = "is about a table without this column";
+                one.ok_or_else(|| wrong(number, why))?.doubtful
+            }
+        };
+        if is_doubtful {
+            let why = "is about a table whose header row is in doubt; name the row first";
+            return Err(wrong(number, why));
         }
         if !answer.holds.is_usable() {
             return Err(wrong(number, "has a label that is not 1 to 12 letters"));
@@ -228,7 +255,8 @@ pub fn answer(columns: &Columns, answers: &[Answer], rules: &mut Rules) -> Resul
     }
     for table in &columns.tables {
         let now = rules.at(&table.place);
-        if now.header_row() != table.header_row {
+        // To keep a doubtful row would confirm it.
+        if now.header_row() != table.header_row && table.header != Header::Doubtful {
             changes.header_rows.push((&table.place, table.header_row));
         }
         if table.decimal_comma && now.style() != Style::Comma {
@@ -328,6 +356,9 @@ impl Found {
         if cells.is_empty() {
             return;
         }
+        if table.header != Header::Given && is_doubtful(cells, table.header_row) {
+            table.header = Header::Doubtful;
+        }
         let ruled = rules.at(&table.place);
         // Masking looks for the names in the row that the rules say.
         let is_found = ruled.header_row() == table.header_row;
@@ -349,8 +380,11 @@ impl Found {
             // One table can have a heading twice.
             if column.places.last().map(|last| &last.place) != Some(&table.place) {
                 let answer = is_found.then(|| rules.holds(&table.place, name)).flatten();
-                let place = table.place.clone();
-                column.places.push(ColumnPlace { place, answer });
+                column.places.push(ColumnPlace {
+                    place: table.place.clone(),
+                    answer,
+                    doubtful: table.header == Header::Doubtful,
+                });
                 values.sampled = 0;
             }
         }
@@ -391,6 +425,29 @@ fn find_header(cells: &[Filled]) -> (u32, Header) {
         Some((row, _)) if row > 1 => (row, Header::Found),
         _ => (1, Header::First),
     }
+}
+
+/// Whether the row that [`find_header`] gave can be one with data. See the start of this file.
+fn is_doubtful(cells: &[Filled], header_row: u32) -> bool {
+    let mut above: HashMap<u32, usize> = HashMap::new();
+    let mut names: HashMap<u32, &str> = HashMap::new();
+    for (row, column, text) in cells {
+        let text = text.trim();
+        if *row < header_row {
+            let count = above.entry(*row).or_default();
+            *count += 1;
+            // A title is alone in its row and names no column.
+            if *count > 1 || is_heading(text) {
+                return true;
+            }
+        } else if *row == header_row {
+            names.insert(*column, text);
+        } else if names.get(column) == Some(&text) {
+            return true;
+        }
+    }
+    let known = names.values().filter(|name| is_heading(name)).count();
+    known * 2 <= names.len() || names.values().any(|name| looks_like_a_value(name))
 }
 
 /// Whether more numbers only make sense as `1.234,50` than as `1,234.50`.
@@ -683,6 +740,79 @@ const PASSED_OVER: [&str; 14] = [
 /// The same, and alone they are the name of a person.
 const NAME_WORDS: [&str; 5] = ["ad", "isim", "ismi", "name", "adi"];
 
+/// More words of headings, which say nothing about how to mask the column.
+const OTHER_HEADINGS: [&str; 46] = [
+    "not",
+    "aciklama",
+    "aciklamasi",
+    "bilgi",
+    "bolge",
+    "bolgesi",
+    "sehir",
+    "sehri",
+    "il",
+    "ilce",
+    "ulke",
+    "urun",
+    "malzeme",
+    "hizmet",
+    "stok",
+    "grup",
+    "grubu",
+    "depo",
+    "deposu",
+    "kanal",
+    "marka",
+    "markasi",
+    "model",
+    "proje",
+    "projesi",
+    "siparis",
+    "fatura",
+    "departman",
+    "bolum",
+    "gorev",
+    "unvan",
+    "puan",
+    "renk",
+    "konu",
+    "alan",
+    "deger",
+    "note",
+    "description",
+    "comment",
+    "region",
+    "city",
+    "country",
+    "product",
+    "group",
+    "department",
+    "title",
+];
+
+/// Whether headings are written like this.
+fn is_heading(text: &str) -> bool {
+    let year = text
+        .parse()
+        .is_ok_and(|year: u32| (1900..=2100).contains(&year));
+    let words = fold::words(text);
+    // `Alan 7` is one too.
+    let is_word = |word: &&fold::Word| !word.folded.bytes().all(|byte| byte.is_ascii_digit());
+    let last = words.iter().rfind(is_word);
+    year || topic(text).is_some()
+        || last.is_some_and(|word| product::is_one_of(&OTHER_HEADINGS, &word.folded))
+}
+
+/// Whether a heading is more like a cell: a name, a number, a date or an address.
+fn looks_like_a_value(text: &str) -> bool {
+    let (all, names) = names_in(text);
+    is_full_name(all, names)
+        || alias::company(text).is_some()
+        || !detect::patterns(text).is_empty()
+        || DATE.is_match(text)
+        || !is_heading(text) && (names > 0 || is_any_number(text) || is_amount(text))
+}
+
 /// What the last word that says something says: `Müşteri Sayısı` is a number, `Birim Fiyat` a price.
 fn topic(heading: &str) -> Option<Topic> {
     let words = fold::words(heading);
@@ -717,9 +847,8 @@ fn topic(heading: &str) -> Option<Topic> {
 /// anything else.
 fn guess(heading: &str, values: &Values) -> Guess {
     let names = &values.names;
-    let (all, in_heading) = names_in(heading);
-    // An answer shows the heading, and here that is somebody.
-    if values.all == 0 || is_full_name(all, in_heading) {
+    // An answer shows the heading, and here that can be somebody.
+    if values.all == 0 || looks_like_a_value(heading) {
         return Guess::Unsure;
     }
     let are_all = |count: usize| count == values.all;

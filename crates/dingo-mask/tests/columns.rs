@@ -424,7 +424,9 @@ fn guesses() {
         assert_eq!(guess, wanted, "{heading}: {values:?}");
         assert_eq!(guess.is_sure(), wanted != Guess::Unsure);
     }
-    assert_eq!(Guess::Unsure.holds(), Some(Holds::Code));
+    // Without an answer the heading is hidden too.
+    assert_eq!(Guess::Unsure.holds(), None);
+    assert_eq!(Guess::Hide.holds(), Some(Holds::Code));
     assert_eq!(Guess::Money.holds(), None);
 }
 
@@ -489,7 +491,12 @@ fn hard_names_come_back_from_the_file_as_they_were() {
     let here = HARD.iter().enumerate();
     let here = here.map(|(at, name)| only(name, first.clone(), of(at + 1)));
     let answers: Vec<_> = everywhere.chain(here).collect();
-    let rules = answered(&desk, &Rules::default(), &answers);
+    // Nobody but the user can say that these are headings.
+    let mut rules = Rules::default();
+    for table in &columns.tables {
+        rules.set_header_row(&table.place, 1).unwrap();
+    }
+    let rules = answered(&desk, &rules, &answers);
     let again = read(&desk, &rules);
     for (at, name) in HARD.iter().enumerate() {
         let found: Vec<_> = column(&again, name)
@@ -658,8 +665,12 @@ fn nothing_real_is_in_debug_output_or_errors() {
         place("Selin.csv", None),
         Holds::Person,
     )];
-    let rules = answered(&desk, &Rules::default(), &answers);
-    let mut said = format!("{columns:?} {columns:#?} {answers:?} {rules:?}");
+    let doubt = columns::answer(&columns, &answers, &mut Rules::default()).unwrap_err();
+    let mut rules = Rules::default();
+    rules.set_header_row(&place("Selin.csv", None), 1).unwrap();
+    let rules = answered(&desk, &rules, &answers);
+    let mut said = format!("{doubt} {doubt:?}");
+    said += &format!("{columns:?} {columns:#?} {answers:?} {rules:?}");
     said += &format!(
         "{:?} {:?}",
         columns.columns[0], columns.columns[0].places[0]
@@ -688,6 +699,133 @@ fn nothing_real_is_in_debug_output_or_errors() {
         "{said}"
     );
     assert!(said.contains("line 3: a column needs one of"), "{said}");
+}
+
+/// The first row of these tables is no header, or the header has too few names to be seen.
+#[test]
+fn no_row_with_data_is_shown_as_a_header() {
+    const REAL: [&str; 12] = [
+        "Zeynep",
+        "Kaya",
+        "Kanser",
+        "52000",
+        "Selin",
+        "Müdür",
+        "Ankara",
+        "Vestel",
+        "Kronik",
+        "0532",
+        "ornek.com",
+        "Migren",
+    ];
+    for rows in [
+        &["Zeynep Kaya;Kanser;52000", "Kaan Uslu;Grip;41000"][..],
+        &["Zeynep;Kanser;Ankara", "Kaan;Grip;Ege"],
+        &["Zeynep;Müdür", "Kaan;Sekreter"],
+        &["Müdür;Kronik", "Müdür;Kapalı", "Sekreter;Açık"],
+        &["Vestel A.Ş.;Migren", "Örnek Gıda A.Ş.;Grip"],
+        &["0532 123 45 67;Migren", "0533 123 45 67;Grip"],
+        &["selin@ornek.com;Migren;1", "kaan@ornek.com;Grip;2"],
+        &["Ad;;", "Zeynep Kaya;Kanser;52000", "Kaan Uslu;Grip;41000"],
+        &["Ad;;", "Zeynep;Kanser;Kronik", "Kaan;Grip;Yeni"],
+        &[
+            "Rapor",
+            "",
+            "Zeynep Kaya;Kanser;52000",
+            "Kaan Uslu;Grip;41000",
+        ],
+        &[
+            "Ad;Tanı;;;",
+            "Zeynep;Kanser;Kronik;Ankara;Migren",
+            "Kaan;Grip;Yeni;Ege;Yok",
+        ],
+    ] {
+        let desk = Desk::in_process("");
+        desk.write("real/a.csv", rows.join("\n"));
+        let cells: Vec<Vec<&str>> = rows.iter().map(|row| row.split(';').collect()).collect();
+        let cells: Vec<&[&str]> = cells.iter().map(Vec::as_slice).collect();
+        desk.write("real/b.xlsx", workbook(&[("Ocak", &cells)], &[]));
+        let columns = read(&desk, &Rules::default());
+        assert!(
+            columns
+                .tables
+                .iter()
+                .all(|one| one.header == Header::Doubtful),
+            "{rows:?}"
+        );
+        // What a screen does that takes over every guess.
+        let guessed = columns.columns.iter().filter(|one| one.can_be_answered());
+        let guessed = guessed.filter_map(|one| Some(all(&one.name, one.guess.holds()?)));
+        let guessed: Vec<_> = guessed.collect();
+        let rules = answered(&desk, &Rules::default(), &guessed);
+        there_and_back(&desk, &rules);
+        let copies = desk.text("masked/a.csv") + &unpacked(&desk.read("masked/b.xlsx"));
+        assert_eq!(holds(copies.as_bytes(), &REAL), None, "{rows:?}: {copies}");
+        // One that hides them by name is told, and nothing is written.
+        for one in &columns.columns {
+            for place in [None, Some(one.places[0].place.clone())] {
+                let answer = Answer {
+                    place,
+                    ..all(&one.name, Holds::Code)
+                };
+                let mut rules = Rules::default();
+                let err = columns::answer(&columns, &[answer], &mut rules).unwrap_err();
+                assert_eq!(holds(err.to_string().as_bytes(), &REAL), None, "{err}");
+                assert!(rules.to_toml().unwrap() == Rules::default().to_toml().unwrap());
+            }
+        }
+        // The doubt stays until somebody names the row.
+        assert_eq!(read(&desk, &rules).tables[0].header, Header::Doubtful);
+    }
+}
+
+#[test]
+fn a_doubtful_header_can_be_confirmed() {
+    let desk = Desk::in_process("");
+    desk.write("real/a.csv", "Zırva;Fıstık\n3;5\n");
+    let mut rules = Rules::default();
+    let columns = read(&desk, &rules);
+    assert_eq!(columns.tables[0].header, Header::Doubtful);
+    assert!(columns
+        .columns
+        .iter()
+        .all(|one| one.guess == Guess::Unsure && !one.can_be_answered()));
+    rules.set_header_row(&place("a.csv", None), 1).unwrap();
+    let rules = answered(&desk, &rules, &[all("Zırva", Holds::Keep)]);
+    let columns = read(&desk, &rules);
+    assert_eq!(columns.tables[0].header, Header::Given);
+    assert_eq!(unanswered(&columns), ["Fıstık"]);
+    there_and_back(&desk, &rules);
+    assert!(desk.text("masked/a.csv").starts_with("Zırva;Sütun_"));
+}
+
+#[test]
+fn a_mistake_in_the_rules_says_what_is_possible() {
+    let said = |line: &str| {
+        let text = format!("[[file]]\nmatch = \"*\"\n{line}");
+        Rules::parse(&text).unwrap_err().to_string()
+    };
+    let choices = said("columns = { Selin = \"kisi\" }");
+    for word in [
+        "line 3", "person", "company", "text", "keep", "multiply", "code", "kind",
+    ] {
+        assert!(choices.contains(word), "{word}: {choices}");
+    }
+    assert!(said("Selin = 1").contains("`header_row`"));
+    assert!(said("header_row = \"Selin\"").contains("expected u32"));
+    assert!(said("other_text = \"Selin\"").contains("`hide`"));
+    for line in [
+        "\"x, expected Selin\" = 1",
+        "\"x\\nexpected Selin\" = 1",
+        "header_row = \"x, expected Selin\"",
+    ] {
+        assert_eq!(
+            holds(said(line).as_bytes(), &["selin"]),
+            None,
+            "{}",
+            said(line)
+        );
+    }
 }
 
 /// A screen sends its answers as JSON.
