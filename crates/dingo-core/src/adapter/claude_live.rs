@@ -253,6 +253,10 @@ impl Dialog for Turn {
     }
 
     fn add(&mut self, text: &str) -> bool {
+        let text = match crate::private_run::is_private() {
+            true => crate::private_run::without_pictures(text).0,
+            false => text.to_owned(),
+        };
         self.send(&json!({"type":"user","message":{"role":"user","content":text}}));
         self.input.is_some()
     }

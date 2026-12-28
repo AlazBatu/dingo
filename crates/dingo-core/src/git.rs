@@ -161,6 +161,7 @@ fn build(
 }
 
 fn bare(dir: &Path, index: Option<&Path>) -> io::Result<Command> {
+    crate::private_run::check_folder(dir)?;
     let mut git = crate::sandbox::confined(Command::new("git"))?;
     git.current_dir(dir);
     if let Some(index) = index {

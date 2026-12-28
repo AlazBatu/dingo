@@ -380,8 +380,16 @@ fn claude_run_settings(
     working_dir: &std::path::Path,
     readable: &[PathBuf],
     asks: &[&str],
+    is_private: bool,
 ) -> String {
     let mut settings = serde_json::json!({"showThinkingSummaries": true});
+    if is_private {
+        // Hooks and plugins of the user would add text of their own.
+        settings["disableAllHooks"] = true.into();
+        settings["disableClaudeAiConnectors"] = true.into();
+        settings["autoMemoryEnabled"] = false.into();
+        settings["enableArtifact"] = false.into();
+    }
     let mut allow: Vec<String> = readable
         .iter()
         .filter_map(|dir| crate::cli_settings::claude_read_rule(dir))
@@ -643,6 +651,32 @@ fn agent_command(binary: &str) -> Result<Command, AdapterError> {
         })?;
     }
     Ok(cmd)
+}
+
+/// Makes `claude` start with nothing but its login and the masked copy it works in: no servers, also
+/// not those of plugins and of the account, and no settings, skills, memory or instructions from
+/// elsewhere.
+///
+/// <https://code.claude.com/docs/en/cli-reference> says that `--strict-mcp-config` leaves out the
+/// servers of plugins, and the page of the Agent SDK that it does so with the connectors of the
+/// account. Those have two switches of their own, so all three are set. Nothing there says that an
+/// empty list of settings is allowed, so it is `local`, a file of the copy. What an administrator
+/// has set for the computer (managed settings) stays.
+fn leave_out_what_is_not_of_the_copy(cmd: &mut Command) {
+    // Without tools that start other agents, reach other sessions or publish something. A new one
+    // of Claude Code stays off until it is on this list.
+    const TOOLS: &str = "Bash,Read,Edit,Write,Glob,Grep,NotebookEdit,TodoWrite,TaskCreate,TaskGet,TaskList,TaskUpdate,TaskStop,AskUserQuestion,EnterPlanMode,ExitPlanMode,WebFetch,WebSearch";
+    cmd.arg("--strict-mcp-config")
+        .args(["--setting-sources", "local"])
+        .args(["--tools", TOOLS])
+        .arg("--disable-slash-commands")
+        .arg("--no-chrome")
+        .env("ENABLE_CLAUDEAI_MCP_SERVERS", "false")
+        .env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1")
+        .env("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1")
+        .env("CLAUDE_CODE_DISABLE_CRON", "1")
+        // It keeps copies of files where those of other projects lie, which is closed.
+        .env("CLAUDE_CODE_DISABLE_FILE_CHECKPOINTING", "1");
 }
 
 /// Makes `claude` read no settings, skills, commands or agents of the repository, and returns

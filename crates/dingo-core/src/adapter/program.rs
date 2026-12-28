@@ -100,7 +100,11 @@ impl ProgramAgent {
         resume_session_id: Option<&str>,
         on_event: &mut dyn FnMut(AgentEvent),
     ) -> Result<(), AdapterError> {
-        let mut mcp_servers = runnable_mcp_servers(&request.working_dir);
+        let is_private = crate::private_run::is_private();
+        let mut mcp_servers = match is_private {
+            true => Default::default(),
+            false => runnable_mcp_servers(&request.working_dir),
+        };
         let mut belongings = kept::Belongings::default();
         let tools = delegate_session_server(&request.working_dir, self.provider.id);
         let has_tools = tools.is_some();
@@ -109,7 +113,8 @@ impl ProgramAgent {
             belongings.tools = registration;
         }
         let context = crate::tools::current_run_context();
-        let readable = context.as_ref().map(attachment_folders).unwrap_or_default();
+        let folders = context.as_ref().filter(|_| !is_private);
+        let readable = folders.map(attachment_folders).unwrap_or_default();
         // The servers can hold keys, and every program of the user can list the arguments.
         let servers = crate::mcp::to_claude_mcp_config_json(&mcp_servers);
         let servers = InstructionFile::write(&servers, "json")?;
@@ -133,6 +138,7 @@ impl ProgramAgent {
                 &request.working_dir,
                 &readable,
                 claude_live::always_asks(mode),
+                is_private,
             ));
         belongings.files.push(servers);
         if mode == Mode::Full {
@@ -141,11 +147,14 @@ impl ProgramAgent {
         // Claude loads the servers of the user, their plugins and their account itself. Those of the
         // repository need an approval of their own, and come with it from Dingo.
         let above = request.working_dir.ancestors();
-        if held_back.is_none() && above.into_iter().any(|dir| dir.join(".mcp.json").exists()) {
+        if is_private {
+            leave_out_what_is_not_of_the_copy(&mut cmd);
+        } else if held_back.is_none() && above.into_iter().any(|dir| dir.join(".mcp.json").exists())
+        {
             cmd.arg("--strict-mcp-config");
         }
         let mut instructions: Vec<String> = request.role_instructions.iter().cloned().collect();
-        if held_back.is_some() {
+        if held_back.is_some() && !is_private {
             instructions.extend(leave_out_claude_repo_settings(
                 &mut cmd,
                 &request.working_dir,
@@ -190,9 +199,13 @@ impl ProgramAgent {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
+        let prompt = match is_private {
+            true => crate::private_run::without_pictures(&request.prompt).0,
+            false => request.prompt.clone(),
+        };
         let ask = live::Ask {
-            pictures: live::pictures(&request.prompt, &readable),
-            prompt: request.prompt.clone(),
+            pictures: live::pictures(&prompt, &readable),
+            prompt,
             mode,
             model: self.model_override.clone(),
             effort: None,
@@ -559,6 +572,7 @@ impl CliAdapter for ProgramAgent {
         resume_session_id: Option<&str>,
         on_event: &mut dyn FnMut(AgentEvent),
     ) -> Result<(), AdapterError> {
+        crate::private_run::check_agent(self.provider.id, &request.working_dir)?;
         match &self.program.speaks {
             Protocol::ClaudeCode => self.claude(request, resume_session_id, on_event),
             Protocol::CodexAppServer => self.codex(request, resume_session_id, on_event),
