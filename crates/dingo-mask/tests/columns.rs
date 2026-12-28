@@ -357,14 +357,16 @@ fn two_hundred_columns() {
     let row = |sign: &str| (0..200).map(|at| format!("{sign}{at}")).collect::<Vec<_>>();
     let text = [names.join(";"), row("x").join(";"), row("y").join(";")].join("\n");
     desk.write("real/a.csv", &text);
-    let columns = read(&desk, &Rules::default());
+    let mut confirmed = Rules::default();
+    confirmed.set_header_row(&place("a.csv", None), 1).unwrap();
+    let columns = read(&desk, &confirmed);
     assert_eq!(columns.columns.len(), 200);
     assert_eq!(columns.columns[199].examples, ["x199", "y199"]);
     let answers = columns
         .columns
         .iter()
         .map(|one| all(&one.name, Holds::Keep));
-    let rules = answered(&desk, &Rules::default(), &answers.collect::<Vec<_>>());
+    let rules = answered(&desk, &confirmed, &answers.collect::<Vec<_>>());
     assert!(unanswered(&read(&desk, &rules)).is_empty());
     there_and_back(&desk, &rules);
     assert_eq!(desk.text("masked/a.csv"), text);
@@ -763,6 +765,7 @@ fn no_row_with_data_is_shown_as_a_header() {
         assert_eq!(holds(copies.as_bytes(), &REAL), None, "{rows:?}: {copies}");
         // One that hides them by name is told, and nothing is written.
         for one in &columns.columns {
+            assert!(!one.can_be_answered());
             for place in [None, Some(one.places[0].place.clone())] {
                 let answer = Answer {
                     place,
@@ -776,6 +779,90 @@ fn no_row_with_data_is_shown_as_a_header() {
         }
         // The doubt stays until somebody names the row.
         assert_eq!(read(&desk, &rules).tables[0].header, Header::Doubtful);
+    }
+}
+
+/// Takes over every guess for `rows`, as a screen can do with one press, and gives the copy.
+fn with_every_guess(rows: &[String], rules: &Rules) -> (Header, String) {
+    let desk = Desk::in_process("");
+    desk.write("real/a.csv", rows.join("\n"));
+    let columns = read(&desk, rules);
+    let answers = columns.columns.iter().filter(|one| one.can_be_answered());
+    let answers = answers.filter_map(|one| Some(all(&one.name, one.guess.holds()?)));
+    let rules = answered(&desk, rules, &answers.collect::<Vec<_>>());
+    there_and_back(&desk, &rules);
+    (columns.tables[0].header, desk.text("masked/a.csv"))
+}
+
+/// However many words of headings stand beside it, a value is never taken for one.
+#[test]
+fn no_guess_shows_a_value_of_the_first_row() {
+    let values = [
+        "Dmitri Volkov",
+        "Vestel",
+        "Volkov Şirketi",
+        "Nguyen",
+        "Ayşe",
+        "Veli",
+        "Yılmaz Bayi",
+        "Ankara Bölgesi",
+        "Acme Yetkili Bayi",
+        "Kanser",
+        "Personel Volkov",
+        "Kod 4512",
+        "52000",
+        "Tutar 52000",
+        "1985",
+        "Doktor Schmidt",
+        "Müşteri-Volkov",
+        "VolkovFirma",
+        "山田",
+    ];
+    let below = [
+        ("Örnek Gıda A.Ş.", "Deneme Tekstil Ltd. Şti."),
+        ("Kaan Uslu", "Elif Karataş"),
+        ("3", "4"),
+        ("Kapalı", "Bekliyor"),
+    ];
+    let cases = values.iter().enumerate().flat_map(|(at, value)| {
+        let rows = [
+            format!("{value};Satış Temsilcisi;Bölge;Tutar;Adet"),
+            format!("Yetkili;Firma;{value};Tarih;Durum"),
+            format!("{value};Yetkili Bayi"),
+            (*value).to_owned(),
+        ];
+        rows.into_iter()
+            .zip(at..)
+            .map(move |(row, at)| (value.to_lowercase(), row, at))
+    });
+    for (value, row, at) in cases {
+        let (one, two) = below[at % below.len()];
+        let line = |cell: &str| vec![cell; row.split(';').count()].join(";");
+        let rows = [row.clone(), line(one), line(two)];
+        let is_shown = |copy: &str| copy.lines().next().unwrap().to_lowercase().contains(&value);
+        let (header, copy) = with_every_guess(&rows, &Rules::default());
+        assert!(!is_shown(&copy), "{row}: {copy}");
+        assert_eq!(header, Header::Doubtful, "{row}");
+        // The file had a header once, and the rules still name its row.
+        let mut rules = Rules::default();
+        rules.set_header_row(&place("a.csv", None), 1).unwrap();
+        let (_, copy) = with_every_guess(&rows, &rules);
+        assert!(!is_shown(&copy), "{row}: {copy}");
+    }
+}
+
+#[test]
+fn usual_headings_need_no_confirmation() {
+    for row in [
+        "Yetkili;Müşteri;Tutar;Adet;Tarih;Durum;Not",
+        "Müşteri Adı;Sipariş No;Sipariş Tarihi;Birim Fiyat (TL);KDV %;Açıklama",
+        "ADI SOYADI;TELEFON;E-POSTA;ADRES;DOĞUM TARİHİ",
+        "Customer Name;Order Date;Quantity;Unit Price;Total Amount;Status",
+        "Ürün Kodu;Ürün Adı;Stok Miktarı;Depo;Satış Temsilcisi;Bölge",
+    ] {
+        let below = vec!["1"; row.split(';').count()].join(";");
+        let (header, _) = with_every_guess(&[row.to_owned(), below], &Rules::default());
+        assert_eq!(header, Header::First, "{row}");
     }
 }
 

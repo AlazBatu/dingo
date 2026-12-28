@@ -11,12 +11,15 @@
 //! and empty rows above the header are passed over.
 //!
 //! In a table without any header that is a row with data. An answer shows a heading to the agent, so
-//! nothing of such a row may be taken for one. The row counts only when most of its cells are words
-//! that headings have, none looks like a value, and no row above it can be the header. Any other row
-//! is [`Header::Doubtful`], and the table stays hidden as a whole: [`answer`] takes no answer that is
-//! only about such tables. Show the user the row. When it is the header, or when they point to
-//! another one, call [`Rules::set_header_row`] and [`read`] again. A table without a header stays as
-//! it is.
+//! nothing of such a row may be taken for one. No look at a word can tell that it is no name, so the
+//! row only counts when every single word in it is in a list of usual words of headings that is built
+//! in here. With any other word it is [`Header::Doubtful`], and the table stays hidden as a whole:
+//! [`answer`] takes no answer that is only about such tables. Show the user the row. When it is the
+//! header, or when they point to another one, call [`Rules::set_header_row`] and [`read`] again. A
+//! table without a header stays as it is.
+//!
+//! A [`Guess`] keeps to the same list, also in a row that the rules name: the file can have lost its
+//! header since. So a program that takes over all guesses shows no word that is not in the list.
 //!
 //! # Real names
 //!
@@ -107,12 +110,13 @@ pub enum Header {
     First,
     /// It stands below others. The user should have a look.
     Found,
-    /// It can be a row with data. Nothing in the table can be answered until
+    /// It has a word that is not usual in headings, so it can be a row with data. Nothing in the table can be answered until
     /// [`Rules::set_header_row`] names the row.
     Doubtful,
 }
 
-/// What a column looks like. When nothing is sure it is [`Guess::Unsure`], and that means hidden.
+/// What a column looks like. When nothing is sure it is [`Guess::Unsure`], and that means hidden. A
+/// column with an unusual word in its heading always is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Guess {
@@ -356,7 +360,8 @@ impl Found {
         if cells.is_empty() {
             return;
         }
-        if table.header != Header::Given && is_doubtful(cells, table.header_row) {
+        let mut names = cells.iter().filter(|(row, ..)| *row == table.header_row);
+        if table.header != Header::Given && !names.all(|(_, _, name)| is_usual_heading(name)) {
             table.header = Header::Doubtful;
         }
         let ruled = rules.at(&table.place);
@@ -425,29 +430,6 @@ fn find_header(cells: &[Filled]) -> (u32, Header) {
         Some((row, _)) if row > 1 => (row, Header::Found),
         _ => (1, Header::First),
     }
-}
-
-/// Whether the row that [`find_header`] gave can be one with data. See the start of this file.
-fn is_doubtful(cells: &[Filled], header_row: u32) -> bool {
-    let mut above: HashMap<u32, usize> = HashMap::new();
-    let mut names: HashMap<u32, &str> = HashMap::new();
-    for (row, column, text) in cells {
-        let text = text.trim();
-        if *row < header_row {
-            let count = above.entry(*row).or_default();
-            *count += 1;
-            // A title is alone in its row and names no column.
-            if *count > 1 || is_heading(text) {
-                return true;
-            }
-        } else if *row == header_row {
-            names.insert(*column, text);
-        } else if names.get(column) == Some(&text) {
-            return true;
-        }
-    }
-    let known = names.values().filter(|name| is_heading(name)).count();
-    known * 2 <= names.len() || names.values().any(|name| looks_like_a_value(name))
 }
 
 /// Whether more numbers only make sense as `1.234,50` than as `1,234.50`.
@@ -661,7 +643,6 @@ const TOPICS: [(Topic, &[&str]); 8] = [
             "hasta",
             "ogrenci",
             "ogretmen",
-            "veli",
             "uye",
             "katilimci",
             "danisan",
@@ -740,77 +721,33 @@ const PASSED_OVER: [&str; 14] = [
 /// The same, and alone they are the name of a person.
 const NAME_WORDS: [&str; 5] = ["ad", "isim", "ismi", "name", "adi"];
 
-/// More words of headings, which say nothing about how to mask the column.
-const OTHER_HEADINGS: [&str; 46] = [
-    "not",
-    "aciklama",
-    "aciklamasi",
-    "bilgi",
-    "bolge",
-    "bolgesi",
-    "sehir",
-    "sehri",
-    "il",
-    "ilce",
-    "ulke",
-    "urun",
-    "malzeme",
-    "hizmet",
-    "stok",
-    "grup",
-    "grubu",
-    "depo",
-    "deposu",
-    "kanal",
-    "marka",
-    "markasi",
-    "model",
-    "proje",
-    "projesi",
-    "siparis",
-    "fatura",
-    "departman",
-    "bolum",
-    "gorev",
-    "unvan",
-    "puan",
-    "renk",
-    "konu",
-    "alan",
-    "deger",
-    "note",
-    "description",
-    "comment",
-    "region",
-    "city",
-    "country",
-    "product",
-    "group",
-    "department",
-    "title",
-];
+/// More words of headings, which say nothing about how to mask the column. None of them, and none in
+/// the lists above, may tell anything when it is a cell: an answer can show it to the agent. So no
+/// first name belongs here, such as `Veli`, `Alan` and `Onay`.
+const OTHER_WORDS: &str = "\
+    aciklama aciklamasi agirlik alim alis aylik barkod baslangic baslik belge bilgi bitis \
+    bolge bolgesi bolum cikis cins cinsi deger departman depo deposu dogum e evrak fark fatura \
+    gerceklesen giris gorev grubu grup gunluk hacim haftalik hedef hizmet ilce ilgili ilk irsaliye \
+    islem kalan kanal kayit konu malzeme marka markasi miktar model not olcu ortalama parca \
+    proje projesi puan renk satis sehir sehri seri sevk sira siparis son sozlesme stok talep teklif \
+    teslim teslimat ulke urun ve vergi yillik actual average birth birthday city comment country \
+    department description due end group invoice item line note of order product purchase region \
+    remaining sales start stock target title";
 
-/// Whether headings are written like this.
-fn is_heading(text: &str) -> bool {
-    let year = text
-        .parse()
-        .is_ok_and(|year: u32| (1900..=2100).contains(&year));
-    let words = fold::words(text);
-    // `Alan 7` is one too.
-    let is_word = |word: &&fold::Word| !word.folded.bytes().all(|byte| byte.is_ascii_digit());
-    let last = words.iter().rfind(is_word);
-    year || topic(text).is_some()
-        || last.is_some_and(|word| product::is_one_of(&OTHER_HEADINGS, &word.folded))
-}
-
-/// Whether a heading is more like a cell: a name, a number, a date or an address.
-fn looks_like_a_value(text: &str) -> bool {
-    let (all, names) = names_in(text);
-    is_full_name(all, names)
-        || alias::company(text).is_some()
-        || !detect::patterns(text).is_empty()
-        || DATE.is_match(text)
-        || !is_heading(text) && (names > 0 || is_any_number(text) || is_amount(text))
+/// Whether every word of `heading` is one that headings usually have. Nothing else may be shown
+/// before the user has said that it is a heading. A number can be a value, and two words that are
+/// both names can be somebody.
+fn is_usual_heading(heading: &str) -> bool {
+    static OTHERS: LazyLock<Vec<&str>> = LazyLock::new(|| OTHER_WORDS.split_whitespace().collect());
+    let is_usual = |word: &fold::Word| {
+        let folded = word.folded.as_str();
+        let lists = TOPICS.iter().map(|(_, known)| *known);
+        let mut lists = lists.chain([&PASSED_OVER[..], &NAME_WORDS, &OTHERS]);
+        product::is_counted(folded) || lists.any(|known| product::is_one_of(known, folded))
+    };
+    let words = fold::words(heading);
+    let (all, names) = names_in(heading);
+    !words.is_empty() && words.iter().all(is_usual) && !is_full_name(all, names)
 }
 
 /// What the last word that says something says: `Müşteri Sayısı` is a number, `Birim Fiyat` a price.
@@ -847,8 +784,8 @@ fn topic(heading: &str) -> Option<Topic> {
 /// anything else.
 fn guess(heading: &str, values: &Values) -> Guess {
     let names = &values.names;
-    // An answer shows the heading, and here that can be somebody.
-    if values.all == 0 || looks_like_a_value(heading) {
+    // An answer shows the heading, and here that can be a value.
+    if values.all == 0 || !is_usual_heading(heading) {
         return Guess::Unsure;
     }
     let are_all = |count: usize| count == values.all;
