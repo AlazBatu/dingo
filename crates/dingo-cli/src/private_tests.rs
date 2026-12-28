@@ -577,8 +577,17 @@ fn results_that_nobody_can_name_are_no_success() {
     assert!(has("no real name is known for Kişi_987", &shown), "{text}");
     assert!(has("the agent deleted it", ": notlar.md"), "{text}");
     let line = crate::run_result_json(&desk.run, &[], &results, 0);
-    assert_eq!(line["results"]["deleted"], json!(["notlar.md"]));
-    assert_eq!(line["results"]["unknown"][0][1], "Kişi_987");
+    assert_eq!(
+        line["results"],
+        json!({"state": "back", "counts": {
+            "written": 1, "not_returned": 0, "unknown": 1, "deleted": 1, "changed_originals": 0
+        }})
+    );
+    assert!(!line.to_string().contains(PERSON));
+    let mut missing = results.unwrap().unwrap();
+    missing.brought = crate::Brought::Missing { why: shown };
+    let line = crate::run_result_json(&desk.run, &[], &Ok(Some(missing)), 1);
+    assert_eq!(line["results"], json!({"state": "missing"}));
 
     // The files came back before, but without the key nobody can say which.
     fs::remove_file(desk.base.join("key/key")).unwrap();
@@ -598,7 +607,7 @@ fn results_that_nobody_can_name_are_no_success() {
         "a stopped run stays one"
     );
     let line = crate::run_result_json(&desk.run, &[], &results, 1);
-    assert_eq!(line["results"]["state"], "unknown");
+    assert_eq!(line["results"], json!({"state": "unknown"}));
 
     let mut ordinary = desk.run.clone();
     ordinary.project_root = desk.base.join("real");
