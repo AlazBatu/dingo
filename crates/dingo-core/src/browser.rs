@@ -28,6 +28,7 @@ use crate::process::ChildProcessGroupGuard;
 use crate::tools::ToolRunContext;
 
 mod dev_server;
+pub mod preview;
 mod site;
 
 /// Tool name for native models and for the scoped session tools of the CLIs.
@@ -46,6 +47,7 @@ const IDLE_MS: &str = "600000";
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(40);
 const SETTLE: Duration = Duration::from_millis(200);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+const NO_ANSWER: &str = "The browser did not answer in time.";
 
 /// The release of `agent-browser` this code was tested with.
 pub const VERSION: &str = "0.45.1";
@@ -202,11 +204,13 @@ pub fn live(data_dir: &Path, run_id: &str) -> Live {
     match read_record(data_dir, run_id) {
         None => Live::Closed,
         Some(record) if record.stopped => Live::Stopped,
-        Some(record) => std::fs::read_to_string(record.folder.join(format!("{SESSION}.stream")))
-            .ok()
-            .and_then(|port| port.trim().parse().ok())
-            .map_or(Live::Closed, Live::Port),
+        Some(record) => stream_port(&record.folder).map_or(Live::Closed, Live::Port),
     }
+}
+
+fn stream_port(folder: &Path) -> Option<u16> {
+    let port = std::fs::read_to_string(folder.join(format!("{SESSION}.stream"))).ok()?;
+    port.trim().parse().ok()
 }
 
 /// The tool as one JSON schema; `key` is the name the caller's format uses for the parameters.
@@ -290,15 +294,21 @@ fn port_of(input: &Value) -> Result<u16, String> {
         .ok_or_else(|| "`port` must be a number from 1 to 65535".to_owned())
 }
 
-fn command(record: &Record, args: &[impl AsRef<OsStr>]) -> Command {
-    let folder = &record.folder;
-    // Chrome leaves out a proxy for this machine unless it is told not to.
-    let chrome_args = [
-        &format!("--proxy-server=http://127.0.0.1:{}", record.proxy),
+/// What keeps Chrome's traffic in the proxy.
+fn chrome_args(proxy: u16) -> String {
+    [
+        &format!("--proxy-server=http://127.0.0.1:{proxy}"),
+        // Chrome leaves out a proxy for this machine unless it is told not to.
         "--proxy-bypass-list=<-loopback>",
         "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+        // The proxy gets names as they are. Asking for one would already tell somebody outside.
+        "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
     ]
-    .join("\n");
+    .join("\n")
+}
+
+fn command(record: &Record, args: &[impl AsRef<OsStr>]) -> Command {
+    let folder = &record.folder;
     let mut cmd = Command::new(&record.program);
     // Nothing from the user's environment: no proxy, no API key, and an empty home, so the
     // program finds neither its own configuration nor a saved login.
@@ -310,7 +320,7 @@ fn command(record: &Record, args: &[impl AsRef<OsStr>]) -> Command {
         .env("AGENT_BROWSER_DOWNLOAD_PATH", folder.join("downloads"))
         .env("AGENT_BROWSER_SESSION", SESSION)
         .env("AGENT_BROWSER_ALLOWED_DOMAINS", HOSTS)
-        .env("AGENT_BROWSER_ARGS", chrome_args)
+        .env("AGENT_BROWSER_ARGS", chrome_args(record.proxy))
         .env("AGENT_BROWSER_IDLE_TIMEOUT_MS", IDLE_MS)
         .env("AGENT_BROWSER_CONTENT_BOUNDARIES", "1")
         .env("AGENT_BROWSER_MAX_OUTPUT", MAX_OUTPUT)
@@ -342,7 +352,7 @@ fn run(mut cmd: Command, folder: &Path, limit: Duration) -> Result<String, Strin
         if Instant::now() > deadline {
             let _ = child.kill();
             let _ = child.wait();
-            return Err("The browser did not answer in time.".into());
+            return Err(NO_ANSWER.into());
         }
         std::thread::sleep(Duration::from_millis(20));
     };
@@ -718,7 +728,7 @@ fn end_locked(data_dir: &Path, run_id: &str, by_user: bool) {
     // Empty in the web server; there the record is enough.
     let open = open_sites().remove(run_id);
     drop(open);
-    end_processes(&record);
+    end_processes(&record, CLOSE_TIMEOUT);
     if !by_user {
         if let Some(path) = record_path(data_dir, run_id) {
             let _ = std::fs::remove_file(path);
@@ -726,7 +736,8 @@ fn end_locked(data_dir: &Path, run_id: &str, by_user: bool) {
     }
 }
 
-fn end_processes(record: &Record) {
+/// `patience` is for the program to end by itself. While a page hangs it never does.
+fn end_processes(record: &Record, patience: Duration) {
     let folder = &record.folder;
     // The record is a file, so check the folder's name before deleting anything.
     let ours = folder
@@ -740,7 +751,7 @@ fn end_processes(record: &Record) {
         .ok()
         .and_then(|pid| pid.trim().parse::<u32>().ok())
         .filter(|pid| process_command(*pid).contains(&*record.program.to_string_lossy()));
-    let _ = run(command(record, &["close"]), folder, CLOSE_TIMEOUT);
+    let _ = run(command(record, &["close"]), folder, patience);
     if let Some(pid) = daemon {
         let deadline = Instant::now() + Duration::from_secs(1);
         while crate::process::is_process_alive(pid) && Instant::now() < deadline {
@@ -912,14 +923,15 @@ mod tests {
     fn cleanup_deletes_only_its_own_folder() {
         let dir = std::env::temp_dir().join(format!("keep-me-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        end_processes(&Record {
+        let record = Record {
             folder: dir.clone(),
             program: "/bin/echo".into(),
             browser: "/bin/echo".into(),
             proxy: 9,
             server: None,
             stopped: false,
-        });
+        };
+        end_processes(&record, CLOSE_TIMEOUT);
         assert!(dir.is_dir());
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(record_path(&dir, "../../etc/passwd").is_none());
