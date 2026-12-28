@@ -105,7 +105,7 @@ impl Serialize for Holds {
 impl<'de> Deserialize<'de> for Holds {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let value = toml::Value::deserialize(deserializer)?;
-        Self::parse(&value).ok_or_else(|| D::Error::custom(format!("a column needs {CHOICES}")))
+        Self::parse(&value).ok_or_else(|| D::Error::custom(format!("{NEEDS} {CHOICES}")))
     }
 }
 
@@ -372,21 +372,24 @@ const ABOUT: &str = "\
 
 ";
 
-/// The message of the parser without what it repeats of the file, which can be a name.
+/// The message of the parser without what it repeats of the file, which can be a name. That always
+/// stands in quotes, and what was expected instead comes last.
 fn without_names(message: &str) -> String {
-    let lines = message.lines().map(|line| {
-        // These only have words of the format.
-        if line.starts_with("expected") || line.starts_with("missing field") {
-            return line.to_owned();
-        }
-        let (what, expected) = match line.find(", expected") {
-            Some(at) => line.split_at(at),
-            None => (line, ""),
-        };
-        let what = what.split(['`', '"']).next().unwrap_or_default();
-        format!("{}{expected}", what.trim_end_matches([' ', ':']))
-    });
-    lines.collect::<Vec<_>>().join("\n")
+    let (what, expected) = match message.rfind(", expected") {
+        Some(at) => message.split_at(at),
+        None => (message, ""),
+    };
+    let Some(quote) = what.find(['`', '"']) else {
+        return message.to_owned();
+    };
+    let before = &what[..quote];
+    let line = before.rsplit('\n').next().unwrap_or_default();
+    // These only quote words of the format.
+    let is_format = [NEEDS, "expected", "missing field"];
+    if is_format.iter().any(|start| line.starts_with(start)) {
+        return message.to_owned();
+    }
+    format!("{}{expected}", before.trim_end_matches([' ', ':']))
 }
 
 /// The rules that fit one table. Where several name the same thing, the first one counts.
@@ -466,7 +469,7 @@ impl FileRules {
         let mut columns = BTreeMap::new();
         for (name, holds) in &raw.columns {
             let rule = holds.rule();
-            let rule = rule.ok_or_else(|| Error::Rules(format!("a column needs {CHOICES}")))?;
+            let rule = rule.ok_or_else(|| Error::Rules(format!("{NEEDS} {CHOICES}")))?;
             if columns.insert(header_key(name), rule).is_some() {
                 let why = format!("two columns of [[file]] number {number} have the same name");
                 return Err(Error::Rules(why));
@@ -506,6 +509,7 @@ fn glob(pattern: &str) -> Result<GlobMatcher> {
         .map_err(|err| Error::Rules(format!("a pattern does not work: {}", err.kind())))
 }
 
+const NEEDS: &str = "a column needs";
 const CHOICES: &str = "one of \"person\", \"company\", \"text\", \"keep\", \"multiply\", \"code\" \
                        or { kind = \"Label\" } with up to 12 letters";
 
