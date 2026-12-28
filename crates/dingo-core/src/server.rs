@@ -1270,13 +1270,17 @@ fn recent_projects(store: &SqliteStore) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Collects every project with a run on record that has a `.dingo/schedules.toml` file.
-fn discover_scheduled_projects(data_dir: &Path) -> Vec<PathBuf> {
+/// Collects every project with a run on record that has a `.dingo/schedules.toml` file. The copy
+/// of a private session can have one from the real folder or from its agent, and starts nothing.
+pub(crate) fn discover_scheduled_projects(data_dir: &Path) -> Vec<PathBuf> {
     let Ok(store) = SqliteStore::open(&data_dir.join("state.db")) else {
         return Vec::new();
     };
     let mut projects = store.project_roots().unwrap_or_default();
-    projects.retain(|root| root.join(".dingo").join("schedules.toml").is_file());
+    projects.retain(|root| {
+        root.join(".dingo").join("schedules.toml").is_file()
+            && !crate::private_run::is_private_run(Some(data_dir), root)
+    });
     projects
 }
 
@@ -1370,6 +1374,7 @@ fn run_scheduler_tick(data_dir: &Path, broker: &Arc<Mutex<Broker>>, now_secs: i6
         return dispatched;
     }
     let start = |project_root: &Path, job: &crate::schedule::Job| {
+        crate::private_run::check_side_job(data_dir, project_root, "A scheduled job")?;
         let provider = job
             .provider
             .as_deref()
