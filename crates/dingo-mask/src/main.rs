@@ -1,9 +1,12 @@
 //! The command line of `dingo-mask`.
 
+use std::io::{BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
+use dingo_mask::names::{self, Answer, Answered, List};
+use dingo_mask::suspects::Suspect;
 use dingo_mask::{key_store, mask, unmask, Error, Existing, KeySource, Report, Rules, Vault};
 
 /// The work is done, but some files were refused.
@@ -16,6 +19,24 @@ Numbers: the rule \"multiply\" blurs, it does not hide. All these numbers share 
 handful of exact amounts is enough to find it within a second, without knowing any of them. Use \
 \"code\" for salaries and for whatever nobody may see. Do not multiply quantities, ratios and \
 percents: an amount divided by a multiplied quantity is the real price.";
+
+const ABOUT_NAMES: &str = "\
+This list holds real names, so it is for your eyes only. When the output is no terminal, as when \
+an agent runs this command, nothing is printed without --show-names: whoever reads the output then \
+sees the names. This keeps names from getting out by mistake. It does not stop a program that may \
+open your vault and wants them: it can give --show-names, and it can run unmask.";
+
+const ABOUT_ANSWERS: &str = "\
+In a terminal this asks about one word after the other. Otherwise it reads one answer from each \
+line of the standard input, and keeps all of them or none:
+
+    person Deniz Kaya
+    company Vestell
+    harmless Kutu
+
+A later answer about the same word replaces the earlier one. Names are no arguments of this \
+command, because other programs can read those and your shell keeps them in its history. An \
+echo with a name in it has the same problem.";
 
 /// Gives an agent a copy of office files without the real names and numbers, and turns its work
 /// back on this computer.
@@ -43,8 +64,32 @@ enum Command {
     Mask(Folders),
     /// Write a copy of a masked folder with the real values
     Unmask(Folders),
+    /// List the words in a masked copy that can still be names, for your eyes only
+    #[command(after_help = ABOUT_NAMES)]
+    Names(Names),
+    /// Say which of these words are a person, a company or harmless
+    #[command(after_help = ABOUT_ANSWERS)]
+    Answer {
+        /// The masked copy
+        masked: PathBuf,
+    },
     /// Show what the vault holds, without values
     Status,
+}
+
+#[derive(Args)]
+struct Names {
+    /// The masked copy
+    masked: PathBuf,
+    /// Print the real names although the output is no terminal
+    #[arg(long)]
+    show_names: bool,
+    /// Also list what you answered before
+    #[arg(long)]
+    answered: bool,
+    /// Print everything as JSON, for another program
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Args)]
@@ -87,7 +132,7 @@ fn run(cli: Cli) -> dingo_mask::Result<ExitCode> {
             let mut vault = Vault::open_to_write(&vault, &keys)?;
             let existing = folders.existing();
             let report = mask(&folders.folder, &folders.to, &rules, &mut vault, existing)?;
-            Ok(show_masked(&report))
+            Ok(show_masked(&report, &folders.to))
         }
         Command::Unmask(folders) => {
             let rules = Rules::read(&cli.rules)?;
@@ -95,6 +140,53 @@ fn run(cli: Cli) -> dingo_mask::Result<ExitCode> {
             let existing = folders.existing();
             let report = unmask(&folders.folder, &folders.to, &rules, &vault, existing)?;
             Ok(show_unmasked(&report))
+        }
+        Command::Names(what) => {
+            if !what.show_names && !std::io::stdout().is_terminal() {
+                return Err(Error::Folder(
+                    "the list holds real names and the output is no terminal, so it was not \
+                     printed; --show-names prints it for whoever reads the output",
+                ));
+            }
+            let rules = Rules::read(&cli.rules)?;
+            let list = names::list(&what.masked, &rules, &Vault::open(&vault, &keys)?)?;
+            show_names(&what, &list)
+        }
+        Command::Answer { masked } => {
+            let rules = Rules::read(&cli.rules)?;
+            let list = || names::list(&masked, &rules, &Vault::open(&vault, &keys)?);
+            let (list, answers) = if std::io::stdin().is_terminal() {
+                if !std::io::stdout().is_terminal() {
+                    return Err(Error::Folder(
+                        "the questions hold real names and the output is no terminal, so nothing \
+                         was asked",
+                    ));
+                }
+                let list = list()?;
+                let answers = ask(&list, &mut std::io::stdin().lock())?;
+                if answers.is_empty() {
+                    println!("Nothing was answered.");
+                    return Ok(ExitCode::SUCCESS);
+                }
+                (list, answers)
+            } else {
+                let mut input = Vec::new();
+                std::io::stdin().read_to_end(&mut input)?;
+                let answers = names::parse(&input)?;
+                (list()?, answers)
+            };
+            // Only now, so that no other run waits while somebody thinks.
+            let mut vault = Vault::open_to_write(&vault, &keys)?;
+            let new = names::answer(&list, &answers, &mut vault)?;
+            println!("New answers: {new}");
+            if new > 0 {
+                println!(
+                    "The copy is still as it was. Run mask again with --overwrite to change it. A \
+                     file with one of these names in its own name gets a new one, so delete the \
+                     old file."
+                );
+            }
+            Ok(ExitCode::SUCCESS)
         }
         Command::Status => status(&vault, &keys),
     }
@@ -150,10 +242,129 @@ fn status(path: &Path, keys: &KeySource) -> dingo_mask::Result<ExitCode> {
             status.too_short
         );
     }
+    if status.harmless > 0 {
+        println!("Words you called harmless: {}", status.harmless);
+    }
     Ok(ExitCode::SUCCESS)
 }
 
-fn show_masked(report: &Report) -> ExitCode {
+fn show_names(what: &Names, list: &List) -> dingo_mask::Result<ExitCode> {
+    if what.json {
+        let json = serde_json::to_string(list).map_err(std::io::Error::from)?;
+        println!("{json}");
+        return Ok(done(&list.unread));
+    }
+    println!(
+        "Words that can still be names: {}. Real names, for your eyes only.",
+        list.open.len()
+    );
+    show_suspects(&list.open);
+    if !list.still_there.is_empty() {
+        println!(
+            "\nYou called these a person or a company, and the copy still has them. Mask the folder \
+             again. What stays after that is in an old file, or it is too short to be hidden in a \
+             text: change it in your own file."
+        );
+        show_suspects(&list.still_there);
+    }
+    if what.answered && !list.answered.is_empty() {
+        println!("\nYour answers so far:");
+        for one in &list.answered {
+            println!("  {} {}", word(one.answer), printable(&one.name));
+        }
+    }
+    if !list.open.is_empty() {
+        println!("\nTo answer: dingo-mask answer {}", what.masked.display());
+    }
+    show_unread(list);
+    Ok(done(&list.unread))
+}
+
+fn show_unread(list: &List) {
+    if !list.unread.is_empty() {
+        println!("\nThese files could not be read, so names in them may be missing here:");
+        for (file, why) in &list.unread {
+            println!("  {}: {why}", printable(file));
+        }
+    }
+}
+
+fn show_suspects(suspects: &[Suspect]) {
+    for (number, one) in (1..).zip(suspects) {
+        println!("\n{number:>4}. {}", about(one));
+    }
+}
+
+/// Two lines about a word: why it is asked about, and where it stands.
+fn about(one: &Suspect) -> String {
+    let places = match one.places {
+        1 => "1 place".to_owned(),
+        places => format!("{places} places"),
+    };
+    let example = &one.example;
+    format!(
+        "{} ({places}): {}\n      {}«{}»{}",
+        printable(&one.name),
+        one.reason,
+        printable(&example.before),
+        printable(&example.name),
+        printable(&example.after)
+    )
+}
+
+/// A file can hold signs that a terminal takes for orders.
+fn printable(text: &str) -> String {
+    text.replace(char::is_control, " ")
+}
+
+fn word(answer: Answer) -> &'static str {
+    match answer {
+        Answer::Person => "person",
+        Answer::Company => "company",
+        Answer::Harmless => "harmless",
+    }
+}
+
+/// Asks about one open word after the other, until the user stops or `input` ends.
+fn ask(list: &List, input: &mut dyn BufRead) -> dingo_mask::Result<Vec<Answered>> {
+    show_unread(list);
+    let count = list.open.len();
+    println!(
+        "Words that can still be names: {count}. p = person, c = company, h = harmless, Enter = \
+         later, q = stop. Your answers are kept when you stop or reach the end."
+    );
+    let mut answers = Vec::new();
+    for (number, one) in (1..).zip(&list.open) {
+        println!("\n{number}/{count} {}", about(one));
+        let answer = loop {
+            print!("      p/c/h> ");
+            std::io::stdout().flush()?;
+            let mut line = String::new();
+            if input.read_line(&mut line)? == 0 {
+                println!();
+                return Ok(answers);
+            }
+            match line.trim() {
+                "p" => break Some(Answer::Person),
+                "c" => break Some(Answer::Company),
+                "h" => break Some(Answer::Harmless),
+                "q" => return Ok(answers),
+                "" => break None,
+                word => match Answer::from_word(word) {
+                    Some(answer) => break Some(answer),
+                    None => println!("      Please type p, c, h or q, or press Enter."),
+                },
+            }
+        };
+        answers.extend(answer.map(|answer| Answered {
+            name: one.name.clone(),
+            answer,
+        }));
+    }
+    Ok(answers)
+}
+
+fn show_masked(report: &Report, copy: &Path) -> ExitCode {
     println!("Masked files: {}", report.written);
     for (kind, count) in &report.replaced {
         println!("  {kind}: {count} replaced");
@@ -238,6 +449,12 @@ fn show_masked(report: &Report) -> ExitCode {
         );
     }
     println!("Names of files and folders are only changed where they hold a known name.");
+    if report.written > 0 {
+        println!(
+            "To see which words in the copy can still be names: dingo-mask names {}",
+            copy.display()
+        );
+    }
     show_skipped(report)
 }
 
@@ -261,12 +478,20 @@ fn show_skipped(report: &Report) -> ExitCode {
             println!("  {file}");
         }
     }
-    if report.refused.is_empty() {
-        return ExitCode::SUCCESS;
+    if !report.refused.is_empty() {
+        println!("NOT copied:");
+        for (file, why) in &report.refused {
+            println!("  {file}: {why}");
+        }
     }
-    println!("NOT copied:");
-    for (file, why) in &report.refused {
-        println!("  {file}: {why}");
+    done(&report.refused)
+}
+
+/// `refused` are files with the reason.
+fn done(refused: &[(String, String)]) -> ExitCode {
+    if refused.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(SOME_REFUSED)
     }
-    ExitCode::from(SOME_REFUSED)
 }

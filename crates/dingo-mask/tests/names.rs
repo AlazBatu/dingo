@@ -952,7 +952,8 @@ fn everybody_in_a_cell_is_found_in_text() {
             assert_eq!(found.len(), 1, "{name} {run}: {line}");
             assert_eq!(line, format!("Bugün {} geldi.", found[0]), "{name} {run}");
             assert!(!found[0].starts_with("Belirsiz"), "{name} {run}: {line}");
-            seen.insert(digits(found[0]).to_owned());
+            // A person and a company can have the same number.
+            seen.insert((found[0].starts_with("Firma"), digits(found[0]).to_owned()));
         }
         assert_eq!(seen.len(), people.len() - 2, "{names}");
         assert_eq!(words, text.rsplit_once("\n\n").unwrap().1, "{run}");

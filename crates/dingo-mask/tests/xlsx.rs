@@ -6,7 +6,8 @@ mod common;
 use std::collections::BTreeMap;
 use std::io::{Cursor, Read as _, Write as _};
 
-use common::{holds, printed, Desk};
+use common::{holds, printed, Desk, KEY};
+use dingo_mask::{names, Key, KeySource, Rules, Vault};
 use zip::write::SimpleFileOptions;
 use zip::{ZipArchive, ZipWriter};
 
@@ -940,4 +941,43 @@ fn an_agents_workbook_is_turned_back() {
     assert!(back["xl/workbook.xml"].contains("name=\"Mehmet Kaya özet\""));
     assert!(back["xl/workbook.xml"].contains("</sheets><calcPr fullCalcOnLoad=\"1\"/>"));
     assert_eq!(back["xl/media/image1.png"], "png");
+}
+
+/// Fonts, functions and the words of the formats are nobody, and what is hidden is not asked about.
+/// What the user wrote is, once for each place.
+#[test]
+fn only_what_a_user_wrote_can_be_a_name() {
+    let rules = format!("{RULES}\n[[file]]\nmatch = \"*\"\nother_text = \"text\"\n");
+    let words = |rules: &str, parts: &Parts| {
+        let desk = Desk::new(rules);
+        desk.write("real/a.xlsx", pack(parts));
+        desk.mask();
+        let keys = KeySource::Given(Key::from_hex(KEY).unwrap());
+        let vault = Vault::open(&desk.path("safe/vault"), &keys).unwrap();
+        let rules = Rules::parse(rules).unwrap();
+        let list = names::list(&desk.path("masked"), &rules, &vault).unwrap();
+        assert!(list.unread.is_empty(), "{:?}", list.unread);
+        // The heading is an ordinary word that can be a name: `tut` with an ending, or somebody.
+        let open = list.open.into_iter().filter(|one| one.name != "Tutar");
+        open.map(|one| (one.name, one.places)).collect::<Vec<_>>()
+    };
+    let mut parts = workbook();
+    assert_eq!(words(RULES, &parts), []);
+
+    let strings = parts.get_mut("xl/sharedStrings.xml").unwrap();
+    let note = "<t>maz'ın siparişi, 0532 123 45 67</t>";
+    assert!(strings.contains(note));
+    *strings = strings.replace(note, "<t>maz'ın siparişi Vestell'e gitti</t>");
+    assert_eq!(words(RULES, &parts), [("Vestell".to_owned(), 1)]);
+
+    // Now the comments, headings and shapes are free text.
+    let found = words(&rules, &parts);
+    for name in ["Vestell", "Yeşim", "Kutlu", "Alper", "Gonca"] {
+        let has = |(word, _): &(String, usize)| word.contains(name);
+        assert!(found.iter().any(has), "{name}: {found:?}");
+    }
+    for word in ["Calibri", "VLOOKUP", "Sheet1", "adj1", "Office"] {
+        let has = |(other, _): &(String, usize)| other.contains(word);
+        assert!(!found.iter().any(has), "{word}: {found:?}");
+    }
 }

@@ -75,6 +75,8 @@ pub struct Form {
     pub single: bool,
     /// The letters are the ones that it has before a vowel: `Arçeliğ` in `Arçeliği`.
     pub soft: bool,
+    /// The user says that it is the name in small letters too, so `umut` is no ordinary word here.
+    pub small: bool,
 }
 
 impl Form {
@@ -85,6 +87,7 @@ impl Form {
             accents: false,
             single: false,
             soft: false,
+            small: false,
         };
         let mut count = 0;
         for word in words {
@@ -1176,8 +1179,9 @@ pub fn is_ordinary(form: Form, text: &str, range: Range<usize>) -> bool {
         let is_name = |c: char| c.is_uppercase() || !c.is_alphabetic() && c.is_alphanumeric();
         return part.contains(char::is_whitespace) && !part.contains(is_name);
     }
-    let is_small = !part.contains(char::is_uppercase);
     let is_one = !part.contains(char::is_whitespace);
+    let is_confirmed = form.small && (is_one || !form.single);
+    let is_small = !part.contains(char::is_uppercase) && !is_confirmed;
     let other_letters = form.accents && part.is_ascii();
     (is_small || is_one && (other_letters || is_date(text, &range)))
         && part.split_whitespace().all(is_word)

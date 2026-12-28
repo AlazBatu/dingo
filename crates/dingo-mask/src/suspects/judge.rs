@@ -1,10 +1,13 @@
 //! A second opinion about the list, for example from a small language model on this computer. It
 //! puts the entries in another order and can do nothing else.
 
+use serde::Serialize;
+
 use super::Suspect;
 
 /// What a judge says about one entry, with its certainty from 0 to 1.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Judged {
     Name(f32),
     Word(f32),

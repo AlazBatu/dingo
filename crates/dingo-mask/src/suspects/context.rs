@@ -6,7 +6,7 @@ use crate::fold;
 
 /// Whether `word`, in small letters, is in one of the lists below.
 pub fn has(list: &str, word: &str, letters: Letters) -> bool {
-    list.split_whitespace().any(|other| match letters {
+    list.split_ascii_whitespace().any(|other| match letters {
         Letters::Plain => other
             .chars()
             .flat_map(fold::plain)
@@ -21,7 +21,7 @@ pub fn has_with_endings(list: &str, word: &str, letters: Letters) -> bool {
         Letters::Plain => words::adds_endings(&fold::loose(word), &fold::loose(other), letters),
         _ => words::adds_endings(word, other, letters),
     };
-    has(list, word, letters) || list.split_whitespace().any(adds)
+    has(list, word, letters) || list.split_ascii_whitespace().any(adds)
 }
 
 /// Words that stand beside the name of a person: before it, and after it.

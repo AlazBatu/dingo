@@ -72,6 +72,18 @@ pub(crate) fn turn(
     package::write(&parts)
 }
 
+/// Shows `turn` every text of a workbook and changes nothing.
+pub(crate) fn read(
+    turn: &mut dyn Turn,
+    bytes: &[u8],
+    path: &str,
+    rules: &Rules,
+) -> Result<(), Refusal> {
+    let parts = package::read(bytes)?;
+    let book = Book::read(turn, &parts, path, rules)?;
+    book.turn(turn, &mut Notes::default()).map(drop)
+}
+
 /// Removes parts that only matter for one printer or a preview, and what points to them.
 fn drop_parts(parts: &mut Vec<Part>, notes: &mut Notes) -> Result<(), Refusal> {
     if !parts.iter().any(|part| package::is_dropped(&part.name)) {
@@ -532,7 +544,8 @@ impl<'a, 'r> Book<'a, 'r> {
                 (new != text).then_some(new)
             }
             What::Style if turn.masking() => turn.whole(VALUE, text),
-            What::Piece | What::Text | What::Style | What::Format | What::Unknown | What::Known => {
+            What::Known => turn.font(text),
+            What::Piece | What::Text | What::Style | What::Format | What::Unknown => {
                 turn.free(text)
             }
         })

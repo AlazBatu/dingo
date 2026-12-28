@@ -92,18 +92,18 @@ impl Default for Finder {
 
 impl Finder {
     /// Adds a short form that stands in a table, of the value at `at` or of nobody for sure.
-    pub fn add_cell(&mut self, text: &str, label: &str, at: u32, unclear: bool) {
+    pub fn add_cell(&mut self, text: &str, label: &str, at: u32, small: bool, unclear: bool) {
         let index = self.values.len();
         // It has the words of the value, but none of its forms.
-        if self.add_whole(text, label, at, Shape::Cell) {
+        if self.add_whole(text, label, at, Shape::Cell, small) {
             self.values[index].unclear = unclear;
         }
     }
 
     /// Whether the value can be searched for. A short one would be found everywhere.
-    pub fn add(&mut self, value: &str, label: &str, at: u32) -> bool {
+    pub fn add(&mut self, value: &str, label: &str, at: u32, small: bool) -> bool {
         let index = self.values.len() as u32;
-        let is_found = self.add_whole(value, label, at, Shape::Whole);
+        let is_found = self.add_whole(value, label, at, Shape::Whole, small);
         if self.values.len() > index as usize {
             for (letters, form) in alias::forms(value, label) {
                 self.known(&letters, form, index);
@@ -112,7 +112,7 @@ impl Finder {
         is_found
     }
 
-    fn add_whole(&mut self, value: &str, label: &str, at: u32, shape: Shape) -> bool {
+    fn add_whole(&mut self, value: &str, label: &str, at: u32, shape: Shape, small: bool) -> bool {
         let words = fold::words(value);
         let letters: String = words.iter().map(|word| word.folded.as_str()).collect();
         let (Some(first), Some(last)) = (words.first(), words.last()) else {
@@ -134,6 +134,7 @@ impl Finder {
         if !is_short {
             let form = Form {
                 shape,
+                small,
                 ..Form::whole(value)
             };
             self.known(&letters, form, index);
@@ -163,6 +164,7 @@ impl Finder {
                 // Two values that differ in accents only: neither may hide behind the other.
                 known.form.ordinary &= form.ordinary;
                 known.form.accents &= form.accents;
+                known.form.small |= form.small;
                 known.values.push(value);
             }
             None => known.push(Known {
@@ -839,7 +841,7 @@ mod tests {
     fn known(values: &[&str]) -> Finder {
         let mut finder = Finder::default();
         for value in values {
-            assert!(finder.add(value, "Firma", 0), "{value}");
+            assert!(finder.add(value, "Firma", 0, false), "{value}");
         }
         finder
     }
@@ -896,10 +898,10 @@ mod tests {
     #[test]
     fn short_values_are_not_searched() {
         let mut finder = Finder::default();
-        assert!(!finder.add("Su", "Firma", 0));
-        assert!(!finder.add("1250", "Sayı", 1));
-        assert!(!finder.add("--", "Değer", 2));
-        assert!(finder.add("45000", "Sayı", 3));
+        assert!(!finder.add("Su", "Firma", 0, false));
+        assert!(!finder.add("1250", "Sayı", 1, false));
+        assert!(!finder.add("--", "Değer", 2, false));
+        assert!(finder.add("45000", "Sayı", 3, false));
         assert_eq!(found(&finder, "Su 1250 145000 45000 TL"), ["45000"]);
     }
 
