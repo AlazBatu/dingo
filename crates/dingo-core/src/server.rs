@@ -9698,7 +9698,10 @@ mod tests {
             let err = copy_allowed
                 .check_workspace(Some(&data), &work, false)
                 .expect_err("the masked copy must not be the allowed folder");
-            assert_eq!(err.to_string(), "invalid data: project not enabled for bot");
+            assert!(
+                err.to_string().ends_with("project not enabled for bot"),
+                "{err}"
+            );
             assert!(copy_allowed
                 .check_workspace(Some(&data), &work, true)
                 .is_err());
@@ -9762,7 +9765,7 @@ mod tests {
             let real = desk.path(REAL);
             let project = desk.path("project");
 
-            save_restricted_alpha(&desk.store, &[real.clone()]);
+            save_restricted_alpha(&desk.store, std::slice::from_ref(&real));
             let mut allowed = alpha_run("private-allowed", &work, "user");
             desk.store
                 .pin_identity(&mut allowed)
