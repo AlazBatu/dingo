@@ -102,8 +102,8 @@ fn spawn_reader(stream: LocalStream, tx: mpsc::Sender<ReaderMsg>) {
                     if trimmed.is_empty() {
                         continue;
                     }
-                    if let Some(msg) = decode_server_line(trimmed) {
-                        if tx.send(ReaderMsg::Server(Box::new(msg))).is_err() {
+                    if let Some((req_id, msg)) = decode_server_line(trimmed) {
+                        if tx.send(ReaderMsg::Server(req_id, Box::new(msg))).is_err() {
                             return;
                         }
                     }
@@ -168,9 +168,9 @@ pub fn run_attach(project_root: &Path, data_dir: &Path) -> Result<(), String> {
     loop {
         while let Ok(msg) = rx.try_recv() {
             match msg {
-                ReaderMsg::Server(server_msg) => {
+                ReaderMsg::Server(req_id, server_msg) => {
                     for shown in names.shown(*server_msg) {
-                        state.apply_server_message(shown, &mut writer);
+                        state.apply_reply(req_id.as_deref(), shown, &mut writer);
                     }
                 }
                 ReaderMsg::Disconnected(reason) => {

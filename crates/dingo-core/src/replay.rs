@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::adapter::AgentEvent;
 use crate::permissions::summarize_tool_call;
 use crate::private_view::{Shown, View};
+use crate::private_workspace::PrivateWorkspaces;
 use crate::store::{RunRecord, SqliteStore, StoredEvent};
 use crate::workspace::VerificationResult;
 
@@ -118,22 +119,47 @@ pub fn replay_on_screen(
     data_dir: &Path,
     run_id_or_prefix: &str,
 ) -> Result<Shown<ReplayTimeline>, String> {
-    let (run, events, verifications) = read_run(store, run_id_or_prefix)?;
-    let view = View::of(data_dir, &run.project_root);
-    // Before the timeline shortens a text, since half a pseudonym can be another one.
-    let events = view.events(events, false, |_| true).into_iter();
-    Ok(Shown::from_parts(
-        view.all(run),
-        events,
-        view.all(verifications),
-        timeline_of,
-    ))
+    let recorded = read_run(store, run_id_or_prefix)?;
+    let view = View::of(data_dir, &recorded.0.project_root);
+    Ok(shown_timeline(&view, recorded))
 }
 
-fn read_run(
+/// The timeline to export when the user has asked for the real names in the file. An error when
+/// the names of a private session cannot be shown, and always for an agent.
+pub fn replay_with_real_names(
     store: &SqliteStore,
+    data_dir: &Path,
     run_id_or_prefix: &str,
-) -> Result<(RunRecord, Vec<StoredEvent>, Vec<VerificationResult>), String> {
+) -> Result<Shown<ReplayTimeline>, String> {
+    let recorded = read_run(store, run_id_or_prefix)?;
+    let view = view_with_names(data_dir, &recorded.0)?;
+    Ok(shown_timeline(&view, recorded))
+}
+
+/// A screen shows the pseudonyms when it cannot have the names. Whoever asks for a file with the
+/// names must hear of that instead.
+fn view_with_names(data_dir: &Path, run: &RunRecord) -> Result<View, String> {
+    let failed =
+        |why: &str| format!("Nothing was exported, since the real names stay hidden. {why}");
+    // A view takes a folder that it cannot place for an ordinary one.
+    let session = PrivateWorkspaces::new(data_dir).session_at(&run.project_root);
+    session.map_err(|err| failed(&err.to_string()))?;
+    let view = View::of(data_dir, &run.project_root);
+    match view.names_are_hidden() {
+        Some(why) => Err(failed(why)),
+        None => Ok(view),
+    }
+}
+
+type Recorded = (RunRecord, Vec<StoredEvent>, Vec<VerificationResult>);
+
+fn shown_timeline(view: &View, (run, events, verifications): Recorded) -> Shown<ReplayTimeline> {
+    // Before the timeline shortens a text, since half a pseudonym can be another one.
+    let events = view.events(events, false, |_| true).into_iter();
+    Shown::from_parts(view.all(run), events, view.all(verifications), timeline_of)
+}
+
+fn read_run(store: &SqliteStore, run_id_or_prefix: &str) -> Result<Recorded, String> {
     let run = store
         .find_run_by_prefix(run_id_or_prefix)
         .map_err(|e| e.to_string())?
@@ -344,16 +370,29 @@ pub struct ShareGptTrajectory {
 }
 
 /// Builds a ShareGPT trajectory (`human`, `gpt`, `function_call`, `observation`) from a persisted run.
+/// A private session keeps its pseudonyms.
 pub fn build_sharegpt_trajectory(
     store: &SqliteStore,
     run_id_or_prefix: &str,
 ) -> Result<ShareGptTrajectory, String> {
-    let run = store
-        .find_run_by_prefix(run_id_or_prefix)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("run '{run_id_or_prefix}' not found"))?;
-    let events = store.list_events(&run.id).map_err(|e| e.to_string())?;
+    let (run, events, _) = read_run(store, run_id_or_prefix)?;
+    Ok(trajectory_of(run, events))
+}
 
+/// The same with the real names, under the conditions of [`replay_with_real_names`].
+pub fn sharegpt_with_real_names(
+    store: &SqliteStore,
+    data_dir: &Path,
+    run_id_or_prefix: &str,
+) -> Result<Shown<ShareGptTrajectory>, String> {
+    let (run, events, _) = read_run(store, run_id_or_prefix)?;
+    let view = view_with_names(data_dir, &run)?;
+    let events = view.events(events, false, |_| true).into_iter();
+    let make = |run, events, ()| trajectory_of(run, events);
+    Ok(Shown::from_parts(view.all(run), events, view.all(()), make))
+}
+
+fn trajectory_of(run: RunRecord, events: Vec<StoredEvent>) -> ShareGptTrajectory {
     let mut conversations: Vec<ShareGptTurn> = Vec::new();
     let initial_prompt = run.prompt.trim();
     if !initial_prompt.is_empty() {
@@ -439,14 +478,14 @@ pub fn build_sharegpt_trajectory(
     }
     flush_gpt(&mut pending_gpt, &mut conversations);
 
-    Ok(ShareGptTrajectory {
+    ShareGptTrajectory {
         id: run.id.clone(),
         callsign: run.display_name(),
         role: run.role_name,
         provider: run.provider.to_string(),
         status: run.status.as_str().to_owned(),
         conversations,
-    })
+    }
 }
 
 /// Formats a [`ShareGptTrajectory`] as a single-line JSONL record.

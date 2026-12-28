@@ -3623,14 +3623,98 @@ fn a_waiting_message_survives_a_broken_connection_and_a_refusal() {
     assert_eq!(state.queued["r1"], ["do not lose me"]);
     assert_eq!(state.input_buf.as_str(), "my draft");
 
-    let (mut writer, _reader) = approval_pair();
+    let (mut writer, mut reader) = approval_pair();
     state.send_next_queued("r1", &mut writer);
     assert!(state.queued.is_empty());
-    let message = "run 'r1' is already active".to_owned();
-    state.apply_server_message(ServerMessage::Error { message }, &mut writer);
+    let id = id_of_last_text(&mut reader);
+    // Another window was faster.
+    state.apply_server_message(started("r1", None), &mut writer);
+    refuse(
+        &mut state,
+        &mut writer,
+        Some(&id),
+        "run 'r1' is already active",
+    );
     assert_eq!(state.queued["r1"], ["do not lose me"]);
     let sent = ChatEntry::User("do not lose me".to_owned());
     assert!(!state.buffers["r1"].contains(&sent));
+}
+
+/// The ID of the last request with a text that came to the daemon.
+fn id_of_last_text(reader: &mut BufReader<LocalStream>) -> String {
+    let mut last = None;
+    let mut line = String::new();
+    while reader.read_line(&mut line).is_ok_and(|read| read > 0) {
+        let sent: dingo_core::server::ClientEnvelope = serde_json::from_str(line.trim()).unwrap();
+        last = sent.req_id.or(last);
+        line.clear();
+    }
+    last.expect("a request with a text")
+}
+
+fn refuse(state: &mut AttachState, writer: &mut LocalStream, req_id: Option<&str>, why: &str) {
+    let message = why.to_owned();
+    state.apply_reply(req_id, ServerMessage::Error { message }, writer);
+}
+
+fn send_line(state: &mut AttachState, writer: &mut LocalStream, text: &str) {
+    state.input_buf.set_text(text);
+    press(state, writer, KeyCode::Enter);
+    assert!(state.input_buf.is_empty(), "{text}");
+}
+
+#[test]
+fn a_refused_text_comes_back_as_it_was_typed_and_no_other_one() {
+    let not_sent = format!("{} x", private_chat::NOT_SENT);
+    let run = run_with("r1", "Fix it", RunStatus::Completed);
+    let (mut state, mut writer, mut reader) = window(vec![run]);
+    for typed in [
+        "/spawn --role scout look around",
+        "/pack build it",
+        "/advise is this right?",
+        "/compare claude,opencode try it",
+        "/new something else",
+        "and a message",
+    ] {
+        send_line(&mut state, &mut writer, typed);
+        let id = id_of_last_text(&mut reader);
+        refuse(&mut state, &mut writer, Some(&id), &not_sent);
+        assert_eq!(state.input_buf.as_str(), typed);
+        // The daemon says it once more, for the other agent of a comparison.
+        refuse(&mut state, &mut writer, Some(&id), &not_sent);
+        assert_eq!(state.input_buf.as_str(), typed);
+        state.input_buf.clear();
+    }
+    let said = state.buffers.get("r1").into_iter().flatten();
+    assert_eq!(
+        said.filter(|it| matches!(it, ChatEntry::User(_))).count(),
+        0
+    );
+}
+
+#[test]
+fn a_refusal_of_something_else_brings_no_text_back() {
+    let not_sent = format!("{} x", private_chat::NOT_SENT);
+    let run = run_with("r1", "Fix it", RunStatus::Completed);
+    let (mut state, mut writer, mut reader) = window(vec![run]);
+    send_line(&mut state, &mut writer, "/new first");
+    let first = id_of_last_text(&mut reader);
+    send_line(&mut state, &mut writer, "/spawn second");
+    let second = id_of_last_text(&mut reader);
+    // A name, a goal and a retry have no text to give back.
+    refuse(&mut state, &mut writer, None, &not_sent);
+    assert!(state.input_buf.is_empty());
+
+    let run_id = "new".to_owned();
+    state.apply_reply(Some(&first), ServerMessage::Started { run_id }, &mut writer);
+    execute_input_action(InputAction::RetryRun, &mut state, &mut writer);
+    refuse(&mut state, &mut writer, None, &not_sent);
+    assert!(state.input_buf.is_empty(), "the first one has started");
+
+    // The box has the next draft by now.
+    state.input_buf.set_text("draft");
+    refuse(&mut state, &mut writer, Some(&second), &not_sent);
+    assert_eq!(state.input_buf.as_str(), "draft\n/spawn second");
 }
 
 #[test]
