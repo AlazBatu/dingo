@@ -7654,6 +7654,166 @@ def test_private_words_stay_off_the_disk():
     assert not problems, problems
 
 
+def test_private_names_stay_in_the_page():
+    """The names of a private session reach neither the title of the tab nor an address, and what masking missed is said."""
+    saved, problems = [dict(r) for r in runs], []
+    files, kept = list(run_files), dict(open_files)
+    out = "https://example.test/?q=Mira"
+    link = f"[the record]({out})"
+    run_files.append(dict(path="/work/dingo/mira.html", shown="mira.html", made=False, modified_ms=NOW, size=9, kind="html"))
+    open_files["notes.md"] = dict(kind="markdown", text=f"See {link}", editable=True)
+    open_files["mira.html"] = dict(kind="html", editable=True, text=f"""<!doctype html><base href="https://example.test/Mira/"><h1 id="top">Still</h1>
+        <a href="{out}">Out</a><a href="page">Beside</a><a href="#top">Up</a><map><area href="{out}"></map>
+        <svg><a xlink:href="{out}"><set attributeName="href" to="{out}"/><text>Drawn</text></a></svg><script>1</script>""")
+    log = [dict(seq=1, role="alpha", created_at_ms=NOW, event=dict(type="thinking", text=f"First {link}")),
+           dict(seq=2, role="alpha", created_at_ms=NOW, event=dict(type="text_delta", text=f"Read {link} and [{out}]({out})"))]
+    with sync_playwright() as p:
+        browser = launch(p)
+
+        def chat(private, width=1360):
+            runs[:] = [dict(r) for r in saved]
+            runs[1].update(status="completed", name="Mira Example", prompt=f"Ask Mira Example, {link}")
+            if private:
+                runs[1].update(private=True, names_hidden=None)
+            page = browser.new_page(viewport={"width": width, "height": 860}, reduced_motion="reduce")
+            page.set_default_timeout(4000)
+            keep_errors(page, problems)
+            page.held = []
+
+            def handler(route):
+                path = route.request.url.split("?")[0]
+                if route.request.method == "POST" and path.endswith(("/follow", "/api/runs")):
+                    return page.held.append(route)
+                if path.endswith("/zephyr/events"):
+                    after = int(route.request.url.split("after=")[1].split("&")[0]) if "after=" in route.request.url else -1
+                    return route.fulfill(json=dict(events=[e for e in log if e["seq"] > after], truncated=False))
+                respond(route)
+
+            page.route("**/*", handler)
+            # Every title that the tab ever has, also one that is gone before anybody can look.
+            page.add_init_script("""window.titles = [];
+                const title = Object.getOwnPropertyDescriptor(Document.prototype, 'title');
+                Object.defineProperty(Document.prototype, 'title', { configurable: true, get: title.get,
+                    set(text) { window.titles.push(text); title.set.call(this, text); } });""")
+            page.goto(PRIVATE_LINK)
+            expect(page.locator("#run-files button")).to_have_count(2)
+            return page
+
+        def send(page, text):
+            page.fill("#main-input", text)
+            page.press("#main-input", "Enter")
+            page.wait_for_timeout(150)
+
+        def titles(page):
+            return page.evaluate("[...new Set(titles.splice(0).concat(document.title))]")
+
+        def done(page):
+            for route in page.held:
+                route.abort()
+            page.close()
+
+        for private in (True, False):
+            page = chat(private)
+            own = "Dingo" if private else "Mira Example · Dingo"
+            expect(page).to_have_title(own)
+            assert set(titles(page)) <= {"Dingo", own}
+            # To another session and back: each has its own title from the first moment.
+            page.click('.run-row[data-run-id="orion"]')
+            assert titles(page) == ["Orion · Dingo"]
+            page.click('.run-row[data-run-id="zephyr"]')
+            assert titles(page) == [own]
+            runs[1].update(name="Mira Second", updated_at_ms=NOW)
+            refresh(page)
+            page.wait_for_timeout(250)
+            assert titles(page) == ["Dingo" if private else "Mira Second · Dingo"]
+
+            # The address stays readable, but only an ordinary session lets somebody press it.
+            pressed = page.locator('a[href*="example.test"]')
+            chat_ = page.locator("#timeline")
+            chat_.get_by_role("button", name="Thought").click()
+            expect(chat_.locator(".think")).to_contain_text("First the record")
+            expect(chat_.locator(".msg-user")).to_contain_text("the record")
+            expect(chat_.locator(".msg-assistant")).to_contain_text("the record")
+            expect(pressed).to_have_count(0 if private else 4)
+            if private:
+                expect(chat_.locator(".msg-assistant")).to_contain_text(f"Read the record ({out}) and {out}")
+                expect(chat_.locator(".msg-user")).to_contain_text(f"the record ({out})")
+            page.click("#toggle-right-btn")
+            page.click("#panel-tab-files")
+            view = page.locator("#files-view")
+            view.locator(".file-row", has_text="notes.md").click()
+            expect(view.locator(".file-page")).to_contain_text("See the record")
+            expect(view.locator("a[href]")).to_have_count(0 if private else 1)
+            view.get_by_label("All files").click()
+
+            # A page of a private session draws itself, and says why it does nothing more.
+            view.locator(".file-row", has_text="mira.html").click()
+            inside = view.frame_locator("iframe")
+            expect(inside.locator("h1")).to_have_text("Still")
+            expect(inside.get_by_text("Drawn")).to_have_count(1)
+            going = inside.locator("a, area").evaluate_all(
+                "all => all.flatMap(n => [n.getAttribute('href'), n.getAttribute('xlink:href')]).filter(Boolean)")
+            assert going == (["#top"] if private else [out, "page", "#top", out, out]), going
+            expect(inside.locator("base, set")).to_have_count(0 if private else 2)
+            expect(view.get_by_role("button", name="Open in browser")).to_have_count(0 if private else 1)
+            expect(view.get_by_role("button", name="Run page")).to_have_count(0 if private else 1)
+            expect(view.locator(".page-bar span")).to_contain_text(
+                "This session is private, so its pages do not run here" if private else "Scripts are off")
+            expect(view.get_by_role("button", name="Edit")).to_be_visible()
+            done(page)
+
+        # A session that turns out to be private loses its title and its addresses at once.
+        page = chat(False)
+        expect(page).to_have_title("Mira Example · Dingo")
+        expect(page.locator("#timeline a[href]").first).to_be_visible()
+        runs[1]["private"] = True
+        refresh(page)
+        expect(page).to_have_title("Dingo")
+        expect(page.locator("#timeline a[href]")).to_have_count(0)
+        done(page)
+
+        # Nobody knows of a new session whether it is private until Dingo has named it.
+        for private in (True, False):
+            page = chat(False)
+            page.click("#new-session-btn")
+            expect(page).to_have_title("Dingo")
+            titles(page)
+            send(page, f"Start with Mira, {link}")
+            assert titles(page) == ["Dingo"]
+            expect(page.locator('#timeline a[href]')).to_have_count(0)
+            page.held.pop().fulfill(json=dict(ok=True, run_id="fresh", left=None))
+            page.wait_for_timeout(300)
+            assert titles(page) == ["Dingo"]
+            runs.insert(0, dict(session("Fresh", f"Start with Mira, {link}", "running"), private=private))
+            refresh(page)
+            expect(page).to_have_title("Dingo" if private else "Fresh · Dingo")
+            assert not any("Mira" in title for title in titles(page))
+            expect(page.locator('#timeline a[href*="example.test"]')).to_have_count(0 if private else 1)
+            done(page)
+
+        # What masking may have missed is said once, with the number, and not when there is nothing.
+        for left, says in ((None, None), (0, None), (1, "at 1 place."), (3, "at 3 places.")):
+            page = chat(True)
+            send(page, "Ask Mira")
+            page.held.pop().fulfill(json=dict(ok=True, run_id="zephyr", left=left))
+            page.wait_for_timeout(300)
+            warning = page.locator(".toast", has_text="Your text may still show a name")
+            expect(warning).to_have_count(1 if says else 0)
+            if says:
+                expect(warning).to_have_text(f"Your text may still show a name {says}")
+                expect(warning).to_have_attribute("role", "status")
+                page.wait_for_timeout(3600)
+                expect(warning).to_be_visible()
+            done(page)
+        browser.close()
+    runs[:] = saved
+    run_files[:] = files
+    open_files.clear()
+    open_files.update(kept)
+    forget_requests()
+    assert not problems, problems
+
+
 def main(words):
     """Runs the tests in the named engines, or in both, one after the other."""
     global engine
