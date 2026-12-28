@@ -5607,10 +5607,16 @@
         /* WebKit connects to the address of a `preconnect`, whatever the policy says. */
         var links = mayKeep(file.runId);
         (function strip(root) {
-          if (!links) root.querySelectorAll('base, a, area, [attributeName$="href"]').forEach(function (n) {
-            if (n.localName !== 'a' && n.localName !== 'area') return n.remove();
-            ['href', 'xlink:href'].forEach(function (name) { if (!/^#/.test(n.getAttribute(name) || '')) n.removeAttribute(name); });
-          });
+          if (!links) {
+            root.querySelectorAll('base, [attributeName$="href" i]').forEach(function (n) { n.remove(); });
+            /* WebKit follows links on MathML elements too. Keep only jumps inside the page. */
+            root.querySelectorAll('*').forEach(function (n) {
+              ['href', 'xlink:href'].forEach(function (name) {
+                var address = n.getAttribute(name);
+                if (address !== null && !address.startsWith('#')) n.removeAttribute(name);
+              });
+            });
+          }
           root.querySelectorAll('link, iframe, frame, object, embed').forEach(function (n) { n.remove(); });
           root.querySelectorAll('template').forEach(function (n) { strip(n.content); });
         })(page);
