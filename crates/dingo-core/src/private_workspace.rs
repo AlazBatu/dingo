@@ -1,0 +1,502 @@
+//! Private sessions: the agent works on a masked copy of a folder, and its results come back with
+//! the real names.
+//!
+//! Below Dingo's data folder there are two places:
+//!
+//! - `private/<session>/work` is the masked copy, where the agent works.
+//! - `private-vault/` has everything with real names in it: `folders/` a vault and the answers of the
+//!   user for each real folder, `sessions/` a record of each session, and `staging/` what is only
+//!   there during a call. Only the user can read it, and it is closed for every private session.
+//!
+//! # The order of the calls
+//!
+//! 1. [`PrivateWorkspaces::prepare`] makes the copy and says what the user has to answer.
+//! 2. [`confirm_headers`](PrivateWorkspaces::confirm_headers),
+//!    [`answer_columns`](PrivateWorkspaces::answer_columns),
+//!    [`leave_hidden`](PrivateWorkspaces::leave_hidden) and
+//!    [`answer_names`](PrivateWorkspaces::answer_names) keep the answers, best in this order. Prepare
+//!    again after each, until [`Prepared::ready`].
+//! 3. [`PrivateWorkspaces::locked`] before everything that starts in a folder. An error means that
+//!    nothing may start. The folders go to
+//!    [`PrivateFolders::close`](crate::sandbox::PrivateFolders::close).
+//! 4. [`PrivateWorkspaces::results`] after each turn, when the agent has stopped.
+//! 5. [`PrivateWorkspaces::delete`] with the session.
+//!
+//! # Real names
+//!
+//! [`Prepared`], [`Results`] and [`Lock`] have real names in them. They are for the eyes of the
+//! user: do not log them, and do not give them to an agent. Their `Debug` output and every [`Error`]
+//! have none.
+
+mod files;
+mod questions;
+mod record;
+mod results;
+#[cfg(test)]
+mod tests;
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::fs;
+use std::io::{self, ErrorKind};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use dingo_mask::columns::{Column, Columns, Table};
+use dingo_mask::names::List;
+use dingo_mask::{Existing, Vault};
+
+pub use dingo_mask::{columns, names, KeySource, Report};
+pub use record::Stage;
+pub use results::Results;
+
+use crate::config::{resolve_data_dir, user_home_dir};
+use crate::sandbox::PrivateFolders;
+use files::{private_folder, Hashes};
+use questions::Questions;
+use record::Record;
+
+const COPIES: &str = "private";
+const SECRETS: &str = "private-vault";
+/// The folder for the results, inside the real folder.
+pub const RESULTS: &str = "Dingo sonuçları";
+
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+/// Why something was not done. No text here has a name of the user in it.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("Private sessions only work on macOS for now: Dingo cannot close a folder for reading on this system.")]
+    NotMac,
+    #[error("The folder does not exist.")]
+    NoFolder,
+    #[error("This is your home folder, or your home folder is inside it. Choose a folder with only the files for this work.")]
+    HoldsHome,
+    #[error("This folder holds Dingo's own data or lies in it. Choose another one.")]
+    HoldsDingo,
+    #[error("Dingo cannot close this folder for the agent. A file in it has a second name outside (a hard link), a part of it cannot be read, or its Git repository holds Dingo's own data too. Copy the files to a new folder and use that one.")]
+    CannotClose,
+    #[error("The key file lies in the folder with the vault or in a folder that is masked. Keep it elsewhere.")]
+    KeyPlace,
+    #[error("This is no name of a session.")]
+    BadSession,
+    #[error("This session belongs to another folder. Start a new session for this one.")]
+    OtherFolder,
+    #[error("Dingo is still working on the files of this session.")]
+    Busy,
+    #[error("This folder belongs to a private session, but Dingo has no record of it. Nothing may start here.")]
+    NoRecord,
+    #[error("The record of this private session is damaged. Nothing may start here.")]
+    Damaged,
+    #[error("This folder has the real names of private sessions. Nothing may start here.")]
+    Secret,
+    #[error("This path leads to another place than it says. Nothing may start here.")]
+    Unclear,
+    #[error("The private session is not ready: its copy is not finished, or questions are open.")]
+    NotReady,
+    #[error("The real folder of this private session was moved, replaced or deleted. Put it back, or start a new session.")]
+    Moved,
+    #[error("The masked copy of this session is gone.")]
+    NoCopy,
+    #[error("A finished copy could not be searched for names, so it was deleted.")]
+    Unread,
+    #[error("The answer is about a table that is not there.")]
+    NoTable,
+    #[error("Something else is in the place of a folder that Dingo needs.")]
+    Place,
+    #[error("Masking failed: {0}")]
+    Mask(#[from] dingo_mask::Error),
+    #[error("Dingo could not read or write a file: {0}")]
+    Io(#[from] io::Error),
+}
+
+/// The private sessions of one data folder.
+#[derive(Debug, Clone)]
+pub struct PrivateWorkspaces {
+    data: PathBuf,
+    keys: KeySource,
+}
+
+/// Whether a folder belongs to a private session.
+#[derive(Clone, PartialEq, Eq)]
+#[must_use]
+pub enum Lock {
+    NotPrivate,
+    /// An agent may only start here while `closed` is closed.
+    Private {
+        session: String,
+        closed: Vec<PathBuf>,
+    },
+}
+
+impl fmt::Debug for Lock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotPrivate => f.write_str("NotPrivate"),
+            Self::Private { session, .. } => f
+                .debug_struct("Private")
+                .field("session", session)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
+/// A new copy, and what the user has to know and to answer.
+#[derive(Clone)]
+pub struct Prepared {
+    /// The masked copy. While tables have open questions it is a trial with pseudonyms of its own.
+    pub work: PathBuf,
+    /// Whether nothing is open, so that an agent may start.
+    pub ready: bool,
+    /// What the copy still has that can be a name. `open` has the unanswered ones.
+    pub names: List,
+    /// What was copied and what was not, and why.
+    pub report: std::sync::Arc<Report>,
+    questions: Questions,
+    vault: String,
+}
+
+impl Prepared {
+    /// Every table and column of the real folder, with examples.
+    pub fn columns(&self) -> &Columns {
+        &self.questions.columns
+    }
+
+    /// Tables whose header row the user has to confirm first.
+    pub fn unconfirmed_tables(&self) -> impl Iterator<Item = &Table> {
+        self.questions.unconfirmed()
+    }
+
+    /// The columns that the user has not answered yet.
+    pub fn open_columns(&self) -> impl Iterator<Item = &Column> {
+        self.questions.open_columns()
+    }
+}
+
+impl fmt::Debug for Prepared {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Prepared")
+            .field("ready", &self.ready)
+            .field("written", &self.report.written)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PrivateWorkspaces {
+    /// Keeps the keys of the vaults in the key store of the system.
+    pub fn new(data_dir: &Path) -> Self {
+        Self::with_keys(data_dir, KeySource::System)
+    }
+
+    /// The same with another place for the key, for tests. A key file may not lie near the vaults.
+    pub fn with_keys(data_dir: &Path, keys: KeySource) -> Self {
+        Self {
+            data: data_dir.to_owned(),
+            keys,
+        }
+    }
+
+    /// Makes the masked copy of `folder` for `session`, from the start each time: an older copy of
+    /// the session goes, with everything an agent did in it. Without an `Ok` there is no copy that
+    /// [`locked`](Self::locked) lets an agent use.
+    pub fn prepare(&self, session: &str, folder: &Path) -> Result<Prepared> {
+        if !cfg!(target_os = "macos") {
+            return Err(Error::NotMac);
+        }
+        let folder = self.check_folder(folder)?;
+        let path = self.record_path(session)?;
+        let _busy = Busy::with(&path)?;
+        self.check_key(&folder)?;
+        let old = Record::find(&path, session)?;
+        let is_new = old.is_none();
+        if old.is_some_and(|old| old.folder != folder) {
+            return Err(Error::OtherFolder);
+        }
+        for place in ["", "folders", "sessions", "staging"] {
+            private_folder(&self.data.join(SECRETS).join(place))?;
+        }
+        private_folder(&self.data.join(COPIES))?;
+
+        // From here on the session is locked, until the copy is finished.
+        let mut record = Record::new(session, &folder)?;
+        record.save(&path)?;
+        step();
+        self.clear(session)?;
+        let made = self.make_copy(session, &mut record).and_then(|made| {
+            files::remove(&self.staging(session))?;
+            step();
+            record.save(&path)?;
+            Ok(made)
+        });
+        // When this fails too, the record still says that the copy is not finished.
+        if made.is_err() && self.clear(session).is_ok() && is_new {
+            let _ = files::remove(&path);
+        }
+        made
+    }
+
+    fn make_copy(&self, session: &str, record: &mut Record) -> Result<Prepared> {
+        let work = self.work(session);
+        private_folder(&self.data.join(COPIES).join(session))?;
+        private_folder(&work)?;
+        self.check_closing(&record.folder, &work)?;
+
+        let source = self.staging(session).join("source");
+        private_folder(&self.staging(session))?;
+        snapshot(&record.folder, &source)?;
+        step();
+        let mut own_vault = self.open_vault(&record.vault)?;
+        let mut trial_vault;
+        let mut vault = &mut own_vault;
+        step();
+        let rules = self.rules(&record.vault)?;
+        let questions = self.questions(&source, &rules, &record.vault)?;
+        record.rules = rules.to_toml()?;
+        record.originals = originals(&source, &questions)?;
+
+        // The first label of a value stays, so the vault must not learn a person as something
+        // unknown before the user has said what the column holds. A trial copy has its own vault.
+        if !questions.are_answered() {
+            let trial = self.staging(session).join("vault");
+            files::copy(&self.vault_folder(&record.vault).join("vault"), &trial)?;
+            trial_vault = Vault::open_to_write(&trial, &self.keys)?;
+            vault = &mut trial_vault;
+        }
+        let report = dingo_mask::mask(&source, &work, &rules, vault, Existing::Refuse)?;
+        step();
+        let names = names::list(&work, &rules, vault)?;
+        if !names.unread.is_empty() {
+            return Err(Error::Unread);
+        }
+        for file in files::walk(&work, None)? {
+            record.copy.insert(file.name, files::hash(&file.path)?);
+        }
+        let ready = questions.is_ready(&names);
+        record.stage = if ready { Stage::Ready } else { Stage::Asking };
+        Ok(Prepared {
+            work,
+            ready,
+            names,
+            report: report.into(),
+            questions,
+            vault: record.vault.clone(),
+        })
+    }
+
+    /// Whether `work_dir` belongs to a private session, and what has to be closed there. Everything
+    /// that is not sure is an error, and then nothing may start: a private session never runs open.
+    pub fn locked(&self, work_dir: &Path) -> Result<Lock> {
+        let secret = self.below(SECRETS, work_dir)?;
+        if secret.written.is_some() || secret.real.is_some() {
+            return Err(Error::Secret);
+        }
+        let below = self.below(COPIES, work_dir)?;
+        let Some(real) = &below.real else {
+            let is_apart = below.written.is_none();
+            return is_apart.then_some(Lock::NotPrivate).ok_or(Error::Unclear);
+        };
+        // Only where the path really leads says which session it is. Through `..` or a link it can
+        // name another one, and then whoever uses it may mean that one.
+        let session = real.components().next();
+        if below
+            .written
+            .is_some_and(|written| written.components().next() != session)
+        {
+            return Err(Error::Unclear);
+        }
+        let session = session.ok_or(Error::NoRecord)?;
+        let session = session.as_os_str().to_str().ok_or(Error::NoRecord)?;
+        let record = Record::read(&self.record_path(session)?, session)?;
+        record.check_usable()?;
+        Ok(Lock::Private {
+            session: session.to_owned(),
+            closed: vec![record.folder, self.data.join(SECRETS)],
+        })
+    }
+
+    /// How far `session` is, or nothing when it is no private session.
+    pub fn stage(&self, session: &str) -> Result<Option<Stage>> {
+        let record = Record::find(&self.record_path(session)?, session)?;
+        Ok(record.map(|record| record.stage))
+    }
+
+    /// Deletes the copy and the record of `session`. The results, the vault and the answers stay.
+    /// After an error or a crash the session is locked, and this can be called again.
+    pub fn delete(&self, session: &str) -> Result<()> {
+        let path = self.record_path(session)?;
+        let _busy = Busy::with(&path)?;
+        // First, so that nothing starts in the rest of a copy.
+        files::remove(&path)?;
+        step();
+        self.clear(session)
+    }
+
+    /// Deletes the copy and what a call was working on.
+    fn clear(&self, session: &str) -> Result<()> {
+        for place in [COPIES, SECRETS] {
+            let place = self.data.join(place);
+            if files::is_there(&place) && !files::is_folder(&place) {
+                return Err(Error::Place);
+            }
+        }
+        files::remove(&self.staging(session))?;
+        step();
+        Ok(files::remove(&self.data.join(COPIES).join(session))?)
+    }
+
+    /// The real path of `folder`, when a private session can work with it.
+    fn check_folder(&self, folder: &Path) -> Result<PathBuf> {
+        let real = fs::canonicalize(folder).ok().filter(|real| real.is_dir());
+        let real = real.ok_or(Error::NoFolder)?;
+        let home = user_home_dir().map(|home| files::resolve(&home));
+        if let Some(home) = home.transpose()? {
+            if files::inside(&home, &real).is_some() {
+                return Err(Error::HoldsHome);
+            }
+        }
+        // Another profile has its data beside this one.
+        for data in [Some(self.data.clone()), resolve_data_dir().ok()] {
+            let Some(data) = data else { continue };
+            let data = files::resolve(&data)?;
+            let is_apart =
+                files::inside(&data, &real).is_none() && files::inside(&real, &data).is_none();
+            if !is_apart {
+                return Err(Error::HoldsDingo);
+            }
+        }
+        Ok(real)
+    }
+
+    fn check_key(&self, folder: &Path) -> Result<()> {
+        let KeySource::File(key) = &self.keys else {
+            return Ok(());
+        };
+        let key = files::resolve(key)?;
+        let data = files::resolve(&self.data)?;
+        for place in [folder, &data.join(SECRETS), &data.join(COPIES)] {
+            if files::inside(&key, place).is_some() {
+                return Err(Error::KeyPlace);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the folder can be closed for a session in `work`. Better now than after the
+    /// questions. The reason would have the name of a file in it.
+    fn check_closing(&self, folder: &Path, work: &Path) -> Result<()> {
+        let closed = PrivateFolders::close(&[folder.to_owned(), self.data.join(SECRETS)]);
+        let checked = closed.and_then(|closed| closed.check_session(&[work]));
+        checked.map_err(|_| Error::CannotClose)
+    }
+
+    /// Where `path` lies below one of the two places.
+    fn below(&self, place: &str, path: &Path) -> Result<Below> {
+        let place = self.data.join(place);
+        let written = std::path::absolute(path)?;
+        let written = written.strip_prefix(std::path::absolute(&place)?);
+        Ok(Below {
+            written: written.ok().map(Path::to_owned),
+            real: files::inside(&files::resolve(path)?, &files::resolve(&place)?),
+        })
+    }
+
+    fn work(&self, session: &str) -> PathBuf {
+        self.data.join(COPIES).join(session).join("work")
+    }
+
+    fn staging(&self, session: &str) -> PathBuf {
+        self.data.join(SECRETS).join("staging").join(session)
+    }
+
+    /// The name of a session becomes a part of paths, so every call goes through here.
+    fn record_path(&self, session: &str) -> Result<PathBuf> {
+        let fits = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_');
+        if session.is_empty() || session.len() > 64 || !session.bytes().all(fits) {
+            return Err(Error::BadSession);
+        }
+        let sessions = self.data.join(SECRETS).join("sessions");
+        Ok(sessions.join(format!("{session}.json")))
+    }
+
+    fn vault_folder(&self, vault: &str) -> PathBuf {
+        self.data.join(SECRETS).join("folders").join(vault)
+    }
+
+    /// Opens the vault of a folder, or makes it. While it is open no other session on the folder
+    /// changes the vault, the rules, the settings or the results.
+    fn open_vault(&self, vault: &str) -> Result<Vault> {
+        let folder = self.vault_folder(vault);
+        private_folder(&folder)?;
+        let path = folder.join("vault");
+        if !files::is_there(&path) {
+            match Vault::create(&path, &self.keys) {
+                Err(dingo_mask::Error::VaultExists) => {}
+                made => return Ok(made?),
+            }
+        }
+        Ok(Vault::open_to_write(&path, &self.keys)?)
+    }
+}
+
+/// The path inside of a place, or nothing where it lies elsewhere.
+struct Below {
+    /// As it is written, with every `..` and link in it.
+    written: Option<PathBuf>,
+    /// Where it leads.
+    real: Option<PathBuf>,
+}
+
+/// Copies the real folder without the results of earlier sessions, which `dingo-mask` cannot leave
+/// out. So the fingerprint is also surely of what is masked. What is no readable file gets a
+/// stand-in, so that the report names it.
+fn snapshot(folder: &Path, to: &Path) -> Result<()> {
+    fs::create_dir_all(to)?;
+    for entry in files::walk(folder, Some(&folder.join(RESULTS)))? {
+        let to = to.join(&entry.name);
+        let copied = entry.is_file.then(|| files::copy(&entry.path, &to));
+        match copied {
+            Some(Ok(())) => {}
+            Some(Err(err)) if err.kind() != ErrorKind::PermissionDenied => return Err(err.into()),
+            _ => files::stand_in(&to)?,
+        }
+    }
+    Ok(())
+}
+
+/// The fingerprint of the files that masking takes.
+fn originals(source: &Path, questions: &Questions) -> Result<Hashes> {
+    let not_taken = questions.not_taken();
+    let mut hashes = Hashes::new();
+    for entry in files::walk(source, None)? {
+        if entry.is_file && !not_taken.contains(&entry.name) {
+            hashes.insert(entry.name, files::hash(&entry.path)?);
+        }
+    }
+    Ok(hashes)
+}
+
+/// Keeps a second call of this process away from a session while one works on its files.
+struct Busy(PathBuf);
+
+static BUSY: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+impl Busy {
+    fn with(record: &Path) -> Result<Self> {
+        let mut busy = BUSY.lock().unwrap_or_else(|err| err.into_inner());
+        let is_free = busy.insert(record.to_owned());
+        is_free.then(|| Self(record.to_owned())).ok_or(Error::Busy)
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        let mut busy = BUSY.lock().unwrap_or_else(|err| err.into_inner());
+        busy.remove(&self.0);
+    }
+}
+
+/// A place where a test stops the work, as a crash would.
+fn step() {
+    #[cfg(test)]
+    tests::step();
+}
