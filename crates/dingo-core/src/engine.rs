@@ -30,6 +30,7 @@ use crate::conflicts::WriteConflictRegistry;
 use crate::hooks::{load_for_run, run_hooks_in_worktree, HookEvent, HooksConfig};
 use crate::mcp::{discover_runnable_mcp_servers_with, format_mcp_catalog};
 use crate::permissions::{ApprovalCallback, ApprovalRequest, EffectClass, PermissionPolicy};
+use crate::private_chat::UserText;
 use crate::private_run::{check_switch, Place, Start};
 use crate::process::{run_command_capture, RunCommandOptions};
 use crate::quota::{collect_quota_snapshot, is_provider_exhausted, QuotaSnapshot};
@@ -402,7 +403,7 @@ pub struct RunOptions {
     pub data_dir: PathBuf,
     pub parent_run_id: Option<String>,
     pub role_name: String,
-    pub prompt: String,
+    pub prompt: UserText,
     pub provider: ProviderId,
     pub watchdog: Option<ProviderId>,
     pub merge_policy: MergePolicy,
@@ -437,7 +438,7 @@ impl std::fmt::Debug for RunOptions {
 #[derive(Clone)]
 pub struct ContinueOptions {
     pub data_dir: PathBuf,
-    pub follow_up_prompt: String,
+    pub follow_up_prompt: UserText,
     pub watchdog: Option<ProviderId>,
     pub max_retries: u32,
     pub max_tool_calls: u32,
@@ -3764,6 +3765,8 @@ pub fn create_queued_run(
     options: &RunOptions,
     routing: Option<crate::config::RoleModelConfig>,
 ) -> Result<RunRecord, EngineError> {
+    let (data_dir, folder) = (&options.data_dir, &options.project_root);
+    let prompt = options.prompt.accept(data_dir, folder)?;
     let run_id = Uuid::new_v4().to_string();
     let read_only = is_read_only_role(&options.role_name)
         || options.permission_policy.mode == crate::permissions::PermissionMode::ReadOnly;
@@ -3780,7 +3783,7 @@ pub fn create_queued_run(
         parent_run_id: options.parent_run_id.clone(),
         role_name: options.role_name.clone(),
         project_root: options.project_root.clone(),
-        prompt: options.prompt.clone(),
+        prompt: prompt.into_text(),
         provider: options.provider,
         watchdog: if is_direct_mode {
             None
@@ -4022,7 +4025,7 @@ fn execute_queued_run_in(
         } else {
             options.watchdog
         },
-        prompt: options.prompt.clone(),
+        prompt: initial.prompt.clone(),
         name: Some(run_name),
         exec_dir: Some(exec_dir.clone()),
         worktree_path: worktree_handle.as_ref().map(|h| h.worktree_path.clone()),
@@ -4050,7 +4053,7 @@ fn execute_queued_run_in(
         let missing = changes_not_in(&handle.worktree_path, &folder);
         notes.extend(missing.map(|missing| missing.for_the_subagent()));
     }
-    notes.push(options.prompt.clone());
+    notes.push(initial.prompt.clone());
     let first_message = notes.join("\n\n");
 
     let no_repo = missing_worktree(
@@ -4141,7 +4144,7 @@ fn execute_queued_run_in(
         ctx.warn_about_missing_worktree(reason, watchdog_adapter.is_some());
     }
     ctx.warn_about_skipped_files(&options.role_name);
-    ctx.warn_about_pictures(&options.prompt);
+    ctx.warn_about_pictures(&initial.prompt);
     for trouble in &setup_trouble {
         ctx.emit_system_notice(warning(trouble));
     }
@@ -4157,9 +4160,9 @@ fn execute_queued_run_in(
         &LoopParams {
             initial_status: RunStatus::Queued,
             primary_role: &options.role_name,
-            raw_task_prompt: &options.prompt,
+            raw_task_prompt: &initial.prompt,
             turn_body: &first_message,
-            said: (notes.len() == 1).then_some(&options.prompt),
+            said: (notes.len() == 1).then_some(&initial.prompt),
             run_started_ms: created_at_ms,
             exec_dir: &exec_dir,
             worktree_handle: worktree_handle.as_ref(),
@@ -4271,7 +4274,7 @@ fn finalize_run(
             ctx.turn_end = TurnEnd {
                 recorder: TurnRecorder::start(ctx.store, &dir, ctx.run_id, None, writes),
                 hook_dir: Some(dir),
-                merges: false,
+                ..TurnEnd::default()
             };
             ctx.close_turn(outcome.status);
         }
@@ -4528,7 +4531,7 @@ pub fn continue_run(
             to: e.to,
         })?;
     // Only a message of the user lets a stopped run go on. It can be stopped while it starts.
-    if run.status == RunStatus::Cancelled && options.follow_up_prompt.trim().is_empty() {
+    if run.status == RunStatus::Cancelled && options.follow_up_prompt.is_blank() {
         return Err(EngineError::InvalidTransition {
             from: run.status,
             to: RunStatus::Running,
@@ -4542,6 +4545,9 @@ pub fn continue_run(
         parent: run.parent_run_id.as_deref(),
         trigger: run.trigger.as_deref(),
     })?;
+    // Before anything is stored.
+    let follow_up = (options.follow_up_prompt).accept(&options.data_dir, &run.project_root)?;
+    let is_follow_up = !options.follow_up_prompt.is_blank();
     store.note_turn(&run.id, options.approval_handler.is_some())?;
 
     let mut policy = options.permission_policy.clone();
@@ -4627,7 +4633,7 @@ pub fn continue_run(
     let previous_exec_dir = store.last_exec_dir(&run.id)?;
     // The user has not asked for this turn, so it must not move to the user's own files. A lead can
     // still move from there to the worktree of its session.
-    if run.status == RunStatus::Waiting && options.follow_up_prompt.trim().is_empty() {
+    if run.status == RunStatus::Waiting && !is_follow_up {
         if let Some(previous) = previous_exec_dir.as_deref().filter(|previous| {
             !previous.is_dir()
                 || (same_exec_dir(&exec_dir, &run.project_root)
@@ -4671,7 +4677,7 @@ pub fn continue_run(
         None
     } else {
         // Notifications are not user turns. Missing checkpoints must not shift later turns.
-        let turn_seq = (!options.follow_up_prompt.trim().is_empty()).then(|| {
+        let turn_seq = is_follow_up.then(|| {
             existing_events.iter().filter(|e| user_message(e)).count() as u32
                 + u32::from(include_prompt && !run.prompt.is_empty())
                 + 1
@@ -4723,11 +4729,8 @@ pub fn continue_run(
         options.max_retries.saturating_add(1)
     };
     let mut seq = store.next_event_seq(run_id)?;
-    if !options.follow_up_prompt.trim().is_empty() {
-        let user_event = AgentEvent::TextDelta {
-            text: options.follow_up_prompt.clone(),
-        };
-        store.append_event(&run.id, seq, "user", &user_event)?;
+    if is_follow_up {
+        store.append_user_message(&run.id, seq, &follow_up)?;
         seq += 1;
     }
 
@@ -4751,7 +4754,7 @@ pub fn continue_run(
     }) {
         let _ = crate::inbox::expect_child_again(&options.data_dir, lead, &run.id);
     }
-    let mut user_follow_up = options.follow_up_prompt.clone();
+    let mut user_follow_up = follow_up.text().to_owned();
     for message in &late {
         let event = AgentEvent::TextDelta {
             text: message.body.clone(),
@@ -4798,7 +4801,7 @@ pub fn continue_run(
         effective_prompt
     };
     let started_prompt = if notice_text.is_empty() {
-        options.follow_up_prompt.clone()
+        follow_up.text().to_owned()
     } else if user_follow_up.trim().is_empty() {
         notice_text.clone()
     } else {
@@ -5402,7 +5405,7 @@ mod tests {
             data_dir: data_dir.0.clone(),
             parent_run_id: None,
             role_name: "hunter".to_owned(),
-            prompt: "Build feature".to_owned(),
+            prompt: "Build feature".into(),
             provider: ProviderId::OPENCODE,
             watchdog: Some(ProviderId::CLAUDE),
             merge_policy: MergePolicy::ManualApproval,
@@ -5494,7 +5497,7 @@ mod tests {
                 data_dir: data_dir.0.clone(),
                 parent_run_id: None,
                 role_name: "hunter".to_owned(),
-                prompt: "Make the report".to_owned(),
+                prompt: "Make the report".into(),
                 provider: ProviderId::OPENCODE,
                 watchdog: Some(ProviderId::OPENCODE),
                 merge_policy: MergePolicy::ManualApproval,
@@ -5539,7 +5542,7 @@ mod tests {
             data_dir: data_dir.0.clone(),
             parent_run_id: None,
             role_name: "hunter".to_owned(),
-            prompt: "Read the list".to_owned(),
+            prompt: "Read the list".into(),
             provider: ProviderId::OPENCODE,
             watchdog: None,
             merge_policy: MergePolicy::ManualApproval,
@@ -5566,7 +5569,7 @@ mod tests {
         );
         let go_on = ContinueOptions {
             data_dir: data_dir.0.clone(),
-            follow_up_prompt: "Go on".to_owned(),
+            follow_up_prompt: "Go on".into(),
             watchdog: None,
             max_retries: 0,
             max_tool_calls: 80,
@@ -5623,7 +5626,7 @@ mod tests {
             data_dir: data_dir.0.clone(),
             parent_run_id: None,
             role_name: "hunter".to_owned(),
-            prompt: "Fix bug".to_owned(),
+            prompt: "Fix bug".into(),
             provider: ProviderId::OPENCODE,
             watchdog: Some(ProviderId::CLAUDE),
             merge_policy: MergePolicy::ManualApproval,
@@ -5690,7 +5693,7 @@ mod tests {
             data_dir: data_dir.0.clone(),
             parent_run_id: None,
             role_name: "hunter".to_owned(),
-            prompt: "Create pass.flag".to_owned(),
+            prompt: "Create pass.flag".into(),
             provider: ProviderId::OPENCODE,
             watchdog: None,
             merge_policy: MergePolicy::ManualApproval,
@@ -5753,7 +5756,7 @@ mod tests {
             data_dir: data_dir.0.clone(),
             parent_run_id: None,
             role_name: "hunter".to_owned(),
-            prompt: "Add hello.txt".to_owned(),
+            prompt: "Add hello.txt".into(),
             provider: ProviderId::OPENCODE,
             watchdog: None,
             merge_policy: MergePolicy::AutoMerge,
@@ -5800,7 +5803,7 @@ mod tests {
             data_dir: data_dir.0.clone(),
             parent_run_id: None,
             role_name: "hunter".to_owned(),
-            prompt: "Add first.txt".to_owned(),
+            prompt: "Add first.txt".into(),
             provider: ProviderId::OPENCODE,
             watchdog: None,
             merge_policy: MergePolicy::AutoMerge,
@@ -5827,7 +5830,7 @@ mod tests {
                 None,
                 &ContinueOptions {
                     data_dir: data_dir.0.clone(),
-                    follow_up_prompt: "Go on".to_owned(),
+                    follow_up_prompt: "Go on".into(),
                     watchdog: None,
                     max_retries: 0,
                     max_tool_calls: 80,
@@ -5940,7 +5943,7 @@ mod tests {
             data_dir: data_dir.0.clone(),
             parent_run_id: None,
             role_name: "hunter".to_owned(),
-            prompt: "Add hello.txt".to_owned(),
+            prompt: "Add hello.txt".into(),
             provider: ProviderId::OPENCODE,
             watchdog: Some(ProviderId::CLAUDE),
             merge_policy: MergePolicy::AutoMerge,
@@ -5996,7 +5999,7 @@ mod tests {
             data_dir: data_dir.0.clone(),
             parent_run_id: None,
             role_name: "hunter".to_owned(),
-            prompt: "Do work".to_owned(),
+            prompt: "Do work".into(),
             provider: ProviderId::OPENCODE,
             watchdog: None,
             merge_policy: MergePolicy::ManualApproval,
@@ -6179,7 +6182,7 @@ mod tests {
                 data_dir: data_dir.0.clone(),
                 parent_run_id: None,
                 role_name: "hunter".to_owned(),
-                prompt: "Initial".to_owned(),
+                prompt: "Initial".into(),
                 provider: ProviderId::CLAUDE,
                 watchdog: None,
                 merge_policy: MergePolicy::ManualApproval,
@@ -6206,7 +6209,7 @@ mod tests {
             None,
             &ContinueOptions {
                 data_dir: data_dir.0.clone(),
-                follow_up_prompt: "Continue".to_owned(),
+                follow_up_prompt: "Continue".into(),
                 watchdog: None,
                 max_retries: 0,
                 max_tool_calls: 80,
@@ -6306,7 +6309,7 @@ mod tests {
                 data_dir: data_dir.0.clone(),
                 parent_run_id: None,
                 role_name: "hunter".to_owned(),
-                prompt: "Build the parser".to_owned(),
+                prompt: "Build the parser".into(),
                 provider: ProviderId::CODEX,
                 watchdog: None,
                 merge_policy: MergePolicy::AutoMerge,
@@ -6340,7 +6343,7 @@ mod tests {
             None,
             &ContinueOptions {
                 data_dir: data_dir.0.clone(),
-                follow_up_prompt: "Continue".to_owned(),
+                follow_up_prompt: "Continue".into(),
                 watchdog: None,
                 max_retries: 0,
                 max_tool_calls: 80,
@@ -6398,7 +6401,7 @@ mod tests {
             .unwrap();
         let options = ContinueOptions {
             data_dir: data_dir.0.clone(),
-            follow_up_prompt: "Continue".to_owned(),
+            follow_up_prompt: "Continue".into(),
             watchdog: None,
             max_retries: 0,
             max_tool_calls: 80,
@@ -6467,7 +6470,7 @@ mod tests {
                 data_dir: data_dir.0.clone(),
                 parent_run_id: None,
                 role_name: "alpha".to_owned(),
-                prompt: "Discuss architecture".to_owned(),
+                prompt: "Discuss architecture".into(),
                 provider: ProviderId::CLAUDE,
                 watchdog: Some(ProviderId::OPENCODE),
                 merge_policy: MergePolicy::AutoMerge,
@@ -6502,7 +6505,7 @@ mod tests {
                 data_dir: data_dir.0.clone(),
                 parent_run_id: Some(orch_run.id.clone()),
                 role_name: "hunter".to_owned(),
-                prompt: "Implement change".to_owned(),
+                prompt: "Implement change".into(),
                 provider: ProviderId::OPENCODE,
                 watchdog: None,
                 merge_policy: MergePolicy::ManualApproval,
@@ -6557,7 +6560,7 @@ mod tests {
                 data_dir: data_dir.0.clone(),
                 parent_run_id: Some(orch_run.id.clone()),
                 role_name: "hunter".to_owned(),
-                prompt: "Verify shared file".to_owned(),
+                prompt: "Verify shared file".into(),
                 provider: ProviderId::OPENCODE,
                 watchdog: None,
                 merge_policy: MergePolicy::ManualApproval,
@@ -6594,7 +6597,7 @@ mod tests {
                 data_dir: data_dir.0.clone(),
                 parent_run_id: Some(orch_run.id.clone()),
                 role_name: "hunter".to_owned(),
-                prompt: "Experimental isolated branch".to_owned(),
+                prompt: "Experimental isolated branch".into(),
                 provider: ProviderId::OPENCODE,
                 watchdog: None,
                 merge_policy: MergePolicy::ManualApproval,
@@ -6668,7 +6671,7 @@ mod tests {
                 data_dir: data_dir.0.clone(),
                 parent_run_id: None,
                 role_name: "alpha".to_owned(),
-                prompt: "Plan the work".to_owned(),
+                prompt: "Plan the work".into(),
                 provider: ProviderId::CLAUDE,
                 watchdog: None,
                 merge_policy: MergePolicy::ManualApproval,
@@ -6702,7 +6705,7 @@ mod tests {
                 data_dir: data_dir.0.clone(),
                 parent_run_id: Some(parent.id.clone()),
                 role_name: "hunter".to_owned(),
-                prompt: "Implement step".to_owned(),
+                prompt: "Implement step".into(),
                 provider: ProviderId::OPENCODE,
                 watchdog: None,
                 merge_policy: MergePolicy::ManualApproval,
@@ -6735,7 +6738,7 @@ mod tests {
                 data_dir: data_dir.0.clone(),
                 parent_run_id: Some(parent.id.clone()),
                 role_name: "hunter".to_owned(),
-                prompt: "Fail a step".to_owned(),
+                prompt: "Fail a step".into(),
                 provider: ProviderId::OPENCODE,
                 watchdog: None,
                 merge_policy: MergePolicy::ManualApproval,
@@ -6764,7 +6767,7 @@ mod tests {
                 data_dir: data_dir.0.clone(),
                 parent_run_id: Some(parent.id.clone()),
                 role_name: "hunter".to_owned(),
-                prompt: "Cancel a step".to_owned(),
+                prompt: "Cancel a step".into(),
                 provider: ProviderId::OPENCODE,
                 watchdog: None,
                 merge_policy: MergePolicy::ManualApproval,
@@ -6821,7 +6824,7 @@ mod tests {
             None,
             &ContinueOptions {
                 data_dir: data_dir.0.clone(),
-                follow_up_prompt: String::new(),
+                follow_up_prompt: UserText::default(),
                 watchdog: None,
                 max_retries: 0,
                 max_tool_calls: 80,
@@ -6878,7 +6881,7 @@ mod tests {
             data_dir: dir.0.clone(),
             parent_run_id: Some("lead".to_owned()),
             role_name: "hunter".to_owned(),
-            prompt: "Fix it".to_owned(),
+            prompt: "Fix it".into(),
             provider: ProviderId::CLAUDE,
             watchdog: None,
             merge_policy: MergePolicy::ManualApproval,
@@ -6930,7 +6933,7 @@ mod tests {
             );
             let options = ContinueOptions {
                 data_dir: dir.0.clone(),
-                follow_up_prompt: String::new(),
+                follow_up_prompt: UserText::default(),
                 watchdog: None,
                 max_retries: 0,
                 max_tool_calls: 80,
@@ -6995,7 +6998,7 @@ mod tests {
                 data_dir: data_dir.0.clone(),
                 parent_run_id: None,
                 role_name: "alpha".to_owned(),
-                prompt: "Initial".to_owned(),
+                prompt: "Initial".into(),
                 provider: ProviderId::CLAUDE,
                 watchdog: None,
                 merge_policy: MergePolicy::ManualApproval,
@@ -7031,7 +7034,7 @@ mod tests {
             None,
             &ContinueOptions {
                 data_dir: data_dir.0.clone(),
-                follow_up_prompt: "Next user task".to_owned(),
+                follow_up_prompt: "Next user task".into(),
                 watchdog: None,
                 max_retries: 0,
                 max_tool_calls: 80,
@@ -7106,7 +7109,7 @@ mod tests {
                 data_dir: data_dir.0.clone(),
                 parent_run_id: None,
                 role_name: "alpha".to_owned(),
-                prompt: "Build auth".to_owned(),
+                prompt: "Build auth".into(),
                 provider: ProviderId::CLAUDE,
                 watchdog: None,
                 merge_policy: MergePolicy::ManualApproval,
@@ -7142,7 +7145,7 @@ mod tests {
             None,
             &ContinueOptions {
                 data_dir: data_dir.0.clone(),
-                follow_up_prompt: "Add rate limiting".to_owned(),
+                follow_up_prompt: "Add rate limiting".into(),
                 watchdog: None,
                 max_retries: 0,
                 max_tool_calls: 80,
@@ -7211,7 +7214,7 @@ mod tests {
                 data_dir: data_dir.0.clone(),
                 parent_run_id: None,
                 role_name: "scout".to_owned(),
-                prompt: "Design refactor".to_owned(),
+                prompt: "Design refactor".into(),
                 provider: ProviderId::CLAUDE_OAUTH,
                 watchdog: Some(ProviderId::CLAUDE),
                 merge_policy: MergePolicy::AutoMerge,
@@ -7272,7 +7275,7 @@ mod tests {
                 data_dir: data_dir.0.clone(),
                 parent_run_id: None,
                 role_name: "hunter".to_owned(),
-                prompt: "Fail fast".to_owned(),
+                prompt: "Fail fast".into(),
                 provider: ProviderId::OPENCODE,
                 watchdog: None,
                 merge_policy: MergePolicy::ManualApproval,
@@ -7316,7 +7319,7 @@ mod tests {
                 data_dir: data_dir.0.clone(),
                 parent_run_id: None,
                 role_name: "hunter".to_owned(),
-                prompt: "Should abort".to_owned(),
+                prompt: "Should abort".into(),
                 provider: ProviderId::OPENCODE,
                 watchdog: None,
                 merge_policy: MergePolicy::ManualApproval,
@@ -7395,7 +7398,7 @@ mod tests {
                 data_dir: data_dir.0.clone(),
                 parent_run_id: None,
                 role_name: "alpha".to_owned(),
-                prompt: "Explore repo".to_owned(),
+                prompt: "Explore repo".into(),
                 provider: ProviderId::CLAUDE,
                 watchdog: None,
                 merge_policy: MergePolicy::ManualApproval,
@@ -7422,7 +7425,7 @@ mod tests {
             None,
             &ContinueOptions {
                 data_dir: data_dir.0.clone(),
-                follow_up_prompt: "Now finalize".to_owned(),
+                follow_up_prompt: "Now finalize".into(),
                 watchdog: None,
                 max_retries: 0,
                 max_tool_calls: 80,
@@ -7507,7 +7510,7 @@ mod tests {
                 data_dir: data_dir.0.clone(),
                 parent_run_id: None,
                 role_name: "hunter".to_owned(),
-                prompt: "Modify app".to_owned(),
+                prompt: "Modify app".into(),
                 provider: ProviderId::CLAUDE,
                 watchdog: None,
                 merge_policy: MergePolicy::ManualApproval,
@@ -7969,7 +7972,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
                     data_dir: data_dir.0.clone(),
                     parent_run_id: None,
                     role_name: "alpha".to_owned(),
-                    prompt: "Say hi".to_owned(),
+                    prompt: "Say hi".into(),
                     provider: ProviderId::OPENCODE,
                     watchdog: None,
                     merge_policy: MergePolicy::ManualApproval,
@@ -8038,7 +8041,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
         for _ in 0..2 {
             let options = ContinueOptions {
                 data_dir: data.0.clone(),
-                follow_up_prompt: "More".to_owned(),
+                follow_up_prompt: "More".into(),
                 watchdog: None,
                 max_retries: 0,
                 max_tool_calls: 20,
@@ -8108,7 +8111,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
             data_dir: data.0.clone(),
             parent_run_id: None,
             role_name: "alpha".to_owned(),
-            prompt: "Say hi".to_owned(),
+            prompt: "Say hi".into(),
             provider: ProviderId::OPENCODE,
             watchdog: None,
             merge_policy: MergePolicy::ManualApproval,
@@ -8143,7 +8146,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
         let follow_up = || {
             let options = ContinueOptions {
                 data_dir: data.0.clone(),
-                follow_up_prompt: "More".to_owned(),
+                follow_up_prompt: "More".into(),
                 watchdog: None,
                 max_retries: 0,
                 max_tool_calls: 20,
@@ -8214,7 +8217,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
                 data_dir: data_dir.0.clone(),
                 parent_run_id: None,
                 role_name: "hunter".to_owned(),
-                prompt: "Modify app".to_owned(),
+                prompt: "Modify app".into(),
                 provider: ProviderId::CLAUDE,
                 watchdog: None,
                 merge_policy: MergePolicy::ManualApproval,
@@ -8792,7 +8795,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
                 data_dir: data_dir.0.clone(),
                 parent_run_id: None,
                 role_name: "alpha".to_owned(),
-                prompt: "Turn one question".to_owned(),
+                prompt: "Turn one question".into(),
                 provider: ProviderId::CLAUDE,
                 watchdog: None,
                 merge_policy: MergePolicy::ManualApproval,
@@ -8847,7 +8850,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
             None,
             &ContinueOptions {
                 data_dir: data_dir.0.clone(),
-                follow_up_prompt: "Turn two follow-up".to_owned(),
+                follow_up_prompt: "Turn two follow-up".into(),
                 watchdog: None,
                 max_retries: 0,
                 max_tool_calls: 20,
@@ -8947,7 +8950,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
                 data_dir: data_dir.0.clone(),
                 parent_run_id: None,
                 role_name: "hunter".to_owned(),
-                prompt: "UNIQUE_ORIGINAL_TASK_MARKER create delta.flag".to_owned(),
+                prompt: "UNIQUE_ORIGINAL_TASK_MARKER create delta.flag".into(),
                 provider: ProviderId::CLAUDE_OAUTH,
                 watchdog: None,
                 merge_policy: MergePolicy::ManualApproval,
@@ -9215,7 +9218,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
                 data_dir: data_dir.0.clone(),
                 parent_run_id: None,
                 role_name: "alpha".to_owned(),
-                prompt: "Check PID".to_owned(),
+                prompt: "Check PID".into(),
                 provider: ProviderId::OPENCODE,
                 watchdog: None,
                 merge_policy: MergePolicy::ManualApproval,
@@ -9347,7 +9350,7 @@ on_finish = ["pwd > \"$DINGO_PROJECT_ROOT/hook_cwd.txt\""]
                 data_dir: data_dir.0.clone(),
                 parent_run_id: None,
                 role_name: "hunter".to_owned(),
-                prompt: "Add merged.txt".to_owned(),
+                prompt: "Add merged.txt".into(),
                 provider: ProviderId::OPENCODE,
                 watchdog: None,
                 merge_policy: MergePolicy::AutoMerge,
@@ -9388,7 +9391,7 @@ on_finish = ["pwd > \"$DINGO_PROJECT_ROOT/hook_cwd.txt\""]
             None,
             &ContinueOptions {
                 data_dir: data_dir.0.clone(),
-                follow_up_prompt: "Follow up".to_owned(),
+                follow_up_prompt: "Follow up".into(),
                 watchdog: None,
                 max_retries: 0,
                 max_tool_calls: 20,
@@ -9436,7 +9439,7 @@ on_finish = ["pwd > \"$DINGO_PROJECT_ROOT/hook_cwd.txt\""]
             data_dir: data.0.clone(),
             parent_run_id: None,
             role_name: "alpha".to_owned(),
-            prompt: "Build auth".to_owned(),
+            prompt: "Build auth".into(),
             provider,
             watchdog: None,
             merge_policy: MergePolicy::ManualApproval,
@@ -9549,7 +9552,7 @@ on_finish = ["pwd > \"$DINGO_PROJECT_ROOT/hook_cwd.txt\""]
             None,
             &ContinueOptions {
                 data_dir: data_dir.0.clone(),
-                follow_up_prompt: "Add rate limiting".to_owned(),
+                follow_up_prompt: "Add rate limiting".into(),
                 watchdog: None,
                 max_retries: 0,
                 max_tool_calls: 80,

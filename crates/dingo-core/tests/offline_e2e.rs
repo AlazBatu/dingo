@@ -191,7 +191,7 @@ fn options(
         data_dir: data.0.clone(),
         parent_run_id: None,
         role_name: "hunter".to_owned(),
-        prompt: "do the thing".to_owned(),
+        prompt: "do the thing".into(),
         provider: ProviderId::OPENCODE,
         watchdog: None,
         merge_policy: MergePolicy::ManualApproval,
@@ -392,7 +392,7 @@ fn backend_switch_compacts_context_and_clears_session_id() {
         None,
         &ContinueOptions {
             data_dir: data.0.clone(),
-            follow_up_prompt: "continue please".to_owned(),
+            follow_up_prompt: "continue please".into(),
             watchdog: None,
             max_retries: 0,
             max_tool_calls: 80,
@@ -519,7 +519,7 @@ fn worktree_less_provider_polluting_project_root_fails_instead_of_completing() {
         None,
         &ContinueOptions {
             data_dir: data.0.clone(),
-            follow_up_prompt: "inspect only".to_owned(),
+            follow_up_prompt: "inspect only".into(),
             watchdog: None,
             max_retries: 0,
             max_tool_calls: 80,
@@ -546,7 +546,7 @@ fn worktree_less_provider_polluting_project_root_fails_instead_of_completing() {
         None,
         &ContinueOptions {
             data_dir: data.0.clone(),
-            follow_up_prompt: "write stray file".to_owned(),
+            follow_up_prompt: "write stray file".into(),
             watchdog: None,
             max_retries: 0,
             max_tool_calls: 80,
@@ -586,7 +586,7 @@ fn notices_without_a_worktree(repo: &TempDir) -> Vec<String> {
 
     let follow_up = ContinueOptions {
         data_dir: data.0.clone(),
-        follow_up_prompt: "more".to_owned(),
+        follow_up_prompt: "more".into(),
         watchdog: None,
         max_retries: 0,
         max_tool_calls: 80,

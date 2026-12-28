@@ -191,19 +191,18 @@ fn a_used_up_subscription_waits_and_survives_a_restart() {
             heard.display()
         ),
     );
-    dingo_core::inbox::enqueue_message(
+    dingo_core::inbox::enqueue_from_user(
         &project.root.join("data"),
         &run.id,
         "resumed",
-        dingo_core::inbox::DeliveryLane::Steer,
-        "go on with the task",
+        &"go on with the task".into(),
         false,
         now_ms(),
     )
     .unwrap();
     let options = ContinueOptions {
         data_dir: project.root.join("data"),
-        follow_up_prompt: String::new(),
+        follow_up_prompt: String::new().into(),
         watchdog: None,
         max_retries: 0,
         max_tool_calls: 10,

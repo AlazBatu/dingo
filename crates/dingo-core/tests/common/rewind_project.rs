@@ -74,7 +74,7 @@ impl Project {
             data_dir: self.data.clone(),
             parent_run_id: parent.map(str::to_owned),
             role_name: role.to_owned(),
-            prompt: "work".to_owned(),
+            prompt: "work".into(),
             provider: ProviderId::OPENCODE,
             watchdog: None,
             merge_policy: MergePolicy::ManualApproval,
@@ -95,7 +95,7 @@ impl Project {
     pub fn follow_up(&self, run: &RunRecord, prompt: &str, turn: impl Fn(&Path) + Sync) {
         let options = ContinueOptions {
             data_dir: self.data.clone(),
-            follow_up_prompt: prompt.to_owned(),
+            follow_up_prompt: prompt.to_owned().into(),
             watchdog: None,
             max_retries: 0,
             max_tool_calls: 80,
