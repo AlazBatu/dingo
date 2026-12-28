@@ -237,6 +237,21 @@ impl ApprovalQueue {
     }
 }
 
+/// A text of the user on its way to the daemon.
+pub(crate) struct Unconfirmed {
+    pub(crate) req_id: String,
+    /// `None` for a new session.
+    pub(crate) run_id: Option<String>,
+    /// As the chat shows it, and as the queue would send it again.
+    pub(crate) text: String,
+    /// The session whose message box had it, or `None` for the box of a new one.
+    pub(crate) box_of: Option<String>,
+    /// What stood in that box, with the command.
+    pub(crate) typed: String,
+}
+
+const MAX_UNCONFIRMED: usize = 32;
+
 pub(crate) struct AttachState {
     pub(crate) project_root: PathBuf,
     pub(crate) data_dir: Option<PathBuf>,
@@ -322,8 +337,10 @@ pub(crate) struct AttachState {
     pub(crate) approval_scroll: usize,
     pub(crate) approval_rest: usize,
     pub(crate) approval_page: usize,
-    /// The last message sent and its session, until the daemon starts the turn.
-    pub(crate) unconfirmed: Option<(String, String)>,
+    /// The command or message that is being carried out, as it stood in the message box.
+    pub(crate) typed: Option<String>,
+    /// The texts that the daemon can still refuse, oldest first.
+    pub(crate) unconfirmed: VecDeque<Unconfirmed>,
     /// `/login` Connections overlay (adapter status + API keys); `None` when closed.
     pub(crate) login: Option<LoginState>,
     pub(crate) pending_approvals: ApprovalQueue,
@@ -445,7 +462,8 @@ impl AttachState {
             approval_scroll: 0,
             approval_rest: 0,
             approval_page: 0,
-            unconfirmed: None,
+            typed: None,
+            unconfirmed: VecDeque::new(),
             login: None,
             pending_approvals: ApprovalQueue::new(),
             questions: Questions::default(),
@@ -538,7 +556,48 @@ impl AttachState {
     /// silently dropping them. A broken pipe flips the client into the
     /// reconnect state.
     pub(crate) fn send_or_warn(&mut self, writer: &mut LocalStream, req: &ClientRequest) -> bool {
-        match send_request_checked(writer, req) {
+        self.send_with_id(writer, req, None)
+    }
+
+    /// Sends a request with `text` of the user for `run_id`, or for a new session. If the daemon
+    /// refuses this request, the text comes back.
+    pub(crate) fn send_text(
+        &mut self,
+        writer: &mut LocalStream,
+        req: &ClientRequest,
+        run_id: Option<&str>,
+        text: &str,
+    ) -> bool {
+        let req_id = crate::new_uuid_v4();
+        if !self.send_with_id(writer, req, Some(req_id.clone())) {
+            return false;
+        }
+        let run_id = run_id.map(str::to_owned);
+        let (box_of, typed) = match &self.typed {
+            Some(typed) => (self.draft_key_current(), typed.clone()),
+            None => (run_id.clone(), strip_directives(text).0),
+        };
+        self.unconfirmed.push_back(Unconfirmed {
+            req_id,
+            run_id,
+            text: text.to_owned(),
+            box_of,
+            typed,
+        });
+        // The daemon does not confirm a message for an ordinary session.
+        if self.unconfirmed.len() > MAX_UNCONFIRMED {
+            self.unconfirmed.pop_front();
+        }
+        true
+    }
+
+    fn send_with_id(
+        &mut self,
+        writer: &mut LocalStream,
+        req: &ClientRequest,
+        req_id: Option<String>,
+    ) -> bool {
+        match send_request_checked(writer, req, req_id) {
             Ok(()) => {
                 if self.status_msg.take().is_some() {
                     self.dirty = true;
@@ -818,49 +877,36 @@ impl AttachState {
         self.persist_queue();
     }
 
-    /// Puts a message that the daemon did not take in front of the waiting ones.
-    fn take_back_refused(&mut self, error: &str) {
-        let refused = error.contains("already active") || error.contains("cannot be continued");
-        let Some((run_id, text)) = self.unconfirmed.take_if(|(run_id, _)| {
-            refused && !run_id.is_empty() && error.contains(run_id.as_str())
-        }) else {
+    /// Gives a text back that the daemon did not take. A message for a session that is at work
+    /// waits in front of the others. One that a private session refused goes into the message box:
+    /// the queue would send it again and again.
+    fn take_back(&mut self, sent: Unconfirmed, error: &str) {
+        let is_busy = error.contains("already active") || error.contains("cannot be continued");
+        let not_sent = error.starts_with(private_chat::NOT_SENT);
+        let waits_for = sent.run_id.as_ref().filter(|_| is_busy && !not_sent);
+        if !not_sent && waits_for.is_none() {
             return;
-        };
-        if let Some(entries) = self.buffers.get_mut(&run_id) {
-            let sent = ChatEntry::User(text.clone());
-            if let Some(idx) = entries.iter().rposition(|entry| *entry == sent) {
+        }
+        if let Some(entries) = sent.run_id.as_ref().and_then(|id| self.buffers.get_mut(id)) {
+            let shown = ChatEntry::User(sent.text.clone());
+            if let Some(idx) = entries.iter().rposition(|entry| *entry == shown) {
                 entries.remove(idx);
             }
         }
-        self.queued.entry(run_id).or_default().push_front(text);
-        self.persist_queue();
-    }
-
-    /// Puts a message that a private session did not take back into the box. It must not wait in
-    /// the queue, which would send it again and again.
-    fn take_back_not_sent(&mut self, error: &str) {
-        if !error.starts_with(private_chat::NOT_SENT) {
+        if let Some(run_id) = waits_for {
+            let waiting = self.queued.entry(run_id.clone()).or_default();
+            waiting.push_front(sent.text);
+            self.persist_queue();
             return;
         }
-        let Some((run_id, text)) = self.unconfirmed.take() else {
-            return;
-        };
-        if let Some(entries) = self.buffers.get_mut(&run_id) {
-            let sent = ChatEntry::User(text.clone());
-            if let Some(idx) = entries.iter().rposition(|entry| *entry == sent) {
-                entries.remove(idx);
-            }
-        }
-        let is_open = self.draft_key_current().unwrap_or_default() == run_id;
         let mut draft = TextInput::new();
-        draft.set_text(&text);
-        if !is_open {
-            let key = Some(run_id).filter(|id| !id.is_empty());
-            self.session_drafts.entry(key).or_insert(draft);
+        draft.set_text(&sent.typed);
+        if self.draft_key_current() != sent.box_of {
+            self.session_drafts.entry(sent.box_of).or_insert(draft);
         } else if self.input_buf.is_empty() {
             self.input_buf = draft;
         } else {
-            self.input_buf.insert_str(&format!("\n{text}"));
+            self.input_buf.insert_str(&format!("\n{}", sent.typed));
         }
     }
 
@@ -870,8 +916,12 @@ impl AttachState {
         let Some(data_dir) = &self.data_dir else {
             return true;
         };
+        // Every box can start something in the folder of this window.
+        if is_private(data_dir, &self.project_root) {
+            return false;
+        }
         if run_id.is_empty() {
-            return !is_private(data_dir, &self.project_root);
+            return true;
         }
         if let Some(run) = self.all_runs.iter().find(|run| run.id == run_id) {
             return !is_private(data_dir, &run.project_root);
@@ -1176,6 +1226,24 @@ impl AttachState {
         self.rebuild_visible_runs(writer);
         self.list_sel = 0;
         self.list_top = 0;
+    }
+
+    /// Takes what the daemon says. `req_id` is the request of this window that it answers.
+    pub(crate) fn apply_reply(
+        &mut self,
+        req_id: Option<&str>,
+        msg: ServerMessage,
+        writer: &mut LocalStream,
+    ) {
+        let sent = self
+            .unconfirmed
+            .iter()
+            .position(|sent| Some(sent.req_id.as_str()) == req_id)
+            .and_then(|at| self.unconfirmed.remove(at));
+        if let (Some(sent), ServerMessage::Error { message }) = (sent, &msg) {
+            self.take_back(sent, message);
+        }
+        self.apply_server_message(msg, writer);
     }
 
     pub(crate) fn apply_server_message(&mut self, msg: ServerMessage, writer: &mut LocalStream) {
@@ -1698,8 +1766,6 @@ impl AttachState {
             ServerMessage::Usage { scope, rows } => push_usage_lines(self, scope, &rows),
             ServerMessage::Error { message } => {
                 self.awaiting_start = false;
-                self.take_back_refused(&message);
-                self.take_back_not_sent(&message);
                 self.set_banner(format!("Error: {message}"));
                 self.push_error_entry(&message);
             }
@@ -1757,8 +1823,6 @@ impl AttachState {
                 self.active_run_ids.insert(run_id.to_owned());
                 self.loaded_runs.insert(run_id.to_owned());
                 self.turn_started.insert(run_id.to_owned(), Instant::now());
-                self.unconfirmed
-                    .take_if(|(sent_to, _)| sent_to.as_str() == run_id);
                 if let Some(parent) = parent_run_id {
                     let entries = self.buffers.entry(parent.clone()).or_default();
                     let agent = ChatEntry::Agent(run_id.to_owned());
