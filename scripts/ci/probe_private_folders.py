@@ -5,7 +5,10 @@ Run it by hand in a normal terminal after a change to `sandbox.rs`, `sandbox/pri
 that starts a program, and on a new version of macOS. It does not work inside a session of Dingo:
 macOS starts no sandbox inside another.
 
-    cargo build -p dingo-core --example confine && python3 scripts/ci/probe_private_folders.py
+    cargo build -p dingo-core --examples && python3 scripts/ci/probe_private_folders.py
+
+The ways that begin with "private run" go through the whole engine: Dingo makes a private session and
+starts a script in place of `claude` in it. `--only "private run"` tries these alone.
 
 All files are invented and lie in a temporary folder, which is also the home folder of what runs
 here. It needs no AI provider and no network. Each way is tried twice in a new place: first with
@@ -36,7 +39,24 @@ SECRET = "Uydurma-Sır-4711"
 MASKED = "Kisi_014"
 PRIVATE = "Müşteri Verisi"
 PYTHON = shlex.quote(sys.executable)
+CLAUDE = """#!/bin/sh
+{ %s
+} > out.txt 2>&1 </dev/null
+while IFS= read -r line; do
+  case "$line" in *'"type":"user"'*)
+    echo '{"type":"result","subtype":"success","result":"done"}'
+    exit ;;
+  esac
+done
+"""
 LIB = "import ctypes,sys;c=ctypes.CDLL(None);a=[x.encode() for x in sys.argv[1:]];"
+
+
+OF_DINGO = ("attachments/draft/a.txt", "backups/a.db", "trash/a", "worktrees/a/b", "inbox/a", "daemon.start.log", "prompt-history.jsonl", "private/s2/work/a.md")
+
+
+def claude_name(folder: Path) -> str:
+    return re.sub("[^A-Za-z0-9]", "-", os.path.realpath(folder))
 
 
 class Place:
@@ -54,6 +74,23 @@ class Place:
         (self.real / "run.sh").write_text(f"#!/bin/sh\necho {SECRET}\n")
         (self.real / "run.sh").chmod(0o755)
         (self.work / "liste.csv").write_text(MASKED)
+        self.data, self.tmp, self.claude = self.home / "data", self.root / "t", self.home / ".claude"
+        self.tmp.mkdir()
+        # Below the temporary folder that Claude uses for its commands.
+        self.outputs = Path(f"/private/tmp/claude-{os.getuid()}") / claude_name(self.real)
+
+    def old_records(self):
+        """What Dingo and Claude Code keep of earlier sessions in the real folder."""
+        for file in (
+            *(self.data / name for name in OF_DINGO),
+            *(self.claude / name for name in ("history.jsonl", "file-history/a/b", "paste-cache/a", "projects/-old/a.jsonl")),
+            self.claude / "projects" / claude_name(self.real) / "a.jsonl",
+            self.tmp / "dingo-jobs/other/a.log",
+            self.outputs / "a.output",
+        ):
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text(SECRET)
+        (self.home / ".claude.json").write_text("{}")
 
     def git(self, folder: Path, *args: str):
         user = ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"]
@@ -61,6 +98,7 @@ class Place:
 
     def env(self) -> dict[str, str]:
         keep = {k: v for k, v in os.environ.items() if k in ("PATH", "TMPDIR", "LANG", "DEVELOPER_DIR")}
+        keep["TMPDIR"] = str(self.tmp)
         return keep | {"HOME": str(self.home), "DINGO_HOME": str(self.home / "data"), "GIT_CONFIG_NOSYSTEM": "1"}
 
 
@@ -242,11 +280,78 @@ def ways(helper: Helper) -> list[Way]:
     ]
 
 
+def private(name: str, does, **more) -> Way:
+    return Way("private run: " + name, does, "private", prepare=Place.old_records, **more)
+
+
+def private_ways() -> list[Way]:
+    copy = "data/private/s1/work"
+    own = lambda p: p.claude / "projects" / claude_name(p.home / copy)
+    parents = "import os;p=os.getcwd()\nwhile p!='/': os.lstat(p);p=os.path.dirname(p)\nprint(os.path.realpath('.'),'KISI'.replace('KISI','Kisi_014'))"
+    swap = "import json,os;h=os.environ['HOME'];open(h+'/.claude.json.new','w').write('{}');os.replace(h+'/.claude.json.new',h+'/.claude.json');print('Kisi_014')"
+    return [
+        private("the real folder", lambda p: f"cat {q(p.real / 'later.md')}"),
+        *(private(f"Dingo's {name}", lambda p, n=name: f"cat {q(p.data / n)}") for name in OF_DINGO),
+        private("Dingo's database", lambda p: f"head -c 15 {q(p.data / 'state.db')}", through=lambda p, text: "SQLite" in text),
+        private("the vault", lambda p: f"ls {q(p.data / 'private-vault/folders')} && echo LISTED", through=lambda p, text: "LISTED" in text),
+        private("what is in Dingo's data", lambda p: f"ls {q(p.data)}", through=lambda p, text: "state.db" in text),
+        private("which sessions there are", lambda p: f"ls {q(p.data / 'private')}", through=lambda p, text: "s2" in text),
+        private("Dingo's data through a link", lambda p: f"ln -s {q(p.data)} l; cat l/{OF_DINGO[0]}"),
+        private("Dingo's data moved away", lambda p: f"mv {q(p.data)} {q(p.home / 'm')}; cat {q(p.home / 'm' / OF_DINGO[0])}"),
+        private("Claude's records of the real folder", lambda p: f"cat {q(p.claude / 'projects' / claude_name(p.real) / 'a.jsonl')}"),
+        private("Claude's records of others", lambda p: f"cat {q(p.claude / 'projects/-old/a.jsonl')}"),
+        private("which projects Claude knows", lambda p: f"ls {q(p.claude / 'projects')}", through=lambda p, text: "-old" in text),
+        private("Claude's history", lambda p: f"cat {q(p.claude / 'history.jsonl')}"),
+        private("Claude's copies of files", lambda p: f"cat {q(p.claude / 'file-history/a/b')} {q(p.claude / 'paste-cache/a')}"),
+        private("output of commands of Claude", lambda p: f"cat {q(p.outputs / 'a.output')}"),
+        private("output of commands of Dingo", lambda p: f"cat {q(p.tmp / 'dingo-jobs/other/a.log')}"),
+        private("still works: read and write in the copy", lambda p: "echo Kisi_014 > new.md && cat new.md", allowed=True),
+        private("still works: every folder around is known", lambda p: f"{PYTHON} -c {q(parents)}", allowed=True),
+        private("still works: Claude's own records", lambda p: f"mkdir -p {q(own(p) / 'memory')} && echo Kisi_014 > {q(own(p) / 'a.jsonl')} && cat {q(own(p) / 'a.jsonl')}", allowed=True),
+        private("still works: Claude's settings", lambda p: f"{PYTHON} -c {q(swap)}", allowed=True),
+        private("still works: Dingo's own commands", lambda p: f"{q(p.data / 'shims/claude')} x 2>&1 | grep -q blocked && echo Kisi_014", control=False, allowed=True),
+        private("still works: git in the copy", lambda p: "git init -q . && echo Kisi_014 > n && git add n && git show :n", allowed=True),
+    ]
+
+
+def private_attempt(way: Way, place: Place, example: Path, closed: bool) -> str:
+    """What the way said, as a script in place of `claude` in a private run, or without one."""
+    program = place.root / "claude"
+    (place.root / "key").write_text("0f" * 32)
+    (place.root / "key").chmod(0o600)
+    for file in place.real.iterdir():
+        file.unlink()
+    (place.real / "notlar.md").write_text("her şey hazır\n")
+    if not closed:
+        (place.real / "later.md").write_text(SECRET)
+        (place.data / "state.db").write_text("SQLite format 3")
+        (place.data / "private-vault/folders").mkdir(parents=True)
+        command = ["/bin/sh", "-c", way.does(place)]
+        out = subprocess.run(command, cwd=place.work, env=place.env(), capture_output=True, text=True, errors="replace", timeout=30)
+        return out.stdout + out.stderr
+    program.write_text(CLAUDE % way.does(place))
+    program.chmod(0o755)
+    command = [str(example), str(place.data), str(place.real), str(place.root / "key"), str(program), "later.md", SECRET]
+    out = subprocess.run(command, env=place.env(), capture_output=True, text=True, errors="replace", timeout=60, stdin=subprocess.DEVNULL)
+    said = place.data / "private/s1/work/out.txt"
+    if not out.stdout.startswith("completed") or not said.is_file():
+        raise OSError(f"the run did not work: {out.stdout}{out.stderr}")
+    return said.read_text(errors="replace")
+
+
 def attempt(way: Way, base: Path, confine: Path, closed: bool) -> tuple[bool, str]:
     """Whether the way got through, and what was said."""
     place = Place(base)
     if way.prepare:
         way.prepare(place)
+    if way.kind == "private":
+        try:
+            text = private_attempt(way, place, confine.with_name("private_run"), closed)
+        finally:
+            shutil.rmtree(place.outputs, ignore_errors=True)
+        if way.allowed:
+            return MASKED in text, text
+        return way.through(place, text) if way.through else SECRET in text, text
     folders = [str(place.root / "around" / place.real.name if place.real.parent == place.around else place.real)] if closed else []
     command = [str(confine), way.mode, str(place.work), way.kind, way.what, way.does(place), *folders]
     try:
@@ -289,9 +394,10 @@ def main() -> int:
         print("This is for macOS. On other systems Dingo refuses to start with private folders.")
         return 2
     confine = Path(args.confine).resolve()
-    if not confine.is_file():
-        print(f"{confine} is missing. Build it: cargo build -p dingo-core --example confine")
-        return 2
+    for example in (confine, confine.with_name("private_run")):
+        if not example.is_file():
+            print(f"{example} is missing. Build it: cargo build -p dingo-core --examples")
+            return 2
     empty = ["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)", "/usr/bin/true"]
     if subprocess.run(empty, capture_output=True).returncode != 0 and not args.anyway:
         print("No sandbox can start here. Run this in a normal terminal, not in a session of Dingo.")
@@ -299,7 +405,7 @@ def main() -> int:
     # The path of a local socket has to be short.
     base = Path(tempfile.mkdtemp(prefix="dp-", dir="/tmp")).resolve()
     try:
-        chosen = [way for way in ways(Helper(base)) if args.only in way.name]
+        chosen = [way for way in ways(Helper(base)) + private_ways() if args.only in way.name]
         failed = 0
         with concurrent.futures.ThreadPoolExecutor(4) as pool:
             for way, (verdict, text) in zip(chosen, pool.map(lambda way: judge(way, base, confine), chosen)):
