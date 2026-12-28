@@ -933,6 +933,66 @@ mod on_macos {
     }
 
     #[test]
+    fn deleting_changes_no_file_that_has_a_second_name_outside() {
+        let desk = Desk::new();
+        let flags = |flag: &str, path: &Path| {
+            let done = Command::new("chflags").arg(flag).arg(path).status();
+            assert!(done.unwrap().success());
+        };
+        let state = |path: &Path| {
+            use std::os::macos::fs::MetadataExt;
+            let meta = fs::metadata(path).unwrap();
+            (meta.permissions().mode() & 0o777, meta.st_flags())
+        };
+        desk.write("elsewhere/betik.sh", "echo\n");
+        desk.write("elsewhere/kilitli.txt", "Kilitli.\n");
+        let (script, locked) = (
+            desk.path("elsewhere/betik.sh"),
+            desk.path("elsewhere/kilitli.txt"),
+        );
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o644)).unwrap();
+        // In a folder that nobody may write to, so that it takes a second try to delete it.
+        let fill = |work: &Path| {
+            let closed = work.join("kapalı");
+            fs::create_dir(&closed).unwrap();
+            fs::hard_link(&script, closed.join("betik.sh")).unwrap();
+            symlink(desk.path("elsewhere"), closed.join("dış")).unwrap();
+            fs::write(closed.join("kendi.txt"), "x").unwrap();
+            flags("uchg", &closed.join("kendi.txt"));
+            fs::set_permissions(&closed, fs::Permissions::from_mode(0o500)).unwrap();
+        };
+        let folder = desk.path("elsewhere");
+        let before = (state(&script), state(&folder));
+
+        fill(&desk.ready("s1").work);
+        let work = desk.prepare("s1").unwrap().work;
+        assert!(!work.join("kapalı").exists());
+        assert_eq!((state(&script), state(&folder)), before);
+        fill(&work);
+        desk.all().delete("s1").unwrap();
+        assert!(!desk.path("data/private/s1").exists());
+        assert_eq!((state(&script), state(&folder)), before);
+        assert_eq!(desk.text("elsewhere/betik.sh"), "echo\n");
+
+        // The lock of the Finder belongs to the file under both names, so it stays, and the copy
+        // too until the user takes it away.
+        let work = desk.ready("s1").work;
+        fs::hard_link(&locked, work.join("kilitli.txt")).unwrap();
+        flags("uchg", &locked);
+        let before = state(&locked);
+        let deleted = desk.all().delete("s1");
+        let after = state(&locked);
+        flags("nouchg", &locked);
+        assert!(matches!(deleted, Err(Error::Io(_))), "{deleted:?}");
+        assert_eq!(after, before);
+        assert!(matches!(desk.all().locked(&work), Err(Error::NoRecord)));
+        desk.all().delete("s1").unwrap();
+        assert!(!desk.path("data/private/s1").exists());
+        assert_eq!(desk.text("elsewhere/kilitli.txt"), "Kilitli.\n");
+    }
+
+    #[test]
     fn two_calls_never_work_on_one_session() {
         let desk = Desk::new();
         desk.ready("s1");

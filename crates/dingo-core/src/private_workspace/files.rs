@@ -132,9 +132,7 @@ pub(super) fn private_folder(folder: &Path) -> Result<()> {
         return Err(Error::Place);
     }
     fs::create_dir_all(folder)?;
-    #[cfg(unix)]
-    fs::set_permissions(folder, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
-    Ok(())
+    Ok(set_mode(folder, 0o700)?)
 }
 
 /// Copies a file for this user only. Neither the lock of the Finder nor the rights come along, so
@@ -145,7 +143,8 @@ pub(super) fn copy(from: &Path, to: &Path) -> io::Result<()> {
     }
     // On the same volume of a Mac this takes no space.
     fs::copy(from, to)?;
-    unlock(to, 0o600)
+    take_flags(to)?;
+    set_mode(to, 0o600)
 }
 
 /// Writes `to` in one step, as the user's other files are written. `new` is a free place beside.
@@ -175,7 +174,8 @@ pub(super) fn stand_in(_to: &Path) -> io::Result<()> {
 }
 
 /// Deletes `path` and everything below it, also what an agent has write-protected. A link is
-/// deleted itself, never what it leads to.
+/// deleted itself, never what it leads to. A file with a second name can be one from outside, so no
+/// file gets other rights, and one that is locked under several names is an error.
 pub(super) fn remove(path: &Path) -> io::Result<()> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
@@ -188,40 +188,61 @@ pub(super) fn remove(path: &Path) -> io::Result<()> {
     if fs::remove_dir_all(path).is_ok() {
         return Ok(());
     }
-    unlock_all(path)?;
+    unlock(path)?;
     fs::remove_dir_all(path)
 }
 
-fn unlock_all(folder: &Path) -> io::Result<()> {
-    unlock(folder, 0o700)?;
+/// Makes the folders below `folder` writable, which is all that deleting their files needs, and
+/// takes the lock of the Finder from files with this one name.
+fn unlock(folder: &Path) -> io::Result<()> {
+    take_flags(folder)?;
+    set_mode(folder, 0o700)?;
     for entry in fs::read_dir(folder)? {
-        let entry = entry?;
-        let kind = entry.file_type()?;
-        if kind.is_dir() {
-            unlock_all(&entry.path())?;
-        } else if kind.is_file() {
-            unlock(&entry.path(), 0o600)?;
+        let path = entry?.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.is_dir() {
+            unlock(&path)?;
+        } else if meta.is_file() && has_one_name(&meta) {
+            take_flags(&path)?;
         }
     }
     Ok(())
 }
 
-/// Takes the lock of the Finder away and sets the rights. `path` is no link.
 #[cfg(unix)]
-fn unlock(path: &Path, mode: u32) -> io::Result<()> {
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
-        // SAFETY: `name` ends with a zero and lives through the call.
-        if unsafe { libc::chflags(name.as_ptr(), 0) } == -1 {
-            return Err(io::Error::last_os_error());
-        }
+fn has_one_name(meta: &fs::Metadata) -> bool {
+    std::os::unix::fs::MetadataExt::nlink(meta) == 1
+}
+
+#[cfg(not(unix))]
+fn has_one_name(_meta: &fs::Metadata) -> bool {
+    false
+}
+
+/// Takes the lock of the Finder away. `path` is no link.
+#[cfg(target_os = "macos")]
+fn take_flags(path: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: `name` ends with a zero and lives through the call.
+    if unsafe { libc::chflags(name.as_ptr(), 0) } == -1 {
+        return Err(io::Error::last_os_error());
     }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn take_flags(_path: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+/// Sets the rights. `path` is no link.
+#[cfg(unix)]
+fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
     fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(mode))
 }
 
 #[cfg(not(unix))]
-fn unlock(_path: &Path, _mode: u32) -> io::Result<()> {
+fn set_mode(_path: &Path, _mode: u32) -> io::Result<()> {
     Ok(())
 }
