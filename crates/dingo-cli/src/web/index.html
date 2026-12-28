@@ -3068,13 +3068,14 @@
       renderComposerQuotes();
     }
 
-    /* `key` is the message box it belongs to, which may no longer be the open one. `meeting` is the file it quotes. */
-    function addQuote(text, note, key, meeting) {
+    /* `key` is the message box it belongs to, which may no longer be the open one. A quote of a meeting has its
+       file name in `meeting`, and in `draft` the ID under which the server keeps its parts for a new session. */
+    function addQuote(text, note, key, meeting, draft) {
       var value = String(text || '').trim();
       if (!value) return;
       var noteValue = String(note || '').trim();
       var list = (pendingQuotes.get(key) || []).slice();
-      list.push({ text: value, note: noteValue, expanded: false, meeting: meeting || null });
+      list.push({ text: value, note: noteValue, expanded: false, meeting: meeting || null, draft: draft || null });
       pendingQuotes.set(key, list);
       renderComposerQuotes();
     }
@@ -15765,7 +15766,8 @@
           provider: draft.provider || null,
           model: draft.model || null,
           effort: draft.effort || null,
-          no_review: noReview
+          no_review: noReview,
+          meeting_draft: draftOfParts(quoted)
         };
         if (directBot) {
           startPayload.project_root = '';
@@ -23720,15 +23722,19 @@
        Several share the room of one message, so each waits until the one before it has its place.
        `isWanted` says whether the box still waits for it. The answer is `null` when it does not. */
     var meetingsUnderWay = new Map();
+    function draftOfParts(quotes) {
+      return quotes.reduce(function (id, quote) { return id || quote.draft; }, null);
+    }
     function quoteMeeting(fileName, key, isWanted) {
-      var chat = getRun(key) ? key : 'draft';
+      var isNew = !key || /^(bot|meeting):/.test(key);
       var quoted = (meetingsUnderWay.get(key) || Promise.resolve()).then(function () {
         if (!isWanted()) return null;
-        var used = (pendingQuotes.get(key) || []).reduce(function (sum, quote) { return sum + new Blob([quote.text]).size; }, 0);
+        var quotes = pendingQuotes.get(key) || [], chat = isNew ? draftOfParts(quotes) || 'draft' : key;
+        var used = quotes.reduce(function (sum, quote) { return sum + new Blob([quote.text]).size; }, 0);
         return apiGet('/api/meetings/file?name=' + encodeURIComponent(fileName) + '&for=' + encodeURIComponent(chat) + '&used=' + used);
       }).then(function (doc) {
         if (!doc || !isWanted()) return null;
-        addQuote(doc.content, 'Meeting: ' + (doc.title || doc.name) + (doc.parts ? ' · in ' + doc.parts + ' parts' : ''), key, fileName);
+        addQuote(doc.content, 'Meeting: ' + (doc.title || doc.name) + (doc.parts ? ' · in ' + doc.parts + ' parts' : ''), key, fileName, doc.draft);
         return doc;
       });
       var settled = quoted.catch(function () {}).then(function () {

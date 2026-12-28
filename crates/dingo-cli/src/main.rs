@@ -2992,6 +2992,7 @@ fn handle_dispatch_with_soul(
             model: explicit_model,
             effort: None,
             soul: selected_soul_name.clone(),
+            meeting_draft: None,
         };
         send_client_request(&mut stream, &req_id, request)
             .map_err(|e| format!("failed to write dispatch request: {e}"))?;
@@ -3157,7 +3158,7 @@ fn handle_dispatch_with_soul(
         )
     } else if !wait {
         let initial =
-            dingo_core::engine::create_queued_run(&store, &options, Some(routing.clone()))
+            dingo_core::engine::create_queued_run(&store, &options, Some(routing.clone()), None)
                 .map_err(|e| e.to_string())?;
         let mut child = dingo_for(data_dir)?;
         child.args(detached_args);
@@ -4294,7 +4295,12 @@ fn handle_gc(
     let sweep = plan_worktree_sweep(&store, &runs).map_err(|e| e.to_string())?;
     let (candidates, kept_unmerged) = partition_gc_candidates(&runs, &sweep, keep);
     let removable = sweep.iter().filter(|i| i.blocked.is_none()).count();
-    let stale_drafts = attach::stale_draft_attachments(data_dir, attach::DRAFT_ATTACHMENT_MAX_AGE);
+    let list_stale_drafts = || {
+        attach::stale_draft_attachments(data_dir, attach::DRAFT_ATTACHMENT_MAX_AGE, |id| {
+            dingo_core::draft_parts::is_draft(&store, id)
+        })
+    };
+    let stale_drafts = list_stale_drafts();
 
     if json_output {
         let ids: Vec<&str> = candidates.iter().map(|r| r.id.as_str()).collect();
@@ -4318,7 +4324,7 @@ fn handle_gc(
             return Ok(exit_code(EXIT_OK));
         }
         let worktrees_removed = apply_worktree_sweep(&store, &sweep);
-        let drafts_removed = attach::remove_files(&stale_drafts);
+        let drafts_removed = attach::remove_draft_files(&list_stale_drafts());
         let mut deleted = 0usize;
         for r in &candidates {
             store.delete_run(&r.id).map_err(|e| e.to_string())?;
@@ -4394,12 +4400,12 @@ fn handle_gc(
         }
         if !stale_drafts.is_empty() {
             println!(
-                "About to delete {} draft image(s) older than 7 days.",
+                "About to delete {} unsent file(s) older than 7 days.",
                 stale_drafts.len()
             );
         }
         print!(
-            "Delete {} run(s), {removable} worktree(s) and {} draft image(s)? [y/N]: ",
+            "Delete {} run(s), {removable} worktree(s) and {} unsent file(s)? [y/N]: ",
             candidates.len(),
             stale_drafts.len()
         );
@@ -4415,7 +4421,7 @@ fn handle_gc(
     }
 
     let worktrees_removed = apply_worktree_sweep(&store, &sweep);
-    let drafts_removed = attach::remove_files(&stale_drafts);
+    let drafts_removed = attach::remove_draft_files(&list_stale_drafts());
     let mut deleted = 0usize;
     let mut left = Vec::new();
     for r in candidates {
@@ -4427,7 +4433,7 @@ fn handle_gc(
         store.clean_up_deleted_runs(&left);
     }
     println!(
-        "Deleted {deleted} run(s), removed {worktrees_removed} worktree(s) and {drafts_removed} draft image(s)."
+        "Deleted {deleted} run(s), removed {worktrees_removed} worktree(s) and {drafts_removed} unsent file(s)."
     );
     Ok(exit_code(EXIT_OK))
 }
@@ -7449,6 +7455,38 @@ mod tests {
         owner.base_branch = Some("main".to_owned());
         let store = SqliteStore::open(&root.join("data/state.db")).expect("open store");
         (store, owner)
+    }
+
+    #[test]
+    fn gc_deletes_the_parts_of_a_meeting_that_was_never_sent_and_no_others() {
+        let data = env::temp_dir().join(format!("dg-gc-parts-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&data).expect("create data");
+        let store = SqliteStore::open(&data.join("state.db")).expect("open store");
+        let now = std::time::SystemTime::now();
+        let part = |folder: &str, age_days: u64| {
+            let folder = data.join("attachments").join(folder);
+            fs::create_dir_all(&folder).expect("create folder");
+            let path = folder.join("part.md");
+            let file = fs::File::create(&path).expect("write part");
+            let age = std::time::Duration::from_secs(age_days * 24 * 60 * 60);
+            file.set_modified(now - age).expect("set age");
+            path
+        };
+        let [running, unsent, recent] = [(); 3].map(|()| uuid::Uuid::new_v4().to_string());
+        store
+            .insert_run(&test_run_record(&running, RunStatus::Running))
+            .expect("insert run");
+        let (of_running, unsent) = (part(&running, 30), part(&unsent, 8));
+        let (recent, picture) = (part(&recent, 1), part("draft", 8));
+        let unknown = part("somebody-elses-folder", 30);
+
+        let _ = handle_gc(&data, 0, true, true).expect("gc");
+
+        assert!(of_running.exists(), "a running session lost its parts");
+        assert!(!unsent.parent().expect("folder").exists());
+        assert!(!picture.exists());
+        assert!(recent.exists() && unknown.exists());
+        let _ = fs::remove_dir_all(&data);
     }
 
     #[test]

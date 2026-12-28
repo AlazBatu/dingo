@@ -3,7 +3,7 @@
 //!
 //! Every provider reads a message from stdin or HTTP, so only the context of the model limits its
 //! length. A longer meeting goes into files beside the pictures of the chat, which every agent of
-//! the session can read.
+//! the session can read, and nobody else. See `dingo_core::draft_parts` for a chat that is not there yet.
 use crate::attach::save_attachment;
 use std::path::Path;
 
@@ -19,7 +19,7 @@ pub(super) struct Attached {
     pub parts: usize,
 }
 
-/// `chat` is the session that the message is for, or `draft` when it starts one. `used` is what
+/// `chat` is the session that the message is for, or the ID of the draft that starts one. `used` is what
 /// the other meetings in the message take.
 pub(super) fn meeting(
     data_dir: &Path,

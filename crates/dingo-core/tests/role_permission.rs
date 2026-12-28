@@ -211,6 +211,7 @@ fn a_session_mode_override_does_not_lift_a_read_only_role() {
         model: None,
         effort: None,
         soul: None,
+        meeting_draft: None,
     };
 
     request(&stream, start("auditor"), run_completed);

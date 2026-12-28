@@ -6530,7 +6530,7 @@ def meeting_desk(browser, problems):
 
 
 def a_meeting(text="The words of the meeting", **more):
-    return dict(name="meeting-1_sync.md", title="Weekly", path="", content=text, **{"parts": 0, **more})
+    return dict(name="meeting-1_sync.md", title="Weekly", path="", content=text, **{"parts": 0, "draft": None, **more})
 
 
 def asked_for(route):
@@ -6641,8 +6641,8 @@ def test_every_message_box_has_its_own_pictures_and_quotes():
 
 
 def test_meetings_of_one_message_share_its_room():
-    """Two meetings attached at once: the second is measured with the first."""
-    problems = []
+    """Two meetings attached at once: the second is measured with the first, and its parts wait in the same place."""
+    problems, draft = [], "0b0e7a52-6f0d-4c1b-9a53-1f1a2b3c4d5e"
     with sync_playwright() as p:
         browser = launch(p)
         page, asked, _, starts = meeting_desk(browser, problems)
@@ -6658,9 +6658,9 @@ def test_meetings_of_one_message_share_its_room():
         box.press("Enter")
         expect(page.locator("#toast-host")).to_contain_text("The meeting is being attached")
         words = "ş" * 1000
-        first.fulfill(json=a_meeting(words))
+        first.fulfill(json=a_meeting(words, parts=3, draft=draft))
         second = page.wait_for(asked, 2)
-        assert asked_for(second) == ("draft", 2000)
+        assert asked_for(second) == (draft, 2000)
         # A meeting that cannot be read holds up nothing.
         second.fulfill(status=500, json=dict(error="no such file"))
         expect(page.locator(".toast.error")).to_contain_text("no such file")
@@ -6670,11 +6670,13 @@ def test_meetings_of_one_message_share_its_room():
         assert not starts
         box.press("Enter")
         sent = page.wait_for(starts)
+        assert sent.request.post_data_json["meeting_draft"] == draft
         # The message can go out again when the start fails.
         sent.fulfill(status=500, json=dict(error="no disk space"))
         expect(quotes).to_have_count(2)
         box.press("Enter")
         again = page.wait_for(starts, 2)
+        assert again.request.post_data_json["meeting_draft"] == draft
         again.fulfill(status=201, json=dict(ok=True, run_id="vega"))
         expect(page.locator(".run-title")).to_have_text("Vega")
         browser.close()

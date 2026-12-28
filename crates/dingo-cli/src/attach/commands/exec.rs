@@ -495,6 +495,7 @@ pub(crate) fn execute_input_action(
                     model: None,
                     effort: None,
                     soul: None,
+                    meeting_draft: None,
                 },
             ) {
                 state.awaiting_start = true;
@@ -551,6 +552,7 @@ pub(crate) fn execute_input_action(
                     model: None,
                     effort: None,
                     soul: None,
+                    meeting_draft: None,
                 },
             ) {
                 let via = parent_run_id.as_deref().map(short_id).unwrap_or("root");
@@ -1016,6 +1018,7 @@ pub(crate) fn execute_input_action(
                         model: None,
                         effort: None,
                         soul: None,
+                        meeting_draft: None,
                     },
                 ) {
                     state.awaiting_start = true;
@@ -1112,6 +1115,7 @@ pub(crate) fn execute_input_action(
                         model: None,
                         effort: None,
                         soul: None,
+                        meeting_draft: None,
                     },
                 ) {
                     failed = true;
@@ -1145,6 +1149,7 @@ pub(crate) fn execute_input_action(
                     model: None,
                     effort: None,
                     soul: None,
+                    meeting_draft: None,
                 },
             ) {
                 state.banner = Some(format!("Asking adviser ({provider})..."));
