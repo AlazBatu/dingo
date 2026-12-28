@@ -5257,8 +5257,8 @@
       var run = getRun(state.selectedId);
       var id = run ? run.id : null;
       if (filesState.runId !== id) {
-        /* An open file waits with its session, and so do unsaved edits and notes. */
-        if (openFile) heldFiles[openFile.runId] = openFile;
+        /* An open file waits with its session, and so do unsaved edits and notes. A page that runs ends. */
+        if (openFile) { endPage(openFile, true); heldFiles[openFile.runId] = openFile; }
         openFile = heldFiles[id] || null;
         delete heldFiles[id];
         document.getElementById('files-view').__sig = null;

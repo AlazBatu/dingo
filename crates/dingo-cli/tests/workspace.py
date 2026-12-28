@@ -5924,6 +5924,19 @@ def test_an_html_file_runs():
             expect(note).to_have_attribute("title", re.compile("socket 7"))
             page.evaluate("refuse = null")
 
+            # Another session ends it at once, and its file comes back with the buttons of a page that does not run.
+            # In a narrow window the panel lies over the list of sessions.
+            if width == 1360:
+                view.get_by_role("button", name=re.compile("^Run ")).click()
+                page.evaluate("tell({ page: 'p' }); tell({ image: '%s' })" % DOT)
+                expect(note).to_contain_text("press Esc twice")
+                page.click('.run-row[data-run-id="orion"]')
+                page.wait_for_function("ran[ran.length - 1].over")
+                page.click('.run-row[data-run-id="zephyr"]')
+                expect(still).to_be_visible()
+                expect(view.get_by_role("button", name=re.compile("^Run "))).to_be_visible()
+                expect(view.get_by_role("button", name="Stop", exact=True)).to_have_count(0)
+
             # Whatever takes the picture away ends the page. The next line it gets is enough.
             for leave in (lambda: view.get_by_label("All files").click(), lambda: page.click("#close-right-btn")):
                 view.get_by_role("button", name=re.compile("^Run ")).click()
