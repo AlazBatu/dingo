@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::alias;
 use crate::detect::{self, Finder, Span, Who};
+use crate::edit::{self, Before, Fate, Place};
 use crate::fold;
 use crate::leak::Search;
 use crate::number::{self, Style};
@@ -352,6 +353,31 @@ impl<'a> Masker<'a> {
             &text[..start],
             &text[start + value.len()..]
         )
+    }
+
+    /// Masks what the user has made of a file of the copy. An error has the places in `text` of
+    /// which nobody can say what they are.
+    pub fn edited(&mut self, before: &Before<'_>, text: &str) -> Result<String, Vec<usize>> {
+        let places = edit::join(before.places(text, self.vault), self.spans(text));
+        let unclear = places.iter().filter(|place| place.fate == Fate::Unclear);
+        let unclear: Vec<_> = unclear.map(|place| place.range.start).collect();
+        if !unclear.is_empty() {
+            return Err(unclear);
+        }
+        let mut turned = String::new();
+        let mut end = 0;
+        for Place { range, fate } in places {
+            turned.push_str(&text[end..range.start]);
+            end = range.end;
+            match fate {
+                Fate::Copy(form) => turned.push_str(&form),
+                Fate::Hide(who, label) => {
+                    turned.push_str(&self.replace_with(who, &text[range], &label));
+                }
+                Fate::Unclear => {}
+            }
+        }
+        Ok(turned + &text[end..])
     }
 
     fn spans(&self, text: &str) -> Vec<Span> {
