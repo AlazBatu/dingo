@@ -127,6 +127,16 @@ pub fn list<'a>(
     all.into_iter().map(|(_, one)| one).collect()
 }
 
+/// Whether `word` is ordinary Turkish, whatever its capitals. Many names are too.
+pub(crate) fn is_word(word: &str) -> bool {
+    words::is_known(word, Letters::Turkish)
+}
+
+/// Whether people have `word` as their name.
+pub(crate) fn is_name(word: &str) -> bool {
+    words::is_a_name(word, Letters::Turkish)
+}
+
 /// How a text is to be read. One of some length without any letter that only Turkish has was typed
 /// without them: `musteri` is meant to be `müşteri`.
 fn letters_of(text: &str) -> Letters {
