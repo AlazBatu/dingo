@@ -579,7 +579,9 @@ impl Walk {
             let parts = [parts, std::slice::from_ref(&name)].concat();
             let kind = entry.file_type()?;
             let skipped = name.starts_with(['.', '~']) || name == RULES_FILE;
-            if skipped || !is_text || kind.is_symlink() {
+            // Links, and pipes and devices, which would never come to an end.
+            let is_special = !kind.is_dir() && !kind.is_file();
+            if skipped || !is_text || is_special {
                 self.left_out.push(parts);
             } else if kind.is_dir() {
                 self.add(&entry.path(), &parts)?;
