@@ -3,10 +3,11 @@
 
 mod common;
 
+use std::fs;
 use std::io::Write as _;
 
 use common::{holds, Desk, KEY};
-use dingo_mask::columns::{self, Answer, Column, Columns, Guess, Header, Holds, Place};
+use dingo_mask::columns::{self, Answer, Column, Columns, Guess, Holds, Place};
 use dingo_mask::{mask, unmask, Existing, Key, KeySource, Report, Rules, Vault};
 
 const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
@@ -111,10 +112,18 @@ fn only(column: &str, place: Place, holds: Holds) -> Answer {
     }
 }
 
-/// The rules after the user gave `answers`, written to a file and read again.
+/// Confirms all header rows as [`columns::read`] says them.
+fn confirm(desk: &Desk, rules: &mut Rules) -> Columns {
+    let columns = read(desk, rules);
+    let places: Vec<_> = columns.tables.iter().map(|one| one.place.clone()).collect();
+    columns::confirm(&desk.path("real"), &columns, &places, rules).unwrap()
+}
+
+/// The rules after the user confirmed all header rows and gave `answers`, written to a file and read
+/// again.
 fn answered(desk: &Desk, rules: &Rules, answers: &[Answer]) -> Rules {
     let mut rules = rules.clone();
-    columns::answer(&read(desk, &rules), answers, &mut rules).unwrap();
+    columns::answer(&confirm(desk, &mut rules), answers, &mut rules).unwrap();
     let file = desk.path("safe/dingo-mask.toml");
     rules.write(&file).unwrap();
     Rules::read(&file).unwrap()
@@ -212,12 +221,12 @@ fn a_header_in_row_3_is_found_and_the_copy_is_made_with_it() {
     desk.write("real/b.csv", text);
     let columns = read(&desk, &Rules::default());
     assert!(columns.refused.is_empty(), "{:?}", columns.refused);
-    let headers: Vec<_> = columns
-        .tables
-        .iter()
-        .map(|one| (one.header_row, one.header))
-        .collect();
-    assert_eq!(headers, [(3, Header::Found); 2]);
+    let rows = |columns: &Columns| -> Vec<_> {
+        let tables = columns.tables.iter();
+        tables.map(|one| (one.header_row, one.confirmed)).collect()
+    };
+    assert_eq!(rows(&columns), [(3, false); 2]);
+    assert_eq!(columns.tables[1].headings(), ["Yetkili", "Adet", "Oran"]);
     assert_eq!(column(&columns, "Yetkili").places.len(), 2);
 
     let answers = [
@@ -227,10 +236,7 @@ fn a_header_in_row_3_is_found_and_the_copy_is_made_with_it() {
     ];
     let rules = answered(&desk, &Rules::default(), &answers);
     let again = read(&desk, &rules);
-    assert!(again
-        .tables
-        .iter()
-        .all(|one| (one.header_row, one.header) == (3, Header::Given)));
+    assert_eq!(rows(&again), [(3, true); 2]);
     assert_eq!(unanswered(&again), ["Bölge"]);
     let report = there_and_back(&desk, &rules);
     assert!(report.refused.is_empty());
@@ -256,8 +262,8 @@ fn the_caller_can_name_another_header_row() {
     rules.set_header_row(&here, 2).unwrap();
     let columns = read(&desk, &rules);
     assert_eq!(
-        (columns.tables[0].header_row, columns.tables[0].header),
-        (2, Header::Given)
+        (columns.tables[0].header_row, columns.tables[0].confirmed),
+        (2, false)
     );
     assert_eq!(unanswered(&columns), ["Yetkili", "Bölge", "Adet"]);
     let rules = answered(&desk, &rules, &[all("Yetkili", Holds::Person)]);
@@ -274,25 +280,30 @@ fn the_caller_can_name_another_header_row() {
     assert!(rules.clone().set_header_row(&here, 0).is_err());
 }
 
-/// Where masking would look for the names in another row, an old answer does not count.
+/// An answer about every table waits until the header of a new one is confirmed.
 #[test]
-fn a_known_column_below_a_title_is_unanswered_until_its_row_is_known() {
+fn a_known_column_of_a_new_table_is_hidden_until_the_row_is_confirmed() {
     let desk = Desk::in_process("");
     desk.write("real/a.csv", "Yetkili;Adet\nAyşe Yılmaz;1\n");
     let answers = [all("Yetkili", Holds::Person), all("Adet", Holds::Keep)];
     let rules = answered(&desk, &Rules::default(), &answers);
-    desk.write("real/b.csv", "Rapor\nYetkili;Adet\nKaan Uslu;2\n");
+    desk.write("real/b.csv", "Rapor\nYetkili;Adet\nKaan Uslu;271828\n");
     let columns = read(&desk, &rules);
     assert_eq!(unanswered(&columns), ["Yetkili", "Adet"]);
-    let answers: Vec<_> = column(&columns, "Adet")
-        .places
+    let places = &column(&columns, "Adet").places;
+    let places: Vec<_> = places
         .iter()
-        .map(|one| &one.answer)
+        .map(|one| (one.confirmed, &one.answer))
         .collect();
-    assert_eq!(answers, [&Some(Holds::Keep), &None]);
-    // Without a new answer the row is kept all the same.
+    assert_eq!(places, [(true, &Some(Holds::Keep)), (false, &None)]);
+    there_and_back(&desk, &rules);
+    let copy = desk.read("masked/b.csv");
+    assert_eq!(holds(&copy, &["Yetkili", "Adet", "271828"]), None);
+    // After that no new answer is needed.
     let rules = answered(&desk, &rules, &[]);
     assert!(unanswered(&read(&desk, &rules)).is_empty());
+    there_and_back(&desk, &rules);
+    assert!(desk.text("masked/b.csv").contains("\nYetkili;Adet\nKişi_"));
 }
 
 #[test]
@@ -357,16 +368,14 @@ fn two_hundred_columns() {
     let row = |sign: &str| (0..200).map(|at| format!("{sign}{at}")).collect::<Vec<_>>();
     let text = [names.join(";"), row("x").join(";"), row("y").join(";")].join("\n");
     desk.write("real/a.csv", &text);
-    let mut confirmed = Rules::default();
-    confirmed.set_header_row(&place("a.csv", None), 1).unwrap();
-    let columns = read(&desk, &confirmed);
+    let columns = read(&desk, &Rules::default());
     assert_eq!(columns.columns.len(), 200);
     assert_eq!(columns.columns[199].examples, ["x199", "y199"]);
     let answers = columns
         .columns
         .iter()
         .map(|one| all(&one.name, Holds::Keep));
-    let rules = answered(&desk, &confirmed, &answers.collect::<Vec<_>>());
+    let rules = answered(&desk, &Rules::default(), &answers.collect::<Vec<_>>());
     assert!(unanswered(&read(&desk, &rules)).is_empty());
     there_and_back(&desk, &rules);
     assert_eq!(desk.text("masked/a.csv"), text);
@@ -416,7 +425,6 @@ fn guesses() {
         ("Bilgi", ["ayse@ornek.com", "kaan@ornek.com"], Guess::Hide),
         ("Açıklama", ["Ayşe aradı", "gelecek"], Guess::Unsure),
         ("Puan", ["3", "4"], Guess::Unsure),
-        // An answer would show this heading.
         ("Ayşe Yılmaz", ["3", "4"], Guess::Unsure),
     ] {
         let desk = Desk::in_process("");
@@ -493,12 +501,7 @@ fn hard_names_come_back_from_the_file_as_they_were() {
     let here = HARD.iter().enumerate();
     let here = here.map(|(at, name)| only(name, first.clone(), of(at + 1)));
     let answers: Vec<_> = everywhere.chain(here).collect();
-    // Nobody but the user can say that these are headings.
-    let mut rules = Rules::default();
-    for table in &columns.tables {
-        rules.set_header_row(&table.place, 1).unwrap();
-    }
-    let rules = answered(&desk, &rules, &answers);
+    let rules = answered(&desk, &Rules::default(), &answers);
     let again = read(&desk, &rules);
     for (at, name) in HARD.iter().enumerate() {
         let found: Vec<_> = column(&again, name)
@@ -544,28 +547,37 @@ fn one_file_can_have_an_answer_of_its_own() {
             answer_of(&read(&desk, &rules), "a.csv"),
             Some(Holds::Company)
         );
-        assert!(!rules.to_toml().unwrap().contains("a.csv,/}\""));
     }
 }
 
 #[test]
-fn a_new_column_is_unanswered_and_hidden() {
+fn a_table_with_a_new_column_is_asked_about_again_and_keeps_its_answers() {
     let desk = Desk::in_process("");
-    desk.write("real/a.csv", "Yetkili;Adet\nAyşe Yılmaz;1\n");
-    let answers = [all("Yetkili", Holds::Person), all("Adet", Holds::Keep)];
+    desk.write("real/a.csv", "Yetkili;Adet\nAyşe Yılmaz;271828\n");
+    let here = |name| place(name, None);
+    let answers = [
+        all("Yetkili", Holds::Person),
+        only("Adet", here("a.csv"), Holds::Keep),
+    ];
     let rules = answered(&desk, &Rules::default(), &answers);
     assert!(unanswered(&read(&desk, &rules)).is_empty());
-    desk.write(
-        "real/a.csv",
-        "Yetkili;Adet;Prim Notu\nAyşe Yılmaz;1;gizli kalsın\n",
-    );
-    desk.write("real/yeni.csv", "adet\n2\n");
+    let new = "Yetkili;Adet;Prim Notu\nAyşe Yılmaz;271828;gizli kalsın\n";
+    desk.write("real/a.csv", new);
     let columns = read(&desk, &rules);
-    assert_eq!(unanswered(&columns), ["Prim Notu"]);
-    assert!(column(&columns, "Adet").is_answered());
+    assert!(!columns.tables[0].confirmed);
+    assert_eq!(unanswered(&columns), ["Yetkili", "Adet", "Prim Notu"]);
     there_and_back(&desk, &rules);
     let copy = desk.read("masked/a.csv");
-    assert_eq!(holds(&copy, &["gizli", "Prim"]), None);
+    let hidden = ["gizli", "Prim", "Yetkili", "Adet", "271828"];
+    assert_eq!(holds(&copy, &hidden), None);
+
+    let rules = answered(&desk, &rules, &[]);
+    assert_eq!(unanswered(&read(&desk, &rules)), ["Prim Notu"]);
+    there_and_back(&desk, &rules);
+    let copy = desk.text("masked/a.csv");
+    assert!(copy.starts_with("Yetkili;Adet;Sütun_"), "{copy}");
+    assert!(copy.contains(";271828;"), "{copy}");
+    assert_eq!(holds(copy.as_bytes(), &["gizli", "Prim"]), None);
 }
 
 #[test]
@@ -606,7 +618,8 @@ fn a_wrong_answer_changes_nothing() {
     let desk = Desk::in_process("");
     desk.write("real/a.csv", "Yetkili\nAyşe Yılmaz\n");
     desk.write("real/b.csv", "Selin\n1\n");
-    let columns = read(&desk, &Rules::default());
+    let mut confirmed = Rules::default();
+    let columns = confirm(&desk, &mut confirmed);
     let good = all("Yetkili", Holds::Person);
     for wrong in [
         all("Yetkilli", Holds::Person),
@@ -615,7 +628,7 @@ fn a_wrong_answer_changes_nothing() {
         only("Selin", place("yok.csv", None), Holds::Keep),
         all("Selin", Holds::Kind("Sicil No".to_owned())),
     ] {
-        let mut rules = Rules::default();
+        let mut rules = confirmed.clone();
         let err = columns::answer(&columns, &[good.clone(), wrong], &mut rules).unwrap_err();
         let said = format!("{err} {err:?}");
         assert!(said.contains("number 2"), "{said}");
@@ -624,10 +637,7 @@ fn a_wrong_answer_changes_nothing() {
             None,
             "{said}"
         );
-        assert_eq!(
-            rules.to_toml().unwrap(),
-            Rules::default().to_toml().unwrap()
-        );
+        assert_eq!(rules.to_toml().unwrap(), confirmed.to_toml().unwrap());
     }
 }
 
@@ -668,10 +678,16 @@ fn nothing_real_is_in_debug_output_or_errors() {
         Holds::Person,
     )];
     let doubt = columns::answer(&columns, &answers, &mut Rules::default()).unwrap_err();
-    let mut rules = Rules::default();
-    rules.set_header_row(&place("Selin.csv", None), 1).unwrap();
-    let rules = answered(&desk, &rules, &answers);
+    let rules = answered(&desk, &Rules::default(), &answers);
     let mut said = format!("{doubt} {doubt:?}");
+    desk.write("real/Selin.csv", "Ayşe Yılmaz;1\n");
+    for place in [place("Selin.csv", None), place("Selin", Some("Selin"))] {
+        let real = desk.path("real");
+        let confirmed = columns::confirm(&real, &columns, &[place], &mut rules.clone());
+        let changed = confirmed.unwrap_err();
+        assert!(changed.to_string().contains("number 1"), "{changed}");
+        said += &format!("{changed} {changed:?}");
+    }
     said += &format!("{columns:?} {columns:#?} {answers:?} {rules:?}");
     said += &format!(
         "{:?} {:?}",
@@ -685,6 +701,9 @@ fn nothing_real_is_in_debug_output_or_errors() {
         "[[file]]\nmatch = \"*\"\nSelin = \"keep\"",
         "[[file]]\nmatch = \"*\"\nheader_row = \"Selin\"",
         "[[file]]\nmatch = \"*\"\nother_text = \"Selin\"",
+        "[[file]]\nmatch = \"*\"\nheader_row = 1\nheadings = \"Selin\"",
+        "[[file]]\nmatch = \"*\"\nheadings = [\"Selin\"]",
+        "only_confirmed = \"Selin\"",
         "[[file]]\nmatch = \"Selin[\"",
         "[[file]]\nmatch = \"*\"\n[file.columns]\n[Selin]\n[Selin]",
         "[[file]]\nmatch = \"*\"\nmatch.Selin = 1",
@@ -703,190 +722,415 @@ fn nothing_real_is_in_debug_output_or_errors() {
     assert!(said.contains("line 3: a column needs one of"), "{said}");
 }
 
-/// The first row of these tables is no header, or the header has too few names to be seen.
+/// What a user can have confirmed as a heading somewhere, and what the first rows below have too.
+const WORDS: [&str; 16] = [
+    "Müdür",
+    "Kod",
+    "Kanser",
+    "Yetkili",
+    "Toni",
+    "Tutar",
+    "Zeynep Kaya",
+    "Vestel",
+    "52000",
+    "1985",
+    "Migren",
+    "Ankara",
+    "Gün Kalan",
+    "Cari Müdür",
+    "Tanı",
+    "Adet",
+];
+
+/// Checks that every cell of the first row is one pseudonym in both copies of `real/b`.
+fn assert_first_row_is_hidden(desk: &Desk, cells: usize) {
+    let is_hidden = |cell: &str| {
+        let parts = cell.split_once('_');
+        parts.is_some_and(|(label, digits)| {
+            let digits = digits.split('v').next().unwrap();
+            ["Sütun", "Sayı", "Değer", "Kişi", "Firma"].contains(&label)
+                && digits.bytes().all(|byte| byte.is_ascii_digit())
+        })
+    };
+    let csv = desk.text("masked/b.csv");
+    let csv: Vec<_> = csv.lines().next().unwrap().split(';').collect();
+    let xlsx = unpacked(&desk.read("masked/b.xlsx"));
+    let row = xlsx.split("<row>").nth(1).unwrap().split("</row>").next();
+    let texts = row.unwrap().split("</c>").filter(|cell| cell.contains('>'));
+    let text = |cell: &str| {
+        let cell = cell.trim_end_matches(|c| c != '<').trim_end_matches('<');
+        let cell = cell.trim_end_matches("</is>").trim_end_matches("</t>");
+        let cell = cell.trim_end_matches("</v>");
+        cell.rsplit('>').next().unwrap().to_owned()
+    };
+    let xlsx: Vec<_> = texts.map(text).collect();
+    assert_eq!((csv.len(), xlsx.len()), (cells, cells), "{xlsx:?}");
+    for cell in csv.into_iter().chain(xlsx.iter().map(String::as_str)) {
+        assert!(is_hidden(cell), "{cell}");
+    }
+}
+
+/// Writes `rows` to `real/b.csv` and `real/b.xlsx`.
+fn write_both(desk: &Desk, rows: &[Vec<String>]) {
+    let lines: Vec<_> = rows.iter().map(|row| row.join(";")).collect();
+    desk.write("real/b.csv", lines.join("\n"));
+    let rows: Vec<Vec<&str>> = rows
+        .iter()
+        .map(|row| row.iter().map(String::as_str).collect())
+        .collect();
+    let rows: Vec<&[&str]> = rows.iter().map(Vec::as_slice).collect();
+    desk.write("real/b.xlsx", workbook(&[("Ocak", &rows)], &[]));
+}
+
+/// A desk with a file whose confirmed headings are [`WORDS`], each shown with its numbers.
+fn desk_with_words() -> (Desk, Rules) {
+    let desk = Desk::in_process("");
+    let numbers = ["1"; WORDS.len()].join(";");
+    desk.write("real/a.csv", format!("{}\n{numbers}\n", WORDS.join(";")));
+    let answers = WORDS.map(|word| all(word, Holds::Keep));
+    let rules = answered(&desk, &Rules::default(), &answers);
+    (desk, rules)
+}
+
+/// Tries every answer about the columns that only stand in tables without a confirmed header.
+fn assert_nothing_can_be_answered(columns: &Columns, rules: &Rules) {
+    let before = rules.to_toml().unwrap();
+    for one in &columns.columns {
+        let unconfirmed = one.places.iter().filter(|one| !one.confirmed);
+        let places = unconfirmed.map(|one| Some(one.place.clone()));
+        let everywhere = (!one.can_be_answered()).then_some(None);
+        for place in places.chain(everywhere) {
+            let answer = Answer {
+                place,
+                ..all(&one.name, Holds::Code)
+            };
+            let mut rules = rules.clone();
+            let err = columns::answer(columns, &[answer], &mut rules).unwrap_err();
+            assert!(err.to_string().ends_with("is not confirmed"), "{err}");
+            assert!(rules.to_toml().unwrap() == before);
+        }
+    }
+}
+
+/// Also where each word of the row is a heading that the user confirmed in another file.
 #[test]
-fn no_row_with_data_is_shown_as_a_header() {
-    const REAL: [&str; 12] = [
-        "Zeynep",
-        "Kaya",
-        "Kanser",
-        "52000",
-        "Selin",
-        "Müdür",
-        "Ankara",
-        "Vestel",
-        "Kronik",
-        "0532",
-        "ornek.com",
-        "Migren",
-    ];
-    for rows in [
-        &["Zeynep Kaya;Kanser;52000", "Kaan Uslu;Grip;41000"][..],
-        &["Zeynep;Kanser;Ankara", "Kaan;Grip;Ege"],
-        &["Zeynep;Müdür", "Kaan;Sekreter"],
-        &["Müdür;Kronik", "Müdür;Kapalı", "Sekreter;Açık"],
-        &["Vestel A.Ş.;Migren", "Örnek Gıda A.Ş.;Grip"],
-        &["0532 123 45 67;Migren", "0533 123 45 67;Grip"],
-        &["selin@ornek.com;Migren;1", "kaan@ornek.com;Grip;2"],
-        &["Ad;;", "Zeynep Kaya;Kanser;52000", "Kaan Uslu;Grip;41000"],
-        &["Ad;;", "Zeynep;Kanser;Kronik", "Kaan;Grip;Yeni"],
-        &[
-            "Rapor",
-            "",
-            "Zeynep Kaya;Kanser;52000",
-            "Kaan Uslu;Grip;41000",
-        ],
-        &[
-            "Ad;Tanı;;;",
-            "Zeynep;Kanser;Kronik;Ankara;Migren",
-            "Kaan;Grip;Yeni;Ege;Yok",
-        ],
+fn nothing_of_a_row_is_shown_before_it_is_confirmed() {
+    let (desk, rules) = desk_with_words();
+    let mut seed = 7_u32;
+    let mut random = |below: usize| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 8) as usize % below
+    };
+    for _ in 0..common::cases(40) {
+        let width = 1 + random(5);
+        let words = (0..2 * width).map(|_| WORDS[random(WORDS.len())].to_owned());
+        let words: Vec<_> = words.collect();
+        let rows: Vec<_> = words.chunks(width).map(<[_]>::to_vec).collect();
+        write_both(&desk, &rows);
+        let columns = read(&desk, &rules);
+        let confirmed: Vec<_> = columns.tables.iter().map(|one| one.confirmed).collect();
+        assert_eq!(confirmed, [true, false, false]);
+        assert_nothing_can_be_answered(&columns, &rules);
+        // An answer about the file with the header does not reach the others.
+        let everywhere = WORDS.map(|word| all(word, Holds::Text));
+        let mut rules = rules.clone();
+        columns::answer(&columns, &everywhere, &mut rules).unwrap();
+        there_and_back(&desk, &rules);
+        assert_first_row_is_hidden(&desk, width);
+    }
+}
+
+/// These went through as usual headings when their words decided.
+#[test]
+fn no_name_is_shown_before_its_row_is_confirmed() {
+    let names = include_str!("../src/suspects/names.txt").lines();
+    let names = names.filter(|line| !line.starts_with('#'));
+    let names = names.flat_map(str::split_whitespace);
+    let names: Vec<_> = names.map(|name| name.trim_end_matches('*')).collect();
+    assert!(names.len() > 4000, "{}", names.len());
+    let mut row: Vec<_> = names
+        .iter()
+        .enumerate()
+        .map(|(at, name)| format!("{name}{}", ["", " Kalan", " Müdür"][at % 3]))
+        .collect();
+    row.extend(
+        [
+            "Dmitri Volkov",
+            "Şevki Kalan",
+            "Gün Kalan",
+            "Toni Kalan",
+            "Kodi Kalan",
+            "Ayu Kalan",
+            "Cari Müdür",
+            "Yetkili",
+            "Müşteri No",
+        ]
+        .map(str::to_owned),
+    );
+    let width = row.len();
+    let desk = Desk::in_process("");
+    write_both(&desk, &[row, vec!["1".to_owned(); width]]);
+    let columns = read(&desk, &Rules::default());
+    assert!(columns.columns.iter().all(|one| !one.can_be_answered()));
+    // The guess is there to be seen, and nobody can take it over.
+    let known = column(&columns, "Müşteri No");
+    assert_eq!(known.guess, Guess::Hide);
+    let taken = all(&known.name, known.guess.holds().unwrap());
+    let mut rules = Rules::default();
+    assert!(columns::answer(&columns, &[taken], &mut rules).is_err());
+    there_and_back(&desk, &rules);
+    assert_first_row_is_hidden(&desk, width);
+}
+
+#[test]
+fn a_confirmed_table_that_lost_its_header_is_hidden() {
+    let head = ["Yetkili", "Müdür", "Kod", "Tutar"]
+        .map(str::to_owned)
+        .to_vec();
+    let below = ["Kaan Uslu", "Elif", "3", "4"].map(str::to_owned).to_vec();
+    for first in [
+        ["Toni Kalan", "Zeynep", "52000", "1985"],
+        ["Zeynep Kaya", "Müdür", "Kod", "Tutar"],
+        // Only words of the header, but not all of them.
+        ["Müdür", "Müdür", "Kod", "Tutar"],
+        ["Kod", "Kod", "Kod", "Kod"],
     ] {
         let desk = Desk::in_process("");
-        desk.write("real/a.csv", rows.join("\n"));
-        let cells: Vec<Vec<&str>> = rows.iter().map(|row| row.split(';').collect()).collect();
-        let cells: Vec<&[&str]> = cells.iter().map(Vec::as_slice).collect();
-        desk.write("real/b.xlsx", workbook(&[("Ocak", &cells)], &[]));
-        let columns = read(&desk, &Rules::default());
-        assert!(
-            columns
-                .tables
-                .iter()
-                .all(|one| one.header == Header::Doubtful),
-            "{rows:?}"
-        );
-        // What a screen does that takes over every guess.
-        let guessed = columns.columns.iter().filter(|one| one.can_be_answered());
-        let guessed = guessed.filter_map(|one| Some(all(&one.name, one.guess.holds()?)));
-        let guessed: Vec<_> = guessed.collect();
-        let rules = answered(&desk, &Rules::default(), &guessed);
+        let first = first.map(str::to_owned).to_vec();
+        write_both(&desk, &[head.clone(), first.clone(), below.clone()]);
+        let answers: Vec<_> = head.iter().map(|name| all(name, Holds::Keep)).collect();
+        let rules = answered(&desk, &Rules::default(), &answers);
         there_and_back(&desk, &rules);
-        let copies = desk.text("masked/a.csv") + &unpacked(&desk.read("masked/b.xlsx"));
-        assert_eq!(holds(copies.as_bytes(), &REAL), None, "{rows:?}: {copies}");
-        // One that hides them by name is told, and nothing is written.
-        for one in &columns.columns {
-            assert!(!one.can_be_answered());
-            for place in [None, Some(one.places[0].place.clone())] {
-                let answer = Answer {
-                    place,
-                    ..all(&one.name, Holds::Code)
-                };
-                let mut rules = Rules::default();
-                let err = columns::answer(&columns, &[answer], &mut rules).unwrap_err();
-                assert_eq!(holds(err.to_string().as_bytes(), &REAL), None, "{err}");
-                assert!(rules.to_toml().unwrap() == Rules::default().to_toml().unwrap());
-            }
-        }
-        // The doubt stays until somebody names the row.
-        assert_eq!(read(&desk, &rules).tables[0].header, Header::Doubtful);
+        assert!(desk
+            .text("masked/b.csv")
+            .starts_with("Yetkili;Müdür;Kod;Tutar\n"));
+
+        write_both(&desk, &[first, below.clone()]);
+        // Masking does not depend on somebody who reads the columns before.
+        there_and_back(&desk, &rules);
+        assert_first_row_is_hidden(&desk, 4);
+        let copies = desk.text("masked/b.csv") + &unpacked(&desk.read("masked/b.xlsx"));
+        assert_eq!(holds(copies.as_bytes(), &["Kaan", "Uslu", "Elif"]), None);
+        let columns = read(&desk, &rules);
+        assert!(columns.tables.iter().all(|one| !one.confirmed));
+        assert_nothing_can_be_answered(&columns, &rules);
     }
 }
 
-/// Takes over every guess for `rows`, as a screen can do with one press, and gives the copy.
-fn with_every_guess(rows: &[String], rules: &Rules) -> (Header, String) {
+/// Tables and pivot tables of a workbook repeat the headings outside the cells.
+#[test]
+fn a_hidden_sheet_shows_no_heading_in_its_table() {
     let desk = Desk::in_process("");
-    desk.write("real/a.csv", rows.join("\n"));
-    let columns = read(&desk, rules);
-    let answers = columns.columns.iter().filter(|one| one.can_be_answered());
-    let answers = answers.filter_map(|one| Some(all(&one.name, one.guess.holds()?)));
-    let rules = answered(&desk, rules, &answers.collect::<Vec<_>>());
+    let open: &[&[&str]] = &[&["Müdür"], &["1"]];
+    desk.write("real/a.xlsx", workbook(&[("Ocak", open)], &[]));
+    let rules = answered(&desk, &Rules::default(), &[all("Müdür", Holds::Keep)]);
+    let more = [
+        (
+            "xl/worksheets/_rels/sheet2.xml.rels",
+            "<Relationships><Relationship Id=\"t\" Target=\"../tables/table1.xml\"/></Relationships>",
+        ),
+        (
+            "xl/tables/table1.xml",
+            "<table name=\"Tablo1\" displayName=\"Tablo1\" ref=\"A1:B2\"><tableColumns>\
+             <tableColumn name=\"Müdür\"/><tableColumn name=\"Zeynep\"/></tableColumns></table>",
+        ),
+    ];
+    let data: &[&[&str]] = &[&["Müdür", "Zeynep"], &["Sekreter", "Kaan"]];
+    let sheets = [("Ocak", open), ("Mart", data)];
+    desk.write("real/a.xlsx", workbook(&sheets, &more));
+    let confirmed = read(&desk, &rules);
+    let confirmed: Vec<_> = confirmed.tables.iter().map(|one| one.confirmed).collect();
+    assert_eq!(confirmed, [true, false]);
     there_and_back(&desk, &rules);
-    (columns.tables[0].header, desk.text("masked/a.csv"))
-}
-
-/// However many words of headings stand beside it, a value is never taken for one.
-#[test]
-fn no_guess_shows_a_value_of_the_first_row() {
-    let values = [
-        "Dmitri Volkov",
-        "Vestel",
-        "Volkov Şirketi",
-        "Nguyen",
-        "Ayşe",
-        "Veli",
-        "Yılmaz Bayi",
-        "Ankara Bölgesi",
-        "Acme Yetkili Bayi",
-        "Kanser",
-        "Personel Volkov",
-        "Kod 4512",
-        "52000",
-        "Tutar 52000",
-        "1985",
-        "Doktor Schmidt",
-        "Müşteri-Volkov",
-        "VolkovFirma",
-        "Şevki Kalan",
-        "ŞEVKİ MÜDÜR",
-        "Değer Kalan",
-        "山田",
-    ];
-    let below = [
-        ("Örnek Gıda A.Ş.", "Deneme Tekstil Ltd. Şti."),
-        ("Kaan Uslu", "Elif Karataş"),
-        ("3", "4"),
-        ("Kapalı", "Bekliyor"),
-    ];
-    let cases = values.iter().enumerate().flat_map(|(at, value)| {
-        let rows = [
-            format!("{value};Satış Temsilcisi;Bölge;Tutar;Adet"),
-            format!("Yetkili;Firma;{value};Tarih;Durum"),
-            format!("{value};Yetkili Bayi"),
-            (*value).to_owned(),
-        ];
-        rows.into_iter()
-            .zip(at..)
-            .map(move |(row, at)| (value.to_lowercase(), row, at))
-    });
-    for (value, row, at) in cases {
-        let (one, two) = below[at % below.len()];
-        let line = |cell: &str| vec![cell; row.split(';').count()].join(";");
-        let rows = [row.clone(), line(one), line(two)];
-        let is_shown = |copy: &str| copy.lines().next().unwrap().to_lowercase().contains(&value);
-        let (header, copy) = with_every_guess(&rows, &Rules::default());
-        assert!(!is_shown(&copy), "{row}: {copy}");
-        assert_eq!(header, Header::Doubtful, "{row}");
-        // The file had a header once, and the rules still name its row.
-        let mut rules = Rules::default();
-        rules.set_header_row(&place("a.csv", None), 1).unwrap();
-        let (_, copy) = with_every_guess(&rows, &rules);
-        assert!(!is_shown(&copy), "{row}: {copy}");
-    }
+    let copy = unpacked(&desk.read("masked/a.xlsx"));
+    assert!(copy.contains("tableColumn name=\"Sütun_"), "{copy}");
+    // Only the cell of the open sheet has it.
+    assert_eq!(copy.matches("Müdür").count(), 1, "{copy}");
+    assert_eq!(
+        holds(copy.as_bytes(), &["Zeynep", "Sekreter", "Kaan"]),
+        None
+    );
 }
 
 #[test]
-fn usual_headings_need_no_confirmation() {
-    for row in [
-        "Yetkili;Müşteri;Tutar;Adet;Tarih;Durum;Not",
-        "Müşteri Adı;Sipariş No;Sipariş Tarihi;Birim Fiyat (TL);KDV %;Açıklama",
-        "ADI SOYADI;TELEFON;E-POSTA;ADRES;DOĞUM TARİHİ",
-        "Customer Name;Order Date;Quantity;Unit Price;Total Amount;Status",
-        "Ürün Kodu;Ürün Adı;Stok Miktarı;Depo;Satış Temsilcisi;Bölge",
-    ] {
-        let below = vec!["1"; row.split(';').count()].join(";");
-        let (header, _) = with_every_guess(&[row.to_owned(), below], &Rules::default());
-        assert_eq!(header, Header::First, "{row}");
-    }
-}
-
-#[test]
-fn a_doubtful_header_can_be_confirmed() {
+fn several_tables_are_confirmed_at_once_or_none() {
     let desk = Desk::in_process("");
     desk.write("real/a.csv", "Zırva;Fıstık\n3;5\n");
+    desk.write("real/b.csv", "Rapor\nZırva;Tutar\n3;1.234,50\n4;20\n");
+    let sheets: &[(&str, &[&[&str]])] = &[
+        ("Ocak", &[&["Zırva"], &["3"]]),
+        ("Mart", &[&["Kaan Uslu"], &["3"]]),
+    ];
+    desk.write("real/c.xlsx", workbook(sheets, &[]));
+    let real = desk.path("real");
     let mut rules = Rules::default();
     let columns = read(&desk, &rules);
-    assert_eq!(columns.tables[0].header, Header::Doubtful);
-    assert!(columns
-        .columns
-        .iter()
-        .all(|one| one.guess == Guess::Unsure && !one.can_be_answered()));
-    rules.set_header_row(&place("a.csv", None), 1).unwrap();
-    let rules = answered(&desk, &rules, &[all("Zırva", Holds::Keep)]);
-    let columns = read(&desk, &rules);
-    assert_eq!(columns.tables[0].header, Header::Given);
-    assert_eq!(unanswered(&columns), ["Fıstık"]);
-    there_and_back(&desk, &rules);
+    let shown = [
+        place("a.csv", None),
+        place("b.csv", None),
+        place("c.xlsx", Some("Ocak")),
+    ];
+
+    // One file gets another first row after it was shown.
+    desk.write("real/b.csv", "Rapor\nToni;Tutar\n3;1.234,50\n4;20\n");
+    let err = columns::confirm(&real, &columns, &shown, &mut rules).unwrap_err();
+    assert!(err.to_string().contains("number 2"), "{err}");
+    fs::remove_file(real.join("b.csv")).unwrap();
+    assert!(columns::confirm(&real, &columns, &shown, &mut rules).is_err());
+    let missing = [shown[0].clone(), place("yok.csv", None)];
+    let err = columns::confirm(&real, &columns, &missing, &mut rules).unwrap_err();
+    assert!(err.to_string().contains("number 2"), "{err}");
+    // A row that the caller names without having seen it.
+    let mut other = columns.clone();
+    other.tables[0].header_row = 2;
+    assert!(columns::confirm(&real, &other, &shown[..1], &mut rules).is_err());
+    let nothing = Rules::default().to_toml().unwrap();
+    assert_eq!(rules.to_toml().unwrap(), nothing);
+
+    desk.write("real/b.csv", "Rapor\nZırva;Tutar\n3;1.234,50\n4;20\n");
+    let columns = columns::confirm(&real, &columns, &shown, &mut rules).unwrap();
+    let confirmed: Vec<_> = columns.tables.iter().map(|one| one.confirmed).collect();
+    assert_eq!(confirmed, [true, true, true, false]);
+    let answers = [all("Zırva", Holds::Keep), all("Tutar", Holds::Multiply)];
+    columns::answer(&columns, &answers, &mut rules).unwrap();
+    assert_eq!(unanswered(&read(&desk, &rules)), ["Fıstık", "Kaan Uslu"]);
+    // The decimal sign was kept with the row.
+    assert_eq!(there_and_back(&desk, &rules).not_numbers, 0);
     assert!(desk.text("masked/a.csv").starts_with("Zırva;Sütun_"));
+    assert!(desk.text("masked/b.csv").contains("\nZırva;Tutar\n3;"));
+    // To confirm the same again changes nothing.
+    let mut again = rules.clone();
+    columns::confirm(&real, &columns, &shown, &mut again).unwrap();
+    let lines = |rules: &Rules| {
+        let text = rules.to_toml().unwrap();
+        let mut lines: Vec<_> = text.lines().map(str::to_owned).collect();
+        lines.sort();
+        lines
+    };
+    assert_eq!(lines(&again), lines(&rules));
+}
+
+/// The columns can say that a table is confirmed when these rules do not: they are the ones from before,
+/// or somebody else's, or the user pointed to another row since.
+#[test]
+fn an_answer_needs_the_confirmation_in_the_rules_that_it_goes_into() {
+    let desk = Desk::in_process("");
+    let table = "Toni Kalan;kanser tedavisi\nKaan Uslu;grip tedavisi\n";
+    desk.write("real/a.csv", table);
+    let mut confirmed = Rules::default();
+    let columns = confirm(&desk, &mut confirmed);
+    assert!(columns.tables[0].confirmed);
+    let here = place("a.csv", None);
+    let mut moved = confirmed.clone();
+    moved.set_header_row(&here, 2).unwrap();
+    let by_hand = "[[file]]\nmatch = \"*\"\nheader_row = 1\n";
+    let by_hand = Rules::parse(by_hand).unwrap();
+    let name = "kanser tedavisi";
+    for rules in [Rules::default(), moved, by_hand] {
+        for answer in [
+            all(name, Holds::Keep),
+            only(name, here.clone(), Holds::Keep),
+        ] {
+            let mut answered = rules.clone();
+            let err = columns::answer(&columns, &[answer], &mut answered).unwrap_err();
+            assert!(err.to_string().ends_with("is not confirmed"), "{err}");
+            assert_eq!(answered.to_toml().unwrap(), rules.to_toml().unwrap());
+            let copy = desk_copy(&desk, &answered);
+            let real = ["Toni", "kanser", "tedavisi", "Kaan", "grip"];
+            assert_eq!(holds(copy.as_bytes(), &real), None, "{copy}");
+        }
+    }
+    columns::answer(&columns, &[all(name, Holds::Keep)], &mut confirmed).unwrap();
+    assert!(desk_copy(&desk, &confirmed).contains(";kanser tedavisi\n"));
+}
+
+/// Where the user points to another row, that one has to be seen too, and the old answers do not
+/// open other tables meanwhile.
+#[test]
+fn another_header_row_takes_the_confirmation_back() {
+    let desk = Desk::in_process("");
+    desk.write("real/a.csv", "Kod;Müdür\nAdet;Yetkili\n271828;Kaan Uslu\n");
+    let answers = [all("Kod", Holds::Keep), all("Adet", Holds::Keep)];
+    let mut rules = answered(&desk, &Rules::default(), &answers[..1]);
+    assert!(desk_copy(&desk, &rules).starts_with("Kod;Sütun_"));
+    rules.set_header_row(&place("a.csv", None), 2).unwrap();
+    let rules = Rules::parse(&rules.to_toml().unwrap()).unwrap();
+    let hidden = ["Kod", "Müdür", "Adet", "Yetkili", "271828", "Kaan"];
+    assert_eq!(holds(desk_copy(&desk, &rules).as_bytes(), &hidden), None);
+    let columns = read(&desk, &rules);
+    assert_eq!(columns.tables[0].headings(), ["Adet", "Yetkili"]);
+    assert!(!columns.tables[0].confirmed);
+    let rules = answered(&desk, &rules, &answers[1..]);
+    let copy = desk_copy(&desk, &rules);
+    assert!(copy.contains("\nAdet;"), "{copy}");
+    assert_eq!(holds(copy.as_bytes(), &["Kod", "Müdür", "Yetkili"]), None);
+}
+
+/// The copy of `real/a.csv`.
+fn desk_copy(desk: &Desk, rules: &Rules) -> String {
+    there_and_back(desk, rules);
+    desk.text("masked/a.csv")
+}
+
+/// Whoever writes the rules by hand sees the names of the columns, so nothing is confirmed there. A
+/// file of the first version with screens has the same form.
+#[test]
+fn rules_without_headings_work_as_before() {
+    let desk = Desk::in_process("");
+    let table = "Rapor;\nYetkili;Tutar\nKaan Uslu;271828\n";
+    desk.write("real/a.csv", table);
+    desk.write("real/b.csv", table);
+    let by_hand = "[[file]]\nmatch = \"*.csv\"\nheader_row = 2\n[file.columns]\n\
+                   Yetkili = \"person\"\nTutar = \"keep\"\n";
+    let mut rules = Rules::parse(by_hand).unwrap();
+    assert!(!rules.to_toml().unwrap().contains("only_confirmed ="));
+    there_and_back(&desk, &rules);
+    for file in ["masked/a.csv", "masked/b.csv"] {
+        let copy = desk.text(file);
+        assert!(copy.contains("\nYetkili;Tutar\nKişi_"), "{copy}");
+        assert!(copy.ends_with(";271828\n"), "{copy}");
+    }
+    // A screen asks all the same, and from then on every table needs it.
+    let columns = read(&desk, &rules);
+    assert!(columns.tables.iter().all(|one| !one.confirmed));
+    let first = [place("a.csv", None)];
+    columns::confirm(&desk.path("real"), &columns, &first, &mut rules).unwrap();
+    there_and_back(&desk, &rules);
+    assert!(desk.text("masked/a.csv").contains("\nYetkili;Tutar\n"));
+    let copy = desk.read("masked/b.csv");
+    assert_eq!(holds(&copy, &["Yetkili", "Tutar", "271828"]), None);
+}
+
+/// An agent works in a confirmed table, and its new column must not keep the amounts from coming
+/// back.
+#[test]
+fn amounts_come_back_from_a_copy_with_a_new_column() {
+    let desk = Desk::in_process("");
+    desk.write("real/a.csv", "Tutar\n271828\n");
+    let rules = answered(&desk, &Rules::default(), &[all("Tutar", Holds::Multiply)]);
+    let copy = desk_copy(&desk, &rules);
+    let (head, amount) = copy.trim_end().split_once('\n').unwrap();
+    assert_ne!(amount, "271828");
+    desk.write("masked/a.csv", format!("{head};Not\n{amount};yeni\n"));
+    let keys = KeySource::Given(Key::from_hex(KEY).unwrap());
+    let vault = Vault::open(&desk.path("safe/vault"), &keys).unwrap();
+    let [masked, back] = ["masked", "back"].map(|folder| desk.path(folder));
+    unmask(&masked, &back, &rules, &vault, Existing::Overwrite).unwrap();
+    assert_eq!(desk.text("back/a.csv"), "Tutar;Not\n271828;yeni\n");
+}
+
+/// `Kadir.csv` and `Kadır.csv` have the same rules, so nobody may confirm one by the other.
+#[test]
+fn a_file_with_the_name_of_another_is_not_confirmed_with_it() {
+    let desk = Desk::in_process("");
+    desk.write("real/Kadir.csv", "Müdür\n1\n");
+    desk.write("real/Kadır.csv", "Müdür\nSekreter\n");
+    let columns = read(&desk, &Rules::default());
+    let mut rules = Rules::default();
+    let one = [place("Kadir.csv", None)];
+    let err = columns::confirm(&desk.path("real"), &columns, &one, &mut rules).unwrap_err();
+    assert_eq!(holds(err.to_string().as_bytes(), &["Kad", "Müdür"]), None);
+    assert_eq!(unanswered(&read(&desk, &rules)), ["Müdür"]);
 }
 
 #[test]

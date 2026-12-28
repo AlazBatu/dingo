@@ -34,10 +34,10 @@ pub(crate) fn turn(
     let (delimiter, start) = delimiter(text, rules, rules.header_row());
     let records = records(text, start, delimiter)?;
     let header_at = rules.header_row() as usize - 1;
-    let headers: Vec<Option<&Rule>> = records.get(header_at).map_or(Vec::new(), |record| {
-        let names = record.iter().map(|field| turn.real(&field.value(text)));
-        names.map(|name| rules.rule(&name)).collect()
-    });
+    let names = records.get(header_at).into_iter().flatten();
+    let names: Vec<_> = names.map(|field| turn.real(&field.value(text))).collect();
+    let rules = &rules.clone().with_header(&names);
+    let headers: Vec<Option<&Rule>> = names.iter().map(|name| rules.rule(name)).collect();
     let mut turned = String::with_capacity(text.len());
     let mut end = 0;
     for (at, record) in records.iter().enumerate() {

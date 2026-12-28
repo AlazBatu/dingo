@@ -10,9 +10,10 @@
 //! what the user says about it for the next [`mask`]. That list and the one of the columns are
 //! the things here with real names in them, so they are for the user's eyes and for no log.
 //!
-//! A program with a screen starts with [`columns::read`], which says what a folder holds, and
-//! [`columns::answer`], which makes [`Rules`] of what the user says. [`chat`] turns the messages of
-//! a talk about the copy.
+//! A program with a screen starts with [`columns::read`], which says what a folder holds. The user
+//! says which rows are headers for [`columns::confirm`] and what the columns hold for
+//! [`columns::answer`], and both keep it in [`Rules`]. [`chat`] turns the messages of a talk about
+//! the copy.
 
 mod alias;
 mod apart;
