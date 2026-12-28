@@ -4245,7 +4245,13 @@ def check_access_key(browser):
 
 
 def check_dictation(browser):
-    page = browser.new_page()
+    dictate(browser, check_dictation_draft)
+    # The microphone of this one is quick: a second brings the sound of fifteen.
+    dictate(browser, check_dictation_elsewhere, 15)
+
+
+def dictate(browser, check, speed=1):
+    page = browser.new_page(viewport={"width": 1360, "height": 860})
     page.set_default_timeout(5000)
     page.route("**/*", respond)
     # Worklet fetches bypass Playwright routing in Chromium.
@@ -4259,13 +4265,16 @@ def check_dictation(browser):
             self.send_response(200)
             self.send_header("Content-Type", "text/javascript")
             self.end_headers()
-            self.wfile.write(HTML.with_name("mic.js").read_bytes())
+            post = "this.port.postMessage(this.buffer);"
+            script = HTML.with_name("mic.js").read_text()
+            assert script.count(post) == 1
+            self.wfile.write(script.replace(post, post * speed).encode())
 
     with HTTPServer(("127.0.0.1", 0), MicHandler) as server:
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            check_dictation_draft(page, server.server_port)
+            check(page, server.server_port)
         finally:
             server.shutdown()
             thread.join()
@@ -4393,6 +4402,192 @@ def check_live_words(page, target, box, mic):
     box.fill(target)
 
 
+MICROPHONE = """
+    Object.defineProperty(navigator, 'platform', { get: () => 'Win32' });
+    navigator.mediaDevices.getUserMedia = async () => {
+        const ctx = new AudioContext();
+        const out = ctx.createMediaStreamDestination();
+        const tone = ctx.createOscillator();
+        const volume = ctx.createGain();
+        volume.gain.value = window.testVolume ?? 1;
+        tone.connect(volume).connect(out);
+        tone.start();
+        window.testTone = tone;
+        window.testGain = volume.gain;
+        window.testTrack = out.stream.getAudioTracks()[0];
+        return out.stream;
+    }"""
+
+
+def check_dictation_elsewhere(page, port):
+    """Dictation goes on while somebody looks elsewhere, and its words end where it began."""
+    problems, recordings, quiet, said = [], [], [], []
+    keep_errors(page, problems)
+
+    def voice(route):
+        if route.request.method == "GET":
+            return route.fulfill(json={"available": True, "ready": True, "can_quiet": True})
+        recordings.append(len(route.request.post_data_buffer) / 32000)
+        text = said.pop(0) if said else "Hello Alpha"
+        return route.fulfill(**(text if isinstance(text, dict) else dict(json={"text": text})))
+
+    def hush(route):
+        quiet.append(route.request.post_data_json["on"])
+        return route.fulfill(json={"quiet": quiet[-1]})
+
+    page.route("**/api/dictation", voice)
+    page.route("**/api/dictation/quiet", hush)
+    page.route("**/api/dictation/live*", lambda route: route.fulfill(json={"text": "live words"}))
+    page.add_init_script(MICROPHONE)
+    page.goto(f"http://127.0.0.1:{port}/#bot-editor={ACCESS_KEY}")
+    get = page.locator
+    box, mic, sign, stop = get("#main-input"), get("#dictate-btn"), get("#dictation-sign"), get("#dictation-stop")
+    row = lambda name: get(f'.run-row[data-run-id="{name}"]')
+    title = get(".run-title")
+    expect(title).to_have_text("Zephyr")
+    expect(mic).to_have_attribute("aria-label", "Dictate message")
+
+    def listens():
+        assert page.evaluate("window.testTrack.readyState") == "live", "the microphone was closed"
+        expect(sign).to_be_visible()
+        expect(sign).to_contain_text("Dictating into “Zephyr”")
+        expect(stop).to_be_visible()
+
+    row("vega").click()
+    box.fill("For Vega")
+    row("zephyr").click()
+    box.fill("Draft")
+    mic.click()
+    expect(get(".live-words span").last).to_have_text("live words")
+    expect(sign).to_be_hidden()
+
+    # Another chat keeps its own text, its own button and its Escape. It sends as usual.
+    row("vega").click()
+    expect(title).to_have_text("Vega")
+    listens()
+    expect(get(".live-words")).to_have_count(0)
+    expect(box).to_have_value("For Vega")
+    expect(mic).to_have_attribute("aria-pressed", "false")
+    page.keyboard.press("Escape")
+    listens()
+    mic.click()
+    expect(get(".toast").last).to_contain_text("Dictation still goes into “Zephyr”")
+    listens()
+
+    # Every page, the settings and a hidden window.
+    get("#tab-meetings").click()
+    listens()
+    get("#tab-chat").dispatch_event("click")
+    page.click("#sb-mode-rooms")
+    listens()
+    page.click("#sb-mode-projects")
+    open_settings(page)
+    listens()
+    page.keyboard.press("Escape")
+    expect(get("#settings-page")).to_be_hidden()
+    page.evaluate("""() => {
+        Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+        document.dispatchEvent(new Event('visibilitychange'));
+    }""")
+    page.wait_for_timeout(300)
+    listens()
+    page.evaluate("delete document.hidden")
+
+    # The sign ends it. The words wait in the chat where it began, behind its draft.
+    page.wait_for_function("window.testTone.context.currentTime > 0.6")
+    if title.inner_text() != "Vega":
+        row("vega").click()
+    recordings.clear()
+    stop.click()
+    expect(get(".toast").last).to_contain_text("Your dictation is in “Zephyr”")
+    expect(sign).to_be_hidden()
+    assert page.evaluate("window.testTrack.readyState") == "ended"
+    expect(box).to_have_value("For Vega")
+    get(".toast").last.get_by_role("button", name="Show").click()
+    expect(title).to_have_text("Zephyr")
+    expect(box).to_have_value(re.compile("^Draft( Hello Alpha)+$"))
+
+    # More than 30 seconds: every second is heard, once, and the pieces come back in order.
+    page.wait_for_timeout(200)
+    box.fill("")
+    recordings.clear()
+    quiet.clear()
+    said[:] = ["one", dict(status=503, json={"error": "busy"}), "two", "three", dict(status=400, json={"error": "No speech detected"})]
+    page.evaluate("window.testTone = null")
+    mic.click()
+    page.wait_for_function("window.testTone?.context.currentTime > 5", timeout=15000)
+    expect(mic).to_have_attribute("aria-pressed", "true")
+    row("vega").click()
+    row("zephyr").click()
+    expect(get("#dictate-status")).to_have_text(re.compile(r"^0:0\d$"))
+    length = page.evaluate("window.testTone.context.currentTime") * 15
+    mic.click()
+    expect(box).to_have_value("one two three", timeout=15000)
+    assert all(piece <= 30 for piece in recordings), recordings
+    whole = sum(recordings) - recordings[1]
+    assert length - 12 < whole < length + 15, (length, recordings)
+    assert quiet[0] is True and quiet[-1] is False, quiet
+
+    # A piece that stays lost is said, and the live words fill in.
+    said[:] = [dict(status=503, json={"error": "Local transcription failed."})] * 2
+    box.fill("")
+    mic.click()
+    expect(get(".live-words span").last).to_have_text("live words")
+    row("vega").click()
+    stop.click()
+    expect(get("#toast-host")).to_contain_text("Dingo kept the live words", timeout=8000)
+    row("zephyr").click()
+    expect(box).to_have_value("live words")
+
+    # The sign leads to the chat where the words go.
+    said.clear()
+    row("vega").click()
+    mic.click()
+    expect(mic).to_have_attribute("aria-pressed", "true")
+    row("zephyr").click()
+    expect(sign).to_contain_text("“Vega”")
+    get("#dictation-open").click()
+    expect(title).to_have_text("Vega")
+    expect(sign).to_be_hidden()
+    row("zephyr").click()
+
+    # The chat is deleted meanwhile. The words are not.
+    page.wait_for_function("window.testTone.context.currentTime > 0.6")
+    before = list(runs)
+    runs[:] = [run for run in runs if run["id"] != "vega"]
+    refresh(page)
+    expect(row("vega")).to_have_count(0)
+    stop.click()
+    modal = get("#modal-box")
+    expect(modal).to_contain_text("The chat you dictated into was deleted.")
+    expect(modal.locator("textarea")).to_have_value(re.compile("Hello Alpha"))
+    expect(box).to_have_value("live words")
+    modal.get_by_role("button", name="Use in a new session").click()
+    expect(box).to_have_value(re.compile("Hello Alpha"))
+
+    # A bot without a chat has a box of its own, which is not the one of a new session.
+    page.click("#sb-mode-bots")
+    get("#bot-list .bot-row", has_text="Hunter").first.click()
+    expect(box).to_have_value("")
+    mic.click()
+    expect(mic).to_have_attribute("aria-pressed", "true")
+    page.wait_for_function("window.testTone.context.currentTime > 0.6")
+    get("#bot-list .bot-row", has_text="Watchdog").first.click()
+    expect(sign).to_contain_text("“Hunter”")
+    expect(box).to_have_value("")
+    stop.click()
+    expect(get(".toast").last).to_contain_text("“Hunter”")
+    expect(box).to_have_value("")
+    get("#bot-list .bot-row", has_text="Hunter").first.click()
+    expect(box).to_have_value(re.compile("Hello Alpha"))
+    page.click("#sb-mode-projects")
+    row("zephyr").click()
+    expect(box).to_have_value("live words")
+    runs[:] = before
+    refresh(page)
+    assert not problems, problems
+
+
 def check_dictation_draft(page, port):
     recordings, quiet, ready = [], [], [False]
     # While this is a list, the computer takes its time to turn the sound off.
@@ -4423,21 +4618,7 @@ def check_dictation_draft(page, port):
     page.on("console", lambda m: debug.append(m.text) if m.type == "debug" else None)
     page.route("**/api/dictation", voice)
     page.route("**/api/dictation/quiet", hush)
-    page.add_init_script("""
-    Object.defineProperty(navigator, 'platform', { get: () => 'Win32' });
-    navigator.mediaDevices.getUserMedia = async () => {
-        const ctx = new AudioContext();
-        const out = ctx.createMediaStreamDestination();
-        const tone = ctx.createOscillator();
-        const volume = ctx.createGain();
-        volume.gain.value = window.testVolume ?? 1;
-        tone.connect(volume).connect(out);
-        tone.start();
-        window.testTone = tone;
-        window.testGain = volume.gain;
-        window.testTrack = out.stream.getAudioTracks()[0];
-        return out.stream;
-    }""")
+    page.add_init_script(MICROPHONE)
     page.goto(f"http://127.0.0.1:{port}/#bot-editor={ACCESS_KEY}")
     expect(page.locator(".run-title")).to_have_text("Zephyr")
     expect(page.locator("#cmd-palette-btn kbd")).to_have_text("Ctrl K")
