@@ -4013,6 +4013,13 @@ fn api_start_run(data_dir: &Path, body: &str) -> (u16, String) {
         serde_json::Value::String(draft) => Some(draft.clone()),
         _ => return (400, json_error("invalid meeting_draft")),
     };
+    if meeting_draft.is_some() {
+        let checked =
+            ensure_daemon(data_dir).and_then(|()| crate::check_daemon_takes_meetings(data_dir));
+        if let Err(err) = checked {
+            return (503, json_error(&err));
+        }
+    }
 
     let req = ClientRequest::Start {
         bot_id: val
@@ -6910,6 +6917,79 @@ mod tests {
         let (status, answer) = api_start_run(&data, body);
         assert_eq!(status, 400);
         assert!(answer.contains("Folder not found"), "{answer}");
+    }
+
+    #[test]
+    fn only_a_daemon_of_this_build_gets_the_parts_of_a_meeting() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let answers = [
+            ("current", Some(dingo_core::server::current_build_id())),
+            ("older", Some("0.0.1-1-1".to_owned())),
+            ("legacy", None),
+        ];
+        for (name, build) in answers {
+            let data = temp_data_dir(&format!("parts-{name}"));
+            let listener = LocalListener::bind(socket_path(&data)).expect("bind fake daemon");
+            let starts = Arc::new(AtomicUsize::new(0));
+            let (seen, is_current) = (starts.clone(), name == "current");
+            thread::spawn(move || {
+                while let Ok(mut stream) = listener.accept() {
+                    let reader = BufReader::new(stream.try_clone().expect("clone"));
+                    for line in reader.lines().map_while(Result::ok) {
+                        let envelope: ClientEnvelope = serde_json::from_str(&line).expect("json");
+                        let message = match (envelope.request, &build) {
+                            (ClientRequest::Ping, _) => ServerMessage::Pong,
+                            (ClientRequest::Version, Some(build_id)) => ServerMessage::Version {
+                                build_id: build_id.clone(),
+                                pid: 1,
+                                active_runs: 1,
+                                protocol_version: PROTOCOL_VERSION,
+                            },
+                            (ClientRequest::Start { .. }, _) => {
+                                seen.fetch_add(1, Ordering::SeqCst);
+                                ServerMessage::Started {
+                                    run_id: "run-1".to_owned(),
+                                }
+                            }
+                            _ => ServerMessage::Error {
+                                message: "unknown variant".to_owned(),
+                            },
+                        };
+                        let answer = ServerEnvelope {
+                            req_id: envelope.req_id,
+                            protocol_version: PROTOCOL_VERSION,
+                            schema_version: dingo_core::adapter::EVENT_SCHEMA_VERSION.to_owned(),
+                            message,
+                        };
+                        let line = serde_json::to_string(&answer).expect("serialize");
+                        if writeln!(stream, "{line}").is_err() {
+                            break;
+                        }
+                    }
+                }
+            });
+
+            let start = |draft: serde_json::Value| {
+                let body = serde_json::json!({
+                    "prompt": "Summarize", "project_root": data, "meeting_draft": draft,
+                });
+                api_start_run(&data, &body.to_string())
+            };
+            let (status, body) = start(serde_json::json!("0b0e7a52-6f0d-4c1b-9a53-1f1a2b3c4d5e"));
+            if is_current {
+                assert_eq!(status, 201, "{name}: {body}");
+            } else {
+                assert_eq!(status, 503, "{name}: {body}");
+                assert!(body.contains("another version"), "{name}: {body}");
+            }
+            assert_eq!(starts.load(Ordering::SeqCst), usize::from(is_current));
+
+            // A message without parts goes to every daemon, as before.
+            let (status, body) = start(serde_json::Value::Null);
+            assert_eq!(status, 201, "{name}: {body}");
+            assert_eq!(starts.load(Ordering::SeqCst), usize::from(is_current) + 1);
+            let _ = std::fs::remove_dir_all(&data);
+        }
     }
 
     #[test]

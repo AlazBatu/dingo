@@ -1759,17 +1759,37 @@ pub(crate) fn is_daemon_stale(data_dir: &Path) -> bool {
     if !is_daemon_running(data_dir) {
         return false;
     }
-    let reply = daemon_request_once(data_dir, &ClientRequest::Version);
     matches!(
-        classify_daemon_reply(reply, &current_build_id()),
+        daemon_build(data_dir),
         DaemonBuild::Stale { .. } | DaemonBuild::Legacy
     )
 }
 
+fn daemon_build(data_dir: &Path) -> DaemonBuild {
+    let reply = daemon_request_once(data_dir, &ClientRequest::Version);
+    classify_daemon_reply(reply, &current_build_id())
+}
+
+/// Refuses a message with the parts of a meeting unless the daemon is this build. An older one
+/// ignores the field that names them, and its agent would get paths that it may not read.
+pub(crate) fn check_daemon_takes_meetings(data_dir: &Path) -> Result<(), String> {
+    match daemon_build(data_dir) {
+        DaemonBuild::Current => Ok(()),
+        DaemonBuild::Stale { .. } | DaemonBuild::Legacy => Err(
+            "Dingo was updated, but another version of it still runs in the background and cannot \
+             pass on this meeting. Wait until the running sessions are done, reload Dingo and send \
+             the message again."
+                .to_owned(),
+        ),
+        DaemonBuild::Unreachable => {
+            Err("Dingo did not answer in the background. Send the message again.".to_owned())
+        }
+    }
+}
+
 fn ensure_current_daemon(data_dir: &Path) -> Result<(), String> {
     let _guard = acquire_daemon_start_lock(data_dir)?;
-    let reply = daemon_request_once(data_dir, &ClientRequest::Version);
-    match classify_daemon_reply(reply, &current_build_id()) {
+    match daemon_build(data_dir) {
         DaemonBuild::Current | DaemonBuild::Unreachable => Ok(()),
         DaemonBuild::Stale { active_runs, .. } if active_runs > 0 => {
             eprintln!(
