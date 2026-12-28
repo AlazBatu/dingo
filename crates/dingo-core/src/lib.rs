@@ -46,6 +46,7 @@ mod parse_error;
 pub mod perf_score;
 pub mod perm_store;
 pub mod permissions;
+pub mod private_workspace;
 pub mod process;
 pub mod prompt_guard;
 pub mod providers;
