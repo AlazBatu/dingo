@@ -31,7 +31,7 @@ pub(crate) fn turn(
     rules: &Table<'_>,
     notes: &mut Notes,
 ) -> Result<String, Refusal> {
-    let (delimiter, start) = delimiter(text, rules);
+    let (delimiter, start) = delimiter(text, rules, rules.header_row());
     let records = records(text, start, delimiter)?;
     let header_at = rules.header_row() as usize - 1;
     let headers: Vec<Option<&Rule>> = records.get(header_at).map_or(Vec::new(), |record| {
@@ -86,10 +86,41 @@ pub(crate) fn turn(
 
 /// The text of every cell.
 pub(crate) fn cells(text: &str, rules: &Table<'_>) -> Result<Vec<String>, Refusal> {
-    let (delimiter, start) = delimiter(text, rules);
+    let rows = rows(text, rules, rules.header_row())?;
+    Ok(rows.into_iter().flatten().collect())
+}
+
+/// The text of the cells in each row, as [`turn`] reads them when the names of the columns are in
+/// `header_row`.
+pub(crate) fn rows(
+    text: &str,
+    rules: &Table<'_>,
+    header_row: u32,
+) -> Result<Vec<Vec<String>>, Refusal> {
+    let (delimiter, start) = delimiter(text, rules, header_row);
+    read(text, start, delimiter)
+}
+
+/// The same when nobody knows yet where the header is. A title above it has no delimiter, so most
+/// of the first `lines` decide.
+pub(crate) fn rows_without_header(
+    text: &str,
+    rules: &Table<'_>,
+    lines: usize,
+) -> Result<Vec<Vec<String>>, Refusal> {
+    let (first, start) = delimiter(text, rules, 1);
+    let guesses: Vec<char> = text.lines().take(lines).filter_map(guess).collect();
+    let count = |one: char| guesses.iter().filter(|other| **other == one).count();
+    let usual = guesses.iter().copied().max_by_key(|one| count(*one));
+    let is_given = start > 0 || rules.delimiter().is_some();
+    read(text, start, usual.filter(|_| !is_given).unwrap_or(first))
+}
+
+fn read(text: &str, start: usize, delimiter: char) -> Result<Vec<Vec<String>>, Refusal> {
     let records = records(text, start, delimiter)?;
-    let fields = records.iter().flatten();
-    Ok(fields.map(|field| field.value(text)).collect())
+    let rows = records.iter();
+    let rows = rows.map(|record| record.iter().map(|field| field.value(text)).collect());
+    Ok(rows.collect())
 }
 
 /// Whether a cell is a number and nothing else, which its rule left or changed.
@@ -100,7 +131,7 @@ pub(crate) fn is_number(cell: &str) -> bool {
 
 /// The delimiter, and where the table starts. A wrong guess hides everything, because then no
 /// column has the name that a rule has.
-fn delimiter(text: &str, rules: &Table<'_>) -> (char, usize) {
+fn delimiter(text: &str, rules: &Table<'_>, header_row: u32) -> (char, usize) {
     // Excel writes and reads this line.
     if let Some(rest) = text.strip_prefix("sep=") {
         let mut chars = rest.chars();
@@ -109,22 +140,23 @@ fn delimiter(text: &str, rules: &Table<'_>) -> (char, usize) {
             return (delimiter, line);
         }
     }
-    let line = text.lines().nth(rules.header_row() as usize - 1);
-    let guess = || {
-        let mut quoted = false;
-        let mut counts = [(';', 0), ('\t', 0), ('|', 0), (',', 0)];
-        for c in line.unwrap_or_default().chars() {
-            quoted ^= c == '"';
-            for (delimiter, count) in &mut counts {
-                *count += u32::from(c == *delimiter && !quoted);
-            }
-        }
-        counts
-            .into_iter()
-            .max_by_key(|(_, count)| *count)
-            .map_or(',', |(c, _)| c)
-    };
+    let line = text.lines().nth(header_row as usize - 1);
+    let guess = || line.and_then(guess).unwrap_or(',');
     (rules.delimiter().unwrap_or_else(guess), 0)
+}
+
+/// The delimiter that `line` has most often, if it has one.
+fn guess(line: &str) -> Option<char> {
+    let mut quoted = false;
+    let mut counts = [(';', 0), ('\t', 0), ('|', 0), (',', 0)];
+    for c in line.chars() {
+        quoted ^= c == '"';
+        for (delimiter, count) in &mut counts {
+            *count += u32::from(c == *delimiter && !quoted);
+        }
+    }
+    let (delimiter, count) = counts.into_iter().max_by_key(|(_, count)| *count)?;
+    (count > 0).then_some(delimiter)
 }
 
 fn records(text: &str, start: usize, delimiter: char) -> Result<Vec<Vec<Field>>, Refusal> {

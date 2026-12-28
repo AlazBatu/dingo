@@ -7,11 +7,17 @@
 //! are named the way the masked copy names them.
 //!
 //! [`names::list`] says what the copy still holds that can be a name, and [`names::answer`] keeps
-//! what the user says about it for the next [`mask`]. That list is the one thing here with real
-//! names in it, so it is for the user's eyes and for no log.
+//! what the user says about it for the next [`mask`]. That list and the one of the columns are
+//! the things here with real names in them, so they are for the user's eyes and for no log.
+//!
+//! A program with a screen starts with [`columns::read`], which says what a folder holds, and
+//! [`columns::answer`], which makes [`Rules`] of what the user says. [`chat`] turns the messages of
+//! a talk about the copy.
 
 mod alias;
 mod apart;
+pub mod chat;
+pub mod columns;
 mod csv;
 mod decode;
 mod detect;
@@ -54,6 +60,9 @@ pub enum Error {
     /// It says which answer is wrong by its number, because an answer holds a name.
     #[error("no answer was kept: {0}")]
     Answers(String),
+    /// The text must not be given to an agent.
+    #[error("the text was not masked: {0}")]
+    Text(String),
     #[error("{0}")]
     Folder(&'static str),
     #[error("{0}")]

@@ -178,6 +178,11 @@ pub(crate) fn is_name(word: &str) -> bool {
     words::is_a_name(word, Letters::Turkish)
 }
 
+/// The same for a word that can be written without Turkish letters: `AYSE`.
+pub(crate) fn is_name_in_any_letters(word: &str) -> bool {
+    is_name(word) || word.is_ascii() && words::is_a_name(word, Letters::Plain)
+}
+
 fn is_turkish(c: char) -> bool {
     "çğışöüÇĞİŞÖÜ".contains(c)
 }
