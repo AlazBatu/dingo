@@ -332,7 +332,8 @@ fn look_at(
     Ok(seen)
 }
 
-fn look(search: &mut Search, vault: &Vault, text: &str, numbers: Numbers) -> Seen {
+/// Searches a finished text for values that must not be there and for places that can have one.
+pub(crate) fn look(search: &mut Search, vault: &Vault, text: &str, numbers: Numbers) -> Seen {
     let mut look = |text: &str| {
         let known = vault.labels().find(text).into_iter();
         let known = known.filter(|found| vault.real(found).is_some());
@@ -377,14 +378,11 @@ fn turn_file(
     notes: &mut Notes,
 ) -> Result<Vec<u8>, Refusal> {
     let path = parts.join("/");
-    let kind = Kind::of(parts).ok_or(Refusal::new("it is not a csv, xlsx, txt or md file"))?;
+    let kind = Kind::of(parts).ok_or_else(unknown_kind)?;
     if matches!(kind, Kind::Xlsx) {
         return xlsx::turn(turn, bytes, &path, rules, notes);
     }
-    let text = std::str::from_utf8(bytes)
-        .ok()
-        .filter(|text| !text.contains('\0'));
-    let text = text.ok_or(Refusal::new("it is not saved as UTF-8"))?;
+    let text = text_of(bytes)?;
     if turn.has_key_in(text) {
         return Err(holds_key());
     }
@@ -397,6 +395,52 @@ fn turn_file(
         _ => turn.free(text).unwrap_or_else(|| text.to_owned()),
     };
     Ok(format!("{mark}{turned}").into_bytes())
+}
+
+fn unknown_kind() -> Refusal {
+    Refusal::new("it is not a csv, xlsx, txt or md file")
+}
+
+fn text_of(bytes: &[u8]) -> Result<&str, Refusal> {
+    let text = std::str::from_utf8(bytes).ok();
+    let text = text.filter(|text| !text.contains('\0'));
+    text.ok_or(Refusal::new("it is not saved as UTF-8"))
+}
+
+/// What a real file holds, for the question what its columns are.
+pub(crate) enum Content {
+    Csv(String),
+    Xlsx(Vec<u8>),
+    /// Free text, which has no columns.
+    Text,
+}
+
+/// Reads every file of a real folder that masking would copy, by its path inside the folder. Gives
+/// the paths of those that are never copied.
+pub(crate) fn read_real(
+    folder: &Path,
+    each: &mut dyn FnMut(String, Result<Content, Refusal>),
+) -> Result<Vec<String>> {
+    if !folder.is_dir() {
+        return Err(Error::Folder("the source folder does not exist"));
+    }
+    let walk = Walk::of(folder)?;
+    for file in &walk.files {
+        let content = read(&file.path).and_then(|bytes| {
+            Ok(match Kind::of(&file.parts).ok_or_else(unknown_kind)? {
+                Kind::Xlsx => Content::Xlsx(bytes),
+                Kind::Text => text_of(&bytes).map(|_| Content::Text)?,
+                Kind::Csv => {
+                    let text = text_of(&bytes)?;
+                    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+                    Content::Csv(text.to_owned())
+                }
+            })
+        });
+        each(file.parts.join("/"), content);
+    }
+    let left_out = walk.left_out.iter();
+    Ok(left_out.map(|parts| parts.join("/")).collect())
 }
 
 pub(crate) fn holds_key() -> Refusal {

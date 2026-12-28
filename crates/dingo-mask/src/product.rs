@@ -11,15 +11,16 @@ const COUNTED: [&str; 22] = [
 
 /// Whether a column with this name holds quantities or ratios, which must not be multiplied.
 pub fn is_counted(header: &str) -> bool {
-    let starts = |word: &str| {
-        COUNTED.iter().any(|known| {
-            let rest = word.strip_prefix(known);
-            rest.is_some_and(|rest| {
-                ["", "i", "u", "si", "ler", "lar", "leri", "lari"].contains(&rest)
-            })
-        })
-    };
-    header.contains('%') || fold::words(header).iter().any(|word| starts(&word.folded))
+    let words = fold::words(header);
+    header.contains('%') || words.iter().any(|word| is_one_of(&COUNTED, &word.folded))
+}
+
+/// Whether a folded word of a heading is one of `known`, or one of them with a usual ending.
+pub fn is_one_of(known: &[&str], word: &str) -> bool {
+    known.iter().any(|known| {
+        let rest = word.strip_prefix(known);
+        rest.is_some_and(|rest| ["", "i", "u", "si", "ler", "lar", "leri", "lari"].contains(&rest))
+    })
 }
 
 /// Whether `formula` multiplies or divides two hidden numbers. `is_hidden` tells it for a place
