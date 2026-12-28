@@ -2876,6 +2876,22 @@
       });
     }
 
+    /* A message waits for what is attached to it, so no attachment may take for ever. `ask` gets a signal for its
+       request. `answer` fails with `late` after the time is over, and is `null` after `stop()`, whatever comes then. */
+    var ATTACH_LIMIT_MS = 30000;
+    function askInTime(ask, late) {
+      var control = new AbortController(), giveUp;
+      var over = new Promise(function (resolve, reject) {
+        giveUp = function (error) {
+          if (error) reject(error); else resolve(null);
+          control.abort();
+        };
+      });
+      var timer = setTimeout(function () { giveUp(new Error(late)); }, ATTACH_LIMIT_MS);
+      var answer = Promise.race([ask(control.signal), over]).finally(function () { clearTimeout(timer); });
+      return { answer: answer, stop: function () { giveUp(null); } };
+    }
+
     /* An <img> request cannot carry the key, so load the bytes and show a blob.
        An image can be 10 MiB, so only the most recently shown ones stay cached,
        and each blob URL lives only until its <img> has loaded. */
@@ -2919,6 +2935,15 @@
 
     /* The pictures of each message box that is not sent yet, by `draftKey`. */
     var pendingAttachments = new Map();
+    /* How many pictures each of them still waits for. */
+    var picturesUnderWay = new Map();
+
+    /* The box of a first message has no session until the start is answered. What is added meanwhile would
+       belong to neither, so it has to wait like the next message. */
+    function boxIsStarting() {
+      if (starting) toast('The session is starting. Add this in a moment.');
+      return !!starting;
+    }
 
     function attachmentMarker(n) {
       return '[image ' + n + ']';
@@ -3218,7 +3243,7 @@
       var btn = document.getElementById('quote-fab');
       var noteInp = document.getElementById('quote-note-input');
       function commitQuoteSelection() {
-        if (!pop) return;
+        if (!pop || boxIsStarting()) return;
         var text = pop.__quoteText;
         var note = noteInp ? noteInp.value : '';
         hideQuoteButton();
@@ -3270,52 +3295,52 @@
       }, true);
     })();
 
+    function attachImages(blobs) {
+      if (blobs.length && !boxIsStarting()) blobs.forEach(uploadAttachment);
+    }
+
     /* Run-backed when a session is selected, otherwise the new-session draft. */
-    function uploadAttachment(blob, textarea) {
-      if (!blob) return Promise.resolve();
+    function uploadAttachment(blob) {
       var owner = state.selectedId, key = draftKey;
       var path = owner
         ? '/api/runs/' + encodeURIComponent(owner) + '/attachments'
         : '/api/attachments';
-      var isMain = textarea && textarea.id === 'main-input';
-      return apiFetch(path, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/octet-stream' },
-        body: blob
-      }).then(function (r) {
-        return r.json().then(function (data) {
-          if (!r.ok || data.error) throw new Error(data.error || ('HTTP ' + r.status));
-          return data;
-        });
-      }).then(function (data) {
-        if (isMain) {
-          var list = (pendingAttachments.get(key) || []).slice();
-          var previewUrl = attachmentPreviewUrl(data.path || data.reference);
-          list.push({
-            reference: String(data.reference || '').trim(),
-            path: data.path || '',
-            previewUrl: previewUrl
+      picturesUnderWay.set(key, (picturesUnderWay.get(key) || 0) + 1);
+      askInTime(function (signal) {
+        return apiFetch(path, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/octet-stream' },
+          body: blob,
+          signal: signal
+        }).then(function (r) {
+          return r.json().then(function (data) {
+            if (!r.ok || data.error) throw new Error(data.error || ('HTTP ' + r.status));
+            return data;
           });
-          pendingAttachments.set(key, list);
-          var marker = attachmentMarker(list.length) + ' ';
-          if (key === draftKey) {
-            if (textarea) insertAtCaret(textarea, marker);
-            renderComposerAttachments();
-            toast('Image ' + list.length + ' attached', 'success');
-          } else {
-            var existing = drafts.get(key) || '';
-            drafts.set(key, existing ? (existing + (/\s$/.test(existing) ? '' : ' ') + marker) : marker);
-          }
-          return;
+        });
+      }, 'The image took too long to load. Attach it again.').answer.then(function (data) {
+        var list = (pendingAttachments.get(key) || []).slice();
+        list.push({
+          reference: String(data.reference || '').trim(),
+          path: data.path || '',
+          previewUrl: attachmentPreviewUrl(data.path || data.reference)
+        });
+        pendingAttachments.set(key, list);
+        var marker = attachmentMarker(list.length) + ' ';
+        if (key === draftKey) {
+          insertAtCaret(document.getElementById('main-input'), marker);
+          renderComposerAttachments();
+          toast('Image ' + list.length + ' attached', 'success');
+        } else {
+          var existing = drafts.get(key) || '';
+          drafts.set(key, existing ? (existing + (/\s$/.test(existing) ? '' : ' ') + marker) : marker);
         }
-        if (owner !== state.selectedId) {
-          drafts.set(owner, (drafts.get(owner) || '') + ' ' + data.reference);
-          return;
-        }
-        insertAtCaret(textarea, data.reference);
-        toast('Image attached', 'success');
       }).catch(function (e) {
         toast(e.message, 'error');
+      }).then(function () {
+        var left = picturesUnderWay.get(key) - 1;
+        if (left) picturesUnderWay.set(key, left);
+        else picturesUnderWay.delete(key);
       });
     }
 
@@ -4176,13 +4201,15 @@
       }
     }
 
-    /* The first message of a new session stands in the chat before the session exists. */
+    /* The first message of a new session stands in the chat before the session exists. Whoever leaves the chat can
+       start another one meanwhile, so an answer looks whether `starting` is still its own. `after` runs when it is over. */
     var starting = null, startedRun = null;
     function showStarting(text, role) {
-      starting = { id: '', prompt: text, role: role, status: 'running', created_at_ms: Date.now() };
+      starting = { id: '', prompt: text, role: role, status: 'running', created_at_ms: Date.now(), after: [] };
       document.getElementById('welcome-view').hidden = document.getElementById('bot-chat-empty').hidden = true;
       document.getElementById('timeline').hidden = false;
       drawSent();
+      return starting;
     }
 
     var optimisticBusy = {};
@@ -7751,8 +7778,11 @@
       if (runId || state.directBotDraftId) state.meetingDraft = null;
       var changed = state.selectedId !== runId;
       var begun = !!starting && !!runId && starting.runId === runId;
+      var after = starting ? starting.after : [];
       starting = null;
+      dropUnwantedMeetings();
       openDraft(runId, begun);
+      after.forEach(function (act) { act(); });
       if (changed) {
         if (begun) startedRun = runId;
         if (state.selectedId && state.events.length) {
@@ -15421,6 +15451,7 @@
       var pick = slashState.items[idx];
       if (!inp || !pick) return false;
       if (pick.meetingName) {
+        if (boxIsStarting()) return true;
         inp.value = pick.insert;
         closeSlashPopup();
         attachMeetingToComposer(pick.meetingName);
@@ -15489,6 +15520,7 @@
     function sendMainMessage() {
       if (dictation && boxIsHere(dictation)) { toast('Finish dictation or press Esc to cancel'); return; }
       if (starting) { toast('The session is starting. Send this in a moment.'); return; }
+      if (picturesUnderWay.has(draftKey)) { toast('The image is being attached. Send this in a moment.'); return; }
       if (meetingsUnderWay.has(draftKey)) { toast('The meeting is being attached. Send this in a moment.'); return; }
       var inp = document.getElementById('main-input');
       var destination = state.selectedId;
@@ -15783,24 +15815,28 @@
           }
           startPayload.trigger = 'meeting_notes';
         }
-        showStarting(text, startPayload.role_name);
+        var mine = showStarting(text, startPayload.role_name);
+        var isOtherStarting = function () { return !!starting && starting !== mine; };
         chatEnd.go();
         sendOff('prompt', document.getElementById('timeline'), chatEnd, from);
         setComposerMode();
         apiPost('/api/runs', startPayload).then(function (r) {
-          if (starting) starting.runId = r.run_id;
-          if (directBot) state.directBotDraftId = null;
+          mine.runId = r.run_id;
+          if (directBot && !isOtherStarting()) state.directBotDraftId = null;
           if (meetingDraft) {
             if (r.run_id && meetingDraft.fileName) rememberMeetingChat(meetingDraft.fileName, r.run_id);
             if (state.meetingDraft === meetingDraft) state.meetingDraft = null;
           }
           pollRuns().then(function () {
+            if (isOtherStarting()) return;
             if (r.run_id && (!state.selectedId || directBot || meetingDraft)) selectRun(r.run_id);
             else if (starting) selectRun(null);
           });
         }).catch(function (e) {
-          if (starting) selectRun(null);
-          recoverDraft();
+          if (starting === mine) selectRun(null);
+          /* The box is about to become that of the other session, and this message is not for it. */
+          if (isOtherStarting() && key === draftKey) starting.after.push(recoverDraft);
+          else recoverDraft();
           toast(e.message, 'error');
         });
       }
@@ -21755,15 +21791,13 @@
       }
       if (!images.length) return; /* plain text paste keeps working */
       e.preventDefault();
-      var ta = e.currentTarget;
-      images.forEach(function (blob) { uploadAttachment(blob, ta); });
+      attachImages(images);
     });
 
     /* Drop images onto the composer card. */
     (function () {
       var card = document.querySelector('main .composer-card');
-      var ta = document.getElementById('main-input');
-      if (!card || !ta) return;
+      if (!card) return;
       function hasFiles(e) {
         var dt = e.dataTransfer;
         if (!dt) return false;
@@ -21788,10 +21822,7 @@
         if (!hasFiles(e)) return;
         e.preventDefault();
         card.classList.remove('drag-over');
-        var files = e.dataTransfer.files;
-        for (var i = 0; i < files.length; i++) {
-          if (isImageFile(files[i])) uploadAttachment(files[i], ta);
-        }
+        attachImages(Array.from(e.dataTransfer.files).filter(isImageFile));
       });
     })();
 
@@ -23070,6 +23101,7 @@
 
     async function toggleDictation(target) {
       if (dictation) { stopDictation(dictation); return; }
+      if (target === mainDictationTarget && boxIsStarting()) return;
       var job = { target: target, owner: target.owner(), parts: [], length: 0, pieces: [], writing: Promise.resolve(), controller: new AbortController(), clicked: performance.now(), times: {},
         id: queueMessageId(), live: { waiting: [], from: 0, sent: 0, text: '', heard: [] } };
       dictation = job;
@@ -23721,7 +23753,10 @@
     /* Quotes the whole meeting in the message box `key`, or what tells the agent to read all of its parts.
        Several share the room of one message, so each waits until the one before it has its place.
        `isWanted` says whether the box still waits for it. The answer is `null` when it does not. */
-    var meetingsUnderWay = new Map();
+    var meetingsUnderWay = new Map(), meetingRequests = new Map();
+    function dropUnwantedMeetings() {
+      meetingRequests.forEach(function (isWanted, request) { if (!isWanted()) request.stop(); });
+    }
     function draftOfParts(quotes) {
       return quotes.reduce(function (id, quote) { return id || quote.draft; }, null);
     }
@@ -23731,7 +23766,10 @@
         if (!isWanted()) return null;
         var quotes = pendingQuotes.get(key) || [], chat = isNew ? draftOfParts(quotes) || 'draft' : key;
         var used = quotes.reduce(function (sum, quote) { return sum + new Blob([quote.text]).size; }, 0);
-        return apiGet('/api/meetings/file?name=' + encodeURIComponent(fileName) + '&for=' + encodeURIComponent(chat) + '&used=' + used);
+        var path = '/api/meetings/file?name=' + encodeURIComponent(fileName) + '&for=' + encodeURIComponent(chat) + '&used=' + used;
+        var request = askInTime(function (signal) { return apiGet(path, { signal: signal }); }, 'The meeting took too long to load. Attach it again.');
+        meetingRequests.set(request, isWanted);
+        return request.answer.finally(function () { meetingRequests.delete(request); });
       }).then(function (doc) {
         if (!doc || !isWanted()) return null;
         addQuote(doc.content, 'Meeting: ' + (doc.title || doc.name) + (doc.parts ? ' · in ' + doc.parts + ' parts' : ''), key, fileName, doc.draft);
@@ -23748,9 +23786,9 @@
     }
 
     function attachMeetingToComposer(fileName) {
-      return quoteMeeting(fileName, draftKey, function () { return true; }).then(function (doc) {
+      if (boxIsStarting()) return;
+      quoteMeeting(fileName, draftKey, function () { return true; }).then(function (doc) {
         toast('Attached "' + (doc.title || doc.name) + '"' + longMeetingNote(doc));
-        return doc;
       }).catch(function (err) {
         toast(err.message || 'Could not attach meeting note', 'error');
       });
@@ -23928,11 +23966,15 @@
       activeQuoteList().forEach(function (quote) { if (quote.meeting === draft.fileName) removeQuote(quote); });
       function isOpen() { return state.meetingDraft === draft; }
       quoteMeeting(draft.fileName, draft.key, isOpen).then(function (whole) {
-        if (!whole) return;
+        if (!whole) {
+          /* The same meeting may have been opened again, which attaches it. */
+          if (draftKey !== draft.key) toast('The meeting was not attached, because you opened another chat first.');
+          return;
+        }
         var b = botForId(draft.botId);
         toast('New Meetings session with ' + (b ? (b.profile.name || draft.botId) : draft.botId) + longMeetingNote(whole));
       }).catch(function (err) {
-        if (isOpen()) toast((err.message || 'Could not attach the meeting') + '. The message has no meeting yet.', 'error');
+        if (isOpen()) toast((err.message || 'Could not attach the meeting').replace(/\.$/, '') + '. The message has no meeting yet.', 'error');
       });
     }
 
@@ -24679,7 +24721,7 @@
     var imageFile = document.getElementById('image-file');
     imageFile.onchange = function () {
       var file = imageFile.files[0];
-      if (isImageFile(file)) uploadAttachment(file, document.getElementById('main-input'));
+      if (isImageFile(file)) attachImages([file]);
       else if (file) toast('Choose a PNG or JPEG file', 'error');
       imageFile.value = '';
     };

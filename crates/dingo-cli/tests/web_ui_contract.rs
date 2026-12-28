@@ -417,7 +417,7 @@ fn composer_images_keep_chips_and_insert_inline_path_resolved_references() {
     let span = script();
     assert!(span.contains("function attachmentMarker("));
     assert!(span.contains("return '[image ' + n + ']';"));
-    assert!(span.contains("insertAtCaret(textarea, marker);"));
+    assert!(span.contains("insertAtCaret(document.getElementById('main-input'), marker);"));
     assert!(span.contains("function removeAttachmentMarker("));
     assert!(span.contains("function resolveAttachmentPrompt("));
     assert!(span.contains("var text = resolveAttachmentPrompt(rawText, attached);"));
