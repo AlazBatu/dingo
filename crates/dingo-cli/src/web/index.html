@@ -2917,11 +2917,8 @@
       ta.dispatchEvent(new Event('input', { bubbles: true }));
     }
 
+    /* The pictures of each message box that is not sent yet, by `draftKey`. */
     var pendingAttachments = new Map();
-
-    function attachmentOwnerKey(owner) {
-      return owner || '__draft__';
-    }
 
     function attachmentMarker(n) {
       return '[image ' + n + ']';
@@ -3040,7 +3037,7 @@
     function renderComposerAttachments() {
       var bar = document.getElementById('composer-attachments');
       if (!bar) return;
-      var key = attachmentOwnerKey(state.selectedId);
+      var key = draftKey;
       drawPictures(bar, pendingAttachments.get(key) || [], document.getElementById('main-input'), function (left) {
         if (left.length) pendingAttachments.set(key, left);
         else pendingAttachments.delete(key);
@@ -3052,15 +3049,12 @@
     /* -------------------------------------------------------------------
        Quote a transcript selection into the composer.
        ------------------------------------------------------------------- */
+    /* By `draftKey`, like the pictures. */
     var pendingQuotes = new Map();
     var QUOTE_PREVIEW_CHARS = 25;
 
-    function quoteOwnerKey(owner) {
-      return 'quotes:' + attachmentOwnerKey(owner);
-    }
-
     function activeQuoteList() {
-      return (pendingQuotes.get(quoteOwnerKey(state.selectedId)) || []).slice();
+      return (pendingQuotes.get(draftKey) || []).slice();
     }
 
     function quotePreviewText(text) {
@@ -3070,30 +3064,23 @@
     }
 
     function clearActiveQuotes() {
-      pendingQuotes.delete(quoteOwnerKey(state.selectedId));
+      pendingQuotes.delete(draftKey);
       renderComposerQuotes();
     }
 
-    function restoreActiveQuotes(list) {
-      if (!list || !list.length) return;
-      pendingQuotes.set(quoteOwnerKey(state.selectedId), list);
-      renderComposerQuotes();
-    }
-
-    /* `chat` is the session it belongs to, when that may no longer be the open one. */
-    function addQuote(text, note, chat) {
+    /* `key` is the message box it belongs to, which may no longer be the open one. `meeting` is the file it quotes. */
+    function addQuote(text, note, key, meeting) {
       var value = String(text || '').trim();
       if (!value) return;
       var noteValue = String(note || '').trim();
-      var key = quoteOwnerKey(chat === undefined ? state.selectedId : chat);
       var list = (pendingQuotes.get(key) || []).slice();
-      list.push({ text: value, note: noteValue, expanded: false });
+      list.push({ text: value, note: noteValue, expanded: false, meeting: meeting || null });
       pendingQuotes.set(key, list);
       renderComposerQuotes();
     }
 
     function removeQuote(quote) {
-      var key = quoteOwnerKey(state.selectedId);
+      var key = draftKey;
       var list = (pendingQuotes.get(key) || []).filter(function (q) { return q !== quote; });
       if (list.length) pendingQuotes.set(key, list);
       else pendingQuotes.delete(key);
@@ -3234,7 +3221,7 @@
         var text = pop.__quoteText;
         var note = noteInp ? noteInp.value : '';
         hideQuoteButton();
-        addQuote(text, note);
+        addQuote(text, note, draftKey);
         var mainInp = document.getElementById('main-input');
         if (mainInp) {
           mainInp.focus();
@@ -3285,9 +3272,9 @@
     /* Run-backed when a session is selected, otherwise the new-session draft. */
     function uploadAttachment(blob, textarea) {
       if (!blob) return Promise.resolve();
-      var owner = state.selectedId;
+      var owner = state.selectedId, key = draftKey;
       var path = owner
-        ? '/api/runs/' + encodeURIComponent(state.selectedId) + '/attachments'
+        ? '/api/runs/' + encodeURIComponent(owner) + '/attachments'
         : '/api/attachments';
       var isMain = textarea && textarea.id === 'main-input';
       return apiFetch(path, {
@@ -3301,7 +3288,6 @@
         });
       }).then(function (data) {
         if (isMain) {
-          var key = attachmentOwnerKey(owner);
           var list = (pendingAttachments.get(key) || []).slice();
           var previewUrl = attachmentPreviewUrl(data.path || data.reference);
           list.push({
@@ -3311,13 +3297,13 @@
           });
           pendingAttachments.set(key, list);
           var marker = attachmentMarker(list.length) + ' ';
-          if (owner === state.selectedId) {
+          if (key === draftKey) {
             if (textarea) insertAtCaret(textarea, marker);
             renderComposerAttachments();
             toast('Image ' + list.length + ' attached', 'success');
           } else {
-            var existing = drafts.get(owner) || '';
-            drafts.set(owner, existing ? (existing + (/\s$/.test(existing) ? '' : ' ') + marker) : marker);
+            var existing = drafts.get(key) || '';
+            drafts.set(key, existing ? (existing + (/\s$/.test(existing) ? '' : ' ') + marker) : marker);
           }
           return;
         }
@@ -3708,8 +3694,7 @@
     function mainComposerHasDraft() {
       var inp = document.getElementById('main-input');
       var hasText = !!(inp && inp.value.trim());
-      var attKey = attachmentOwnerKey(state.selectedId);
-      var hasAtt = !!((pendingAttachments.get(attKey) || []).length);
+      var hasAtt = !!((pendingAttachments.get(draftKey) || []).length);
       var hasQuotes = activeQuoteList().length > 0;
       return hasText || hasAtt || hasQuotes;
     }
@@ -7653,7 +7638,8 @@
       });
     });
 
-    function beginSession(projectRoot) {
+    function beginSession(projectRoot, meetingDraft) {
+      state.meetingDraft = meetingDraft || null;
       state.draftProject = projectRoot !== undefined
         ? (String(projectRoot || '').trim() || state.cwd || '.')
         : getProjectRoot();
@@ -7744,13 +7730,15 @@
       }
     }
 
-    /* Whose text the message box holds: a session, a bot without one yet, or `null` for a new session. */
+    /* What the message box holds: the message to a session, to a bot without one yet, about a meeting,
+       or `null` for a new session. Its text, pictures and quotes are kept under this key. */
     var draftKey = null;
     function openDraft(runId, begun) {
-      var key = runId || (state.directBotDraftId ? 'bot:' + state.directBotDraftId : null);
+      var key = runId || (state.directBotDraftId ? 'bot:' + state.directBotDraftId : state.meetingDraft ? state.meetingDraft.key : null);
       if (key === draftKey) return;
       var editor = document.getElementById('main-input');
       drafts.set(begun ? key : draftKey, editor.value);
+      if (begun) drafts.delete(draftKey);
       if (!begun) editor.value = drafts.get(key) || '';
       draftKey = key;
       growInput(editor);
@@ -7758,7 +7746,8 @@
     }
 
     function selectRun(runId) {
-      if (runId) { state.draftProject = null; state.meetingDraft = null; }
+      if (runId) state.draftProject = null;
+      if (runId || state.directBotDraftId) state.meetingDraft = null;
       var changed = state.selectedId !== runId;
       var begun = !!starting && !!runId && starting.runId === runId;
       starting = null;
@@ -7870,6 +7859,7 @@
       renderSimpleProfile();
       renderMap();
       renderPanel();
+      renderComposerAttachments();
       renderComposerQuotes();
       if (!cur) { loadFiles(false); renderRunDecisions(); }
       if (cur) {
@@ -7885,7 +7875,6 @@
           loadCostsOrPerf();
         }
         loadWorkflowGraph(runId);
-        renderComposerAttachments();
       }
       updateComposerPlaceholder();
     }
@@ -9811,6 +9800,8 @@
               if (state.selectedBotId === existing.bot_id) state.selectedBotId = 'alpha';
               if (state.directBotDraftId === existing.bot_id) state.directBotDraftId = null;
               openDraft(state.selectedId);
+              renderComposerAttachments();
+              renderComposerQuotes();
               closeModal();
               loadBots();
             }).catch(function (e) { toast(e.message, 'error'); });
@@ -15497,7 +15488,7 @@
     function sendMainMessage() {
       if (dictation && boxIsHere(dictation)) { toast('Finish dictation or press Esc to cancel'); return; }
       if (starting) { toast('The session is starting. Send this in a moment.'); return; }
-      if (state.meetingDraft && state.meetingDraft.loading) { toast('The meeting is being attached. Send this in a moment.'); return; }
+      if (meetingsUnderWay.has(draftKey)) { toast('The meeting is being attached. Send this in a moment.'); return; }
       var inp = document.getElementById('main-input');
       var destination = state.selectedId;
       if (!destination && inp.value.trim() && inp.value.trim()[0] !== '/' && !state.directBotDraftId && !state.meetingDraft && needsFolder()) {
@@ -15507,28 +15498,31 @@
           .catch(function (err) { toast(err.message, 'error'); });
         return;
       }
-      var attKey = attachmentOwnerKey(destination);
-      var attached = (pendingAttachments.get(attKey) || []).slice();
+      var key = draftKey;
+      var attached = (pendingAttachments.get(key) || []).slice();
       var rawText = inp.value.trim();
       var text = resolveAttachmentPrompt(rawText, attached);
       var quoted = activeQuoteList();
       function recoverDraft() {
-        var current = destination === state.selectedId;
-        var newer = current ? inp.value : drafts.get(destination);
+        var current = key === draftKey;
+        var newer = current ? inp.value : drafts.get(key);
         if (!newer && rawText) {
           if (current) { inp.value = rawText; growInput(inp); setComposerMode(); }
-          else drafts.set(destination, rawText);
+          else drafts.set(key, rawText);
         }
-        if (attached.length && !(pendingAttachments.get(attKey) || []).length) {
-          pendingAttachments.set(attKey, attached);
+        if (attached.length && !(pendingAttachments.get(key) || []).length) {
+          pendingAttachments.set(key, attached);
           if (current) renderComposerAttachments();
         }
-        if (quoted.length && !activeQuoteList().length) restoreActiveQuotes(quoted);
+        if (quoted.length && !(pendingQuotes.get(key) || []).length) {
+          pendingQuotes.set(key, quoted);
+          if (current) renderComposerQuotes();
+        }
       }
       closeSlashPopup();
       if (!text && !quoted.length) return;
       if (attached.length) {
-        pendingAttachments.delete(attKey);
+        pendingAttachments.delete(key);
         renderComposerAttachments();
       }
 
@@ -15796,7 +15790,7 @@
           if (directBot) state.directBotDraftId = null;
           if (meetingDraft) {
             if (r.run_id && meetingDraft.fileName) rememberMeetingChat(meetingDraft.fileName, r.run_id);
-            state.meetingDraft = null;
+            if (state.meetingDraft === meetingDraft) state.meetingDraft = null;
           }
           pollRuns().then(function () {
             if (r.run_id && (!state.selectedId || directBot || meetingDraft)) selectRun(r.run_id);
@@ -22501,17 +22495,18 @@
       key: function () { return draftKey; },
       drafts: drafts,
       owner: function () {
-        var key = draftKey, project = getProjectRoot(), bot = String(key).indexOf('bot:') === 0 ? key.slice(4) : null;
+        var key = draftKey, project = getProjectRoot(), meeting = state.meetingDraft, bot = String(key).indexOf('bot:') === 0 ? key.slice(4) : null;
         return {
           key: key,
-          exists: function () { return bot ? !!botForId(bot) : !key || !!getRun(key) && !deletingRuns[key]; },
+          exists: function () { return meeting ? true : bot ? !!botForId(bot) : !key || !!getRun(key) && !deletingRuns[key]; },
           name: function () {
             var who = bot ? botForId(bot) : getRun(key);
             return !who ? 'New session' : bot ? who.profile.name : runName(who);
           },
           open: function () {
             if (state.sidebarView === 'rooms') setSidebarView('projects');
-            if (bot) selectBot(bot);
+            if (meeting) { if (draftKey !== key) openMeetingDraft(meeting); }
+            else if (bot) selectBot(bot);
             else if (key) selectRun(key);
             else if (draftKey !== null) { state.directBotDraftId = null; beginSession(project); }
             setActiveTab('chat');
@@ -23721,22 +23716,33 @@
       return parts.length ? parts[parts.length - 1] : 'Meetings';
     }
 
-    /* The whole meeting as text, or what tells the agent to read all of its parts. Several share the room of one message. */
-    function meetingForAgent(fileName, chat) {
-      var used = (pendingQuotes.get(quoteOwnerKey(chat)) || []).reduce(function (sum, quote) { return sum + new Blob([quote.text]).size; }, 0);
-      return apiGet('/api/meetings/file?name=' + encodeURIComponent(fileName) + '&for=' + encodeURIComponent(chat || 'draft') + '&used=' + used);
-    }
-    function quoteMeeting(doc, chat) {
-      addQuote(doc.content, 'Meeting: ' + (doc.title || doc.name) + (doc.parts ? ' · in ' + doc.parts + ' parts' : ''), chat);
+    /* Quotes the whole meeting in the message box `key`, or what tells the agent to read all of its parts.
+       Several share the room of one message, so each waits until the one before it has its place.
+       `isWanted` says whether the box still waits for it. The answer is `null` when it does not. */
+    var meetingsUnderWay = new Map();
+    function quoteMeeting(fileName, key, isWanted) {
+      var chat = getRun(key) ? key : 'draft';
+      var quoted = (meetingsUnderWay.get(key) || Promise.resolve()).then(function () {
+        if (!isWanted()) return null;
+        var used = (pendingQuotes.get(key) || []).reduce(function (sum, quote) { return sum + new Blob([quote.text]).size; }, 0);
+        return apiGet('/api/meetings/file?name=' + encodeURIComponent(fileName) + '&for=' + encodeURIComponent(chat) + '&used=' + used);
+      }).then(function (doc) {
+        if (!doc || !isWanted()) return null;
+        addQuote(doc.content, 'Meeting: ' + (doc.title || doc.name) + (doc.parts ? ' · in ' + doc.parts + ' parts' : ''), key, fileName);
+        return doc;
+      });
+      var settled = quoted.catch(function () {}).then(function () {
+        if (meetingsUnderWay.get(key) === settled) meetingsUnderWay.delete(key);
+      });
+      meetingsUnderWay.set(key, settled);
+      return quoted;
     }
     function longMeetingNote(doc) {
       return doc.parts ? '. It is too long for one message, so the agent reads it in ' + doc.parts + ' parts.' : '';
     }
 
     function attachMeetingToComposer(fileName) {
-      var chat = state.selectedId;
-      return meetingForAgent(fileName, chat).then(function (doc) {
-        quoteMeeting(doc, chat);
+      return quoteMeeting(fileName, draftKey, function () { return true; }).then(function (doc) {
         toast('Attached "' + (doc.title || doc.name) + '"' + longMeetingNote(doc));
         return doc;
       }).catch(function (err) {
@@ -23897,27 +23903,30 @@
       var instruction = prompts[mode] != null ? prompts[mode] : prompts.summary;
       var outputDir = (meetingState.data && meetingState.data.output_dir) || getProjectRoot();
 
-      // Start an isolated brand-new session scoped to the Meetings folder (clears any previous chat).
+      openMeetingDraft({ key: 'meeting:' + doc.name, botId: botId, projectRoot: outputDir, fileName: doc.name });
+      /* What somebody wrote here before they looked at another chat stays. */
+      var input = document.getElementById('main-input'), typed = input.value.trim();
+      var isOwn = typed && !Object.keys(prompts).some(function (name) { return prompts[name] === typed; });
+      if (!isOwn) input.value = instruction;
+      else if (typed.indexOf(instruction) < 0) input.value = typed + '\n\n' + instruction;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      input.focus();
+    }
+
+    /* A new session in the folder of the meetings, with a message box of its own. */
+    function openMeetingDraft(wanted) {
+      var draft = Object.assign({}, wanted);
       state.directBotDraftId = null;
       setSidebarView('sessions');
-      beginSession(outputDir);
-      state.meetingDraft = { botId: botId, projectRoot: outputDir, fileName: doc.name, loading: true };
-      clearActiveQuotes();
-      var draft = state.meetingDraft, input = document.getElementById('main-input');
-      if (input) {
-        input.value = instruction;
-        input.dispatchEvent(new Event('input', { bubbles: true }));
-        input.focus();
-      }
-      meetingForAgent(doc.name, null).then(function (whole) {
-        if (state.meetingDraft !== draft) return;
-        draft.loading = false;
-        quoteMeeting(whole, null);
-        var b = botForId(botId);
-        toast('New Meetings session with ' + (b ? (b.profile.name || botId) : botId) + longMeetingNote(whole));
+      beginSession(draft.projectRoot, draft);
+      activeQuoteList().forEach(function (quote) { if (quote.meeting === draft.fileName) removeQuote(quote); });
+      function isOpen() { return state.meetingDraft === draft; }
+      quoteMeeting(draft.fileName, draft.key, isOpen).then(function (whole) {
+        if (!whole) return;
+        var b = botForId(draft.botId);
+        toast('New Meetings session with ' + (b ? (b.profile.name || draft.botId) : draft.botId) + longMeetingNote(whole));
       }).catch(function (err) {
-        draft.loading = false;
-        toast((err.message || 'Could not attach the meeting') + '. The message has no meeting yet.', 'error');
+        if (isOpen()) toast((err.message || 'Could not attach the meeting') + '. The message has no meeting yet.', 'error');
       });
     }
 

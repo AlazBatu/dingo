@@ -8,6 +8,7 @@ Needs `python3 -m playwright install webkit chromium`.
 Every request is intercepted. No real sessions, messages or Git operations.
 """
 
+import json
 import re
 import socket
 import subprocess
@@ -6486,6 +6487,196 @@ def test_the_agent_gets_the_whole_meeting():
         expect(get(".toast").last).to_contain_text("too long for one message, so the agent reads it in 7 parts")
         expect(get("#composer-quotes")).to_contain_text("in 7 parts")
         assert asked[-2:] == [(["vega"], ["0"]), (["vega"], ["34"])], asked
+        browser.close()
+    assert not problems, problems
+
+
+def meeting_desk(browser, problems):
+    """A page whose requests for a meeting, for an upload and for a new session wait until the test answers them."""
+    page = browser.new_page(viewport={"width": 1360, "height": 860}, reduced_motion="reduce")
+    page.set_default_timeout(5000)
+    keep_errors(page, problems)
+    asked, uploads, starts = [], [], []
+    page.route("**/*", respond)
+    page.route("**/api/meetings/file*", lambda route: asked.append(route) if "for=" in route.request.url else route.fallback())
+    page.route("**/api/attachments", lambda route: uploads.append(route))
+    page.route("**/api/runs", lambda route: starts.append(route) if route.request.method == "POST" else route.fallback())
+    page.goto(PRIVATE_LINK)
+    expect(page.locator('.run-row[data-run-id="vega"]')).to_be_visible()
+
+    def wait_for(held, count=1):
+        for _ in range(100):
+            if len(held) >= count:
+                return held[count - 1]
+            page.wait_for_timeout(30)
+        raise AssertionError(f"{len(held)} of {count} requests")
+
+    def summarize():
+        page.click("#tab-meetings")
+        page.click("#meeting-summarize-btn")
+
+    def bot(name):
+        page.click("#sb-mode-bots")
+        page.locator("#bot-list .bot-row", has_text=name).first.click()
+        expect(page.locator("#bot-chat-empty")).to_be_visible()
+
+    def attach():
+        page.click("#composer-add-btn")
+        page.click("#attach-meeting-btn")
+        page.locator(".pop .opt", has_text="Weekly Sync").click()
+
+    page.wait_for, page.summarize, page.bot, page.attach = wait_for, summarize, bot, attach
+    return page, asked, uploads, starts
+
+
+def a_meeting(text="The words of the meeting", **more):
+    return dict(name="meeting-1_sync.md", title="Weekly", path="", content=text, **{"parts": 0, **more})
+
+
+def asked_for(route):
+    query = parse_qs(urlparse(route.request.url).query)
+    return query["for"][0], int(query["used"][0])
+
+
+def test_a_meeting_stays_with_its_own_message():
+    """Whoever leaves the message about a meeting finds nothing of it in another one, also when the meeting comes late."""
+    problems = []
+    with sync_playwright() as p:
+        browser = launch(p)
+        remembered = "localStorage.getItem('dingo.meetingChats')"
+
+        # It comes while a bot has the message box.
+        page, asked, _, starts = meeting_desk(browser, problems)
+        box, quotes = page.locator("#main-input"), page.locator("#composer-quotes .composer-quote")
+        page.summarize()
+        late = page.wait_for(asked)
+        page.bot("Hunter")
+        expect(box).to_have_value("")
+        late.fulfill(json=a_meeting())
+        page.wait_for_timeout(300)
+        expect(quotes).to_have_count(0)
+        box.fill("Look at the tests")
+        box.press("Enter")
+        sent = page.wait_for(starts)
+        assert (sent.request.post_data_json["bot_id"], sent.request.post_data_json["trigger"]) == ("hunter", "bot_chat")
+        sent.fulfill(status=201, json=dict(ok=True, run_id="vega"))
+        expect(page.locator(".run-title")).to_have_text("Vega")
+        assert page.evaluate(remembered) is None, "the meeting leads to the chat of a bot"
+        page.close()
+
+        # It comes, or fails, while a plain new session has the box. The words written there stay.
+        for answer in (dict(json=a_meeting()), dict(status=500, json=dict(error="no such file"))):
+            page, asked, _, starts = meeting_desk(browser, problems)
+            box, quotes = page.locator("#main-input"), page.locator("#composer-quotes .composer-quote")
+            page.click("#new-session-btn")
+            box.fill("My own words")
+            page.summarize()
+            expect(box).to_have_value(re.compile("Summarize this meeting"))
+            late = page.wait_for(asked)
+            page.click("#new-session-btn")
+            expect(box).to_have_value("My own words")
+            late.fulfill(**answer)
+            page.wait_for_timeout(300)
+            expect(quotes).to_have_count(0)
+            expect(page.locator(".toast.error")).to_have_count(0)
+            box.press("Enter")
+            sent = page.wait_for(starts)
+            body = sent.request.post_data_json
+            assert (body["prompt"], body.get("trigger"), body.get("bot_id")) == ("My own words", None, None), body
+            sent.fulfill(status=500, json=dict(error="no disk space"))
+            expect(box).to_have_value("My own words")
+            page.close()
+
+        # Who comes back finds what they wrote about the meeting, and it goes to the bot for meetings.
+        page, asked, _, starts = meeting_desk(browser, problems)
+        box, quotes = page.locator("#main-input"), page.locator("#composer-quotes .composer-quote")
+        page.summarize()
+        page.wait_for(asked).fulfill(json=a_meeting())
+        expect(quotes).to_have_count(1)
+        box.press("End")
+        box.type(" Only the budget.")
+        page.locator('.run-row[data-run-id="vega"]').click()
+        expect(quotes).to_have_count(0)
+        page.summarize()
+        page.wait_for(asked, 2).fulfill(json=a_meeting())
+        expect(quotes).to_have_count(1)
+        expect(box).to_have_value("Summarize this meeting with key takeaways and decisions. Only the budget.")
+        box.press("Enter")
+        sent = page.wait_for(starts)
+        body = sent.request.post_data_json
+        assert (body["trigger"], body["project_root"]) == ("meeting_notes", "/tmp/dingo-meetings"), body
+        assert "The words of the meeting" in body["prompt"]
+        sent.fulfill(status=201, json=dict(ok=True, run_id="vega"))
+        expect(page.locator(".run-title")).to_have_text("Vega")
+        assert json.loads(page.evaluate(remembered)) == {"meeting-1_sync.md": "vega"}
+        page.close()
+        browser.close()
+    assert not problems, problems
+
+
+def test_every_message_box_has_its_own_pictures_and_quotes():
+    """What is added to the message for one bot stays there, also when it arrives while another one is open."""
+    problems = []
+    with sync_playwright() as p:
+        browser = launch(p)
+        page, asked, uploads, _ = meeting_desk(browser, problems)
+        box, quotes = page.locator("#main-input"), page.locator("#composer-quotes .composer-quote")
+        pictures = page.locator("#composer-attachments .composer-att-item")
+        page.bot("Hunter")
+        page.attach()
+        page.set_input_files("#image-file", dict(name="a.png", mimeType="image/png", buffer=PNG_BYTES))
+        meeting, picture = page.wait_for(asked), page.wait_for(uploads)
+        page.bot("Watchdog")
+        meeting.fulfill(json=a_meeting())
+        path = "/Users/me/.local/share/dingo/attachments/draft/a.png"
+        picture.fulfill(json=dict(path=path, reference=f"[image: {path}] "))
+        page.wait_for_timeout(300)
+        for name, count, text in (("Watchdog", 0, ""), ("Hunter", 1, "[image 1] "), ("Watchdog", 0, "")):
+            page.bot(name)
+            expect(quotes).to_have_count(count)
+            expect(pictures).to_have_count(count)
+            expect(box).to_have_value(text)
+        browser.close()
+    assert not problems, problems
+
+
+def test_meetings_of_one_message_share_its_room():
+    """Two meetings attached at once: the second is measured with the first."""
+    problems = []
+    with sync_playwright() as p:
+        browser = launch(p)
+        page, asked, _, starts = meeting_desk(browser, problems)
+        box, quotes = page.locator("#main-input"), page.locator("#composer-quotes .composer-quote")
+        page.click("#new-session-btn")
+        box.fill("Compare them")
+        page.attach()
+        page.attach()
+        first = page.wait_for(asked)
+        page.wait_for_timeout(300)
+        assert len(asked) == 1, [asked_for(route) for route in asked]
+        assert asked_for(first) == ("draft", 0)
+        box.press("Enter")
+        expect(page.locator("#toast-host")).to_contain_text("The meeting is being attached")
+        words = "ş" * 1000
+        first.fulfill(json=a_meeting(words))
+        second = page.wait_for(asked, 2)
+        assert asked_for(second) == ("draft", 2000)
+        # A meeting that cannot be read holds up nothing.
+        second.fulfill(status=500, json=dict(error="no such file"))
+        expect(page.locator(".toast.error")).to_contain_text("no such file")
+        page.attach()
+        page.wait_for(asked, 3).fulfill(json=a_meeting("Short"))
+        expect(quotes).to_have_count(2)
+        assert not starts
+        box.press("Enter")
+        sent = page.wait_for(starts)
+        # The message can go out again when the start fails.
+        sent.fulfill(status=500, json=dict(error="no disk space"))
+        expect(quotes).to_have_count(2)
+        box.press("Enter")
+        again = page.wait_for(starts, 2)
+        again.fulfill(status=201, json=dict(ok=True, run_id="vega"))
+        expect(page.locator(".run-title")).to_have_text("Vega")
         browser.close()
     assert not problems, problems
 
