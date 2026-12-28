@@ -34,10 +34,18 @@ pub(crate) fn hand_over(
     if !is_draft(store, draft) {
         return Err("The meeting in this message is not valid. Attach it again.".to_owned());
     }
-    let copied = copy_files(&folder(data_dir, draft), &folder(data_dir, run_id));
-    copied.map_err(|err| {
+    let from = folder(data_dir, draft);
+    copy_files(&from, &folder(data_dir, run_id)).map_err(|err| {
         forget(data_dir, run_id);
-        format!("The files of the meeting are not there any more. Attach it again. ({err})")
+        // The copy can also miss its own folder, so the error alone does not say what is gone.
+        if matches!(from.try_exists(), Ok(false)) {
+            "The files of the meeting are not there any more. Attach it again.".to_owned()
+        } else {
+            format!(
+                "The files of the meeting could not be copied. Check that the disk has free space, \
+                 then send the message again. ({err})"
+            )
+        }
     })?;
     Ok(prompt.replace(draft, run_id))
 }
@@ -82,8 +90,18 @@ mod tests {
             assert!(hand_over(&store, &dir, id, "run", "text").is_err(), "{id}");
         }
         // Without its files the message would name files that are not there.
-        assert!(hand_over(&store, &dir, &draft, "run", "text").is_err());
+        let gone = hand_over(&store, &dir, &draft, "run", "text").unwrap_err();
+        assert!(gone.contains("not there any more"), "{gone}");
         assert!(!folder(&dir, "run").exists());
+
+        // They are there, but a file stands where the session gets its folder.
+        fs::create_dir_all(folder(&dir, &draft)).unwrap();
+        fs::write(folder(&dir, &draft).join("1.md"), "Part 1").unwrap();
+        fs::write(folder(&dir, "run"), "").unwrap();
+        let failed = hand_over(&store, &dir, &draft, "run", "text").unwrap_err();
+        assert!(failed.contains("could not be copied"), "{failed}");
+        assert!(!failed.contains("not there any more"), "{failed}");
+        assert!(folder(&dir, &draft).join("1.md").exists());
         drop(store);
         let _ = fs::remove_dir_all(&dir);
     }
