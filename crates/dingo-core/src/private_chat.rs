@@ -259,3 +259,6 @@ pub fn delete_copy_of(
     all.delete(&session).map_err(failed)?;
     Ok(Some(STAYS))
 }
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests;

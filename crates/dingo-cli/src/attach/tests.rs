@@ -1,6 +1,11 @@
 use super::*;
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 
+/// Only what goes to the daemon has the text of the user in it.
+fn typed(text: &dingo_core::private_chat::UserText) -> String {
+    serde_json::from_value(serde_json::json!(text)).unwrap()
+}
+
 #[test]
 fn parse_input_routes_commands_and_follow_ups() {
     let root = Path::new("/tmp/repo");
@@ -1280,6 +1285,7 @@ fn completed_run_and_deleted_run_prune_pending_approvals() {
         ServerMessage::Deleted {
             run_id: "r2".to_owned(),
             name: "r2".to_owned(),
+            stays: None,
         },
         &mut writer,
     );
@@ -1614,6 +1620,7 @@ fn learn_slash_exec_sends_prompt_to_selected_session() {
     execute_input_action(explore, &mut state, &mut writer);
     match read_sent_request(&mut reader) {
         ClientRequest::FollowOnce { run_id, prompt, .. } => {
+            let prompt = typed(&prompt);
             assert_eq!(run_id, "r1");
             assert!(prompt.contains("Do not call `learn_skill`"), "{prompt}");
             assert!(prompt.contains("auth flow"), "{prompt}");
@@ -1625,6 +1632,7 @@ fn learn_slash_exec_sends_prompt_to_selected_session() {
     execute_input_action(write, &mut state, &mut writer);
     match read_sent_request(&mut reader) {
         ClientRequest::FollowOnce { run_id, prompt, .. } => {
+            let prompt = typed(&prompt);
             assert_eq!(run_id, "r1");
             assert!(prompt.contains("`learn_skill`"), "{prompt}");
             assert!(prompt.contains("deploy checks"), "{prompt}");
@@ -3014,7 +3022,7 @@ fn a_message_to_a_working_session_waits_for_the_turn_to_end() {
     let sent = actions(&mut reader);
     assert!(
         matches!(&sent[..], [ClientRequest::FollowOnce { run_id, prompt, .. }]
-            if run_id == "r1" && prompt == "first"),
+            if run_id == "r1" && typed(prompt) == "first"),
         "{sent:?}"
     );
     assert!(state.queued.is_empty());
@@ -3268,7 +3276,7 @@ fn a_plan_is_asked_for_once() {
     let prompts: Vec<String> = actions(&mut reader)
         .into_iter()
         .filter_map(|request| match request {
-            ClientRequest::FollowOnce { prompt, .. } => Some(prompt),
+            ClientRequest::FollowOnce { prompt, .. } => Some(typed(&prompt)),
             _ => None,
         })
         .collect();

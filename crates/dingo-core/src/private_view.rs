@@ -425,3 +425,6 @@ fn forget_unused() {
         }
     }
 }
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests;

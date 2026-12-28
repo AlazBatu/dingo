@@ -794,7 +794,9 @@ impl AttachState {
 
     fn persist_queue(&self) {
         if let Some(ref data_dir) = self.data_dir {
-            theme::update_ui_state(data_dir, QUEUE_KEY, serde_json::json!(self.queued));
+            let mut kept = self.queued.clone();
+            kept.retain(|run_id, _| self.may_be_kept(run_id));
+            theme::update_ui_state(data_dir, QUEUE_KEY, serde_json::json!(kept));
         }
     }
 
@@ -819,10 +821,9 @@ impl AttachState {
     /// Puts a message that the daemon did not take in front of the waiting ones.
     fn take_back_refused(&mut self, error: &str) {
         let refused = error.contains("already active") || error.contains("cannot be continued");
-        let Some((run_id, text)) = self
-            .unconfirmed
-            .take_if(|(run_id, _)| refused && error.contains(run_id.as_str()))
-        else {
+        let Some((run_id, text)) = self.unconfirmed.take_if(|(run_id, _)| {
+            refused && !run_id.is_empty() && error.contains(run_id.as_str())
+        }) else {
             return;
         };
         if let Some(entries) = self.buffers.get_mut(&run_id) {
@@ -833,6 +834,54 @@ impl AttachState {
         }
         self.queued.entry(run_id).or_default().push_front(text);
         self.persist_queue();
+    }
+
+    /// Puts a message that a private session did not take back into the box. It must not wait in
+    /// the queue, which would send it again and again.
+    fn take_back_not_sent(&mut self, error: &str) {
+        if !error.starts_with(private_chat::NOT_SENT) {
+            return;
+        }
+        let Some((run_id, text)) = self.unconfirmed.take() else {
+            return;
+        };
+        if let Some(entries) = self.buffers.get_mut(&run_id) {
+            let sent = ChatEntry::User(text.clone());
+            if let Some(idx) = entries.iter().rposition(|entry| *entry == sent) {
+                entries.remove(idx);
+            }
+        }
+        let is_open = self.draft_key_current().unwrap_or_default() == run_id;
+        let mut draft = TextInput::new();
+        draft.set_text(&text);
+        if !is_open {
+            let key = Some(run_id).filter(|id| !id.is_empty());
+            self.session_drafts.entry(key).or_insert(draft);
+        } else if self.input_buf.is_empty() {
+            self.input_buf = draft;
+        } else {
+            self.input_buf.insert_str(&format!("\n{text}"));
+        }
+    }
+
+    /// Whether what the user writes for `run_id`, or for a new session, may lie on the disk as it
+    /// was typed.
+    fn may_be_kept(&self, run_id: &str) -> bool {
+        let Some(data_dir) = &self.data_dir else {
+            return true;
+        };
+        if run_id.is_empty() {
+            return !is_private(data_dir, &self.project_root);
+        }
+        if let Some(run) = self.all_runs.iter().find(|run| run.id == run_id) {
+            return !is_private(data_dir, &run.project_root);
+        }
+        // Older than the list.
+        let run = crate::open_store(data_dir).and_then(|store| {
+            let run = store.get_run(run_id);
+            run.map_err(|err| err.to_string())
+        });
+        run.is_ok_and(|run| run.map_or(true, |run| !is_private(data_dir, &run.project_root)))
     }
 
     /// Fills the message box with a command. A draft that stood there can be brought back.
@@ -859,6 +908,7 @@ impl AttachState {
         drafts.insert(open, self.input_buf.as_str());
         // An API key must never reach the disk in plain text.
         drafts.retain(|_, text| !text.trim().is_empty() && !contains_secret_command(text));
+        drafts.retain(|run_id, _| self.may_be_kept(run_id));
         if let Some(ref data_dir) = self.data_dir {
             theme::update_ui_state(data_dir, DRAFTS_KEY, serde_json::json!(drafts));
         }
@@ -994,7 +1044,20 @@ impl AttachState {
         self
     }
 
+    /// Remembers what the user wrote for the open session.
     pub(crate) fn record_prompt_history(&mut self, prompt: &str) {
+        let is_kept = self.may_be_kept(&self.draft_key_current().unwrap_or_default());
+        self.remember_prompt(prompt, is_kept);
+    }
+
+    /// Remembers a note for a question that is gone, and with it the session it was for.
+    pub(crate) fn remember_note(&mut self, note: &str) {
+        let is_kept = self.all_runs.iter().all(|run| self.may_be_kept(&run.id));
+        self.remember_prompt(note, is_kept);
+    }
+
+    /// Only the memory of this window has it, unless it `is_kept`.
+    fn remember_prompt(&mut self, prompt: &str, is_kept: bool) {
         let trimmed = prompt.trim();
         if trimmed.is_empty() || contains_secret_command(trimmed) {
             return;
@@ -1005,7 +1068,7 @@ impl AttachState {
                 let excess = self.prompt_history.len() - 200;
                 self.prompt_history.drain(..excess);
             }
-            if let Some(ref data_dir) = self.data_dir {
+            if let Some(data_dir) = self.data_dir.as_ref().filter(|_| is_kept) {
                 append_prompt_history(data_dir, trimmed);
             }
         }
@@ -1122,6 +1185,11 @@ impl AttachState {
             | ServerMessage::Version { .. }
             | ServerMessage::Started { .. }
             | ServerMessage::CompactThresholdChanged { .. } => {}
+            ServerMessage::TextAccepted { left } => {
+                if let Some(notice) = private_chat::about_left(Some(left)) {
+                    self.set_banner(notice);
+                }
+            }
             ServerMessage::EffortChanged { effort, role } => {
                 let label = effort.map(|e| e.as_str()).unwrap_or("default");
                 match role {
@@ -1346,7 +1414,11 @@ impl AttachState {
                     self.auto_scroll = true;
                 }
             }
-            ServerMessage::Deleted { run_id, name } => {
+            ServerMessage::Deleted {
+                run_id,
+                name,
+                stays,
+            } => {
                 self.all_runs.retain(|r| r.id != run_id);
                 self.buffers.remove(&run_id);
                 self.diffs.remove(&run_id);
@@ -1360,7 +1432,10 @@ impl AttachState {
                     self.question = None;
                 }
                 self.rebuild_visible_runs(writer);
-                self.banner = Some(format!("Deleted session {name}"));
+                self.banner = Some(match stays {
+                    Some(stays) => format!("Deleted session {name}. {stays}"),
+                    None => format!("Deleted session {name}"),
+                });
             }
             ServerMessage::ApprovalRequested { request } => {
                 self.pending_approvals.push(request);
@@ -1624,6 +1699,7 @@ impl AttachState {
             ServerMessage::Error { message } => {
                 self.awaiting_start = false;
                 self.take_back_refused(&message);
+                self.take_back_not_sent(&message);
                 self.set_banner(format!("Error: {message}"));
                 self.push_error_entry(&message);
             }
