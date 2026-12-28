@@ -8044,7 +8044,8 @@ def test_private_session_setup():
             page.press("#main-input", "Enter")
         assert run_posts[-1] == {
             "project_root": "/work/dingo", "private_session": "ps1",
-            "prompt": "Summarize the table", "provider": "claude",
+            "prompt": "Summarize the table", "role_name": "alpha",
+            "provider": "claude", "no_review": False,
         }
         expect(page.locator("#run-header")).to_contain_text("Gizli Proje")
         expect(page.locator("#run-header")).to_contain_text("Private")
@@ -8147,15 +8148,24 @@ def test_private_start_failure_stays_private():
         expect(page.locator("#private-toggle")).to_have_attribute("aria-pressed", "true")
         assert run_posts == [{
             "project_root": "/work/dingo", "private_session": "ps-fail",
-            "prompt": "Summarize the table", "provider": "claude",
+            "prompt": "Summarize the table", "role_name": "alpha",
+            "provider": "claude", "no_review": False,
         }], run_posts
         assert deletes == [], deletes
+        page.locator("#main-input").focus()
+        page.locator("#main-input").press("Shift+Tab")
+        expect(page.locator("#composer-plan-mode")).to_be_checked()
         page.press("#main-input", "Enter")
         expect(page.locator(".toast", has_text="the provider did not answer")).to_have_count(2)
         assert run_posts == [{
             "project_root": "/work/dingo", "private_session": "ps-fail",
-            "prompt": "Summarize the table", "provider": "claude",
-        }] * 2, run_posts
+            "prompt": "Summarize the table", "role_name": "alpha",
+            "provider": "claude", "no_review": False,
+        }, {
+            "project_root": "/work/dingo", "private_session": "ps-fail",
+            "prompt": "Summarize the table", "role_name": "scout",
+            "provider": "claude", "no_review": True,
+        }], run_posts
         assert deletes == [], deletes
         browser.close()
     runs[:] = saved
@@ -8211,6 +8221,165 @@ def test_private_cancel_while_preparing_deletes_copy():
         expect(page.locator("#modal-backdrop")).not_to_have_class(re.compile(r"\bopen\b"))
         expect(page.locator("#welcome-status")).not_to_contain_text("ready")
         browser.close()
+    runs[:] = saved
+    forget_requests()
+    assert not problems, problems
+
+
+def test_private_start_switch_on_failure_stays_private():
+    """Switching sessions while a private start runs keeps its text out of ordinary sessions."""
+    saved, problems = [dict(r) for r in runs], []
+    run_posts, deletes, held = [], [], []
+    work = "/Users/me/.local/share/dingo/private/ps-switch/work"
+    report = dict(written=1, free_text=0, refused=[], left_out=[], unruled=[], counted=[], crossed=[],
+                  dropped=[], left=[], replaced={}, other_spelling=0, unclear=0, not_numbers=0,
+                  not_searched=0, turned_back=0, unknown=[])
+
+    def handler(route):
+        req = route.request
+        path = req.url.split("?")[0]
+        body = req.post_data_json if req.method == "POST" else None
+        if path.endswith("/api/private/prepare"):
+            return route.fulfill(json=dict(
+                session="ps-switch", work=work, ready=True, unconfirmed_tables=[], open_columns=[],
+                columns=dict(columns=[], tables=[], refused=[], left_out=[]),
+                names=dict(open=[], still_there=[], answered=[], unread=[]), report=report))
+        if path.endswith("/api/private/delete"):
+            deletes.append(body)
+            return route.fulfill(json=dict(ok=True, session=body["session"], stays="The masked copy is deleted."))
+        if req.method == "POST" and path.endswith("/api/runs"):
+            run_posts.append(body)
+            return held.append(route)
+        return respond(route)
+
+    with sync_playwright() as p:
+        browser = launch(p)
+        page = browser.new_page(viewport={"width": 1360, "height": 860}, reduced_motion="reduce")
+        page.set_default_timeout(6000)
+        keep_errors(page, problems)
+        page.route("**/*", handler)
+        page.goto(PRIVATE_LINK)
+        expect(page.locator("#run-files button")).to_have_count(2)
+        page.click("#new-session-btn")
+        page.locator("#private-toggle").click()
+        page.get_by_role("button", name="Use this copy").click()
+        page.fill("#main-input", "Secret prompt")
+        page.press("#main-input", "Enter")
+        for _ in range(40):
+            if held:
+                break
+            page.wait_for_timeout(50)
+        assert len(held) == 1 and len(run_posts) == 1, (held, run_posts)
+        assert run_posts[0]["private_session"] == "ps-switch", run_posts
+        # Another session is picked while the private start is still waiting.
+        page.click('.run-row[data-run-id="zephyr"]')
+        expect(page.locator(".run-title")).to_have_text("Zephyr")
+        expect(page.locator("#main-input")).not_to_have_value("Secret prompt")
+        assert deletes == [], deletes
+        held[0].fulfill(status=500, json=dict(error="the provider did not answer", not_sent=True))
+        expect(page.locator(".toast", has_text="the provider did not answer")).to_have_count(1)
+        expect(page.locator(".run-title")).to_have_text("Zephyr")
+        expect(page.locator("#main-input")).not_to_have_value("Secret prompt")
+        # A new ordinary draft gets no part of the private text.
+        page.click("#new-session-btn")
+        expect(page.locator("#welcome-view")).to_be_visible()
+        expect(page.locator("#main-input")).to_have_value("")
+        expect(page.locator("#private-toggle")).to_have_attribute("aria-pressed", "false")
+        for _ in range(40):
+            if deletes:
+                break
+            page.wait_for_timeout(50)
+        assert deletes == [{"session": "ps-switch"}], deletes
+        assert len(run_posts) == 1, run_posts
+        browser.close()
+    runs[:] = saved
+    forget_requests()
+    assert not problems, problems
+
+
+def test_private_answer_cancel_and_bot_deletes_copy():
+    """Closing or leaving for bot chat while an answer is saved deletes the prepared copy after the answer finishes."""
+    saved, problems = [dict(r) for r in runs], []
+    report = dict(written=1, free_text=0, refused=[], left_out=[], unruled=[], counted=[], crossed=[],
+                  dropped=[], left=[], replaced={}, other_spelling=0, unclear=0, not_numbers=0,
+                  not_searched=0, turned_back=0, unknown=[])
+
+    for close_first in (True, False):
+        held, deletes = [], []
+        sid = "ps-close" if close_first else "ps-bot"
+        work = f"/Users/me/.local/share/dingo/private/{sid}/work"
+        headers = dict(
+            session=sid, work=work, ready=False, open_columns=[],
+            unconfirmed_tables=[dict(place=dict(file="liste.csv", sheet=None), header_row=1,
+                                     headings=["Yetkili"], confirmed=False, decimal_comma=False, nameless=[])],
+            columns=dict(columns=[], tables=[], refused=[], left_out=[]),
+            names=dict(open=[], still_there=[], answered=[], unread=[]), report=report)
+        columns = dict(
+            session=sid, work=work, ready=False, unconfirmed_tables=[], open_columns=["Yetkili"],
+            columns=dict(columns=[dict(name="Yetkili", places=[dict(place=dict(file="liste.csv", sheet=None), answer=None, confirmed=True)],
+                                       examples=["Zeynep Tuna"], guess="person", default_holds="person")],
+                         tables=[], refused=[], left_out=[]),
+            names=dict(open=[], still_there=[], answered=[], unread=[]), report=report)
+
+        def handler(route, close_first=close_first, held=held, deletes=deletes, sid=sid, headers=headers, columns=columns):
+            req = route.request
+            path = req.url.split("?")[0]
+            body = req.post_data_json if req.method == "POST" else None
+            if path.endswith("/api/private/prepare"):
+                return route.fulfill(json=headers)
+            if path.endswith("/api/private/headers"):
+                return held.append(route)
+            if path.endswith("/api/private/delete"):
+                deletes.append(body)
+                if len(deletes) == 1:
+                    return route.fulfill(status=409, json=dict(error="Dingo is still working on the files of this session."))
+                return route.fulfill(json=dict(ok=True, session=body["session"], stays="The masked copy is deleted."))
+            return respond(route)
+
+        with sync_playwright() as p:
+            browser = launch(p)
+            page = browser.new_page(viewport={"width": 1360, "height": 860}, reduced_motion="reduce")
+            page.set_default_timeout(6000)
+            keep_errors(page, problems)
+            page.route("**/*", handler)
+            page.goto(PRIVATE_LINK)
+            expect(page.locator("#run-files button")).to_have_count(2)
+            expect(page.locator("#bot-list .bot-row[data-bot-id='hunter']")).to_have_count(1)
+            page.click("#new-session-btn")
+            page.locator("#private-toggle").click()
+            expect(page.locator("#modal-title")).to_have_text("Confirm headers")
+            page.get_by_role("button", name="Approve headers").click()
+            for _ in range(40):
+                if held:
+                    break
+                page.wait_for_timeout(50)
+            assert len(held) == 1
+            if close_first:
+                page.locator("#modal-box").get_by_role("button", name="Close dialog").click()
+                expect(page.locator("#modal-backdrop")).not_to_have_class(re.compile(r"\bopen\b"))
+                for _ in range(40):
+                    if deletes:
+                        break
+                    page.wait_for_timeout(50)
+                assert deletes == [{"session": sid}], deletes
+                page.click("#sb-mode-bots")
+                page.locator("#bot-list .bot-row[data-bot-id='hunter']").click()
+            else:
+                page.evaluate("""() => {
+                    document.getElementById('sb-mode-bots').click();
+                    document.querySelector('#bot-list .bot-row[data-bot-id="hunter"]').click();
+                }""")
+            expect(page.locator("#bot-chat-empty")).to_be_visible()
+            expect(page.locator("#modal-backdrop")).not_to_have_class(re.compile(r"\bopen\b"))
+            held[0].fulfill(json=columns)
+            for _ in range(60):
+                if len(deletes) >= 2:
+                    break
+                page.wait_for_timeout(50)
+            assert deletes == [{"session": sid}, {"session": sid}], deletes
+            expect(page.locator("#bot-chat-empty")).to_be_visible()
+            expect(page.locator("#modal-backdrop")).not_to_have_class(re.compile(r"\bopen\b"))
+            browser.close()
     runs[:] = saved
     forget_requests()
     assert not problems, problems
