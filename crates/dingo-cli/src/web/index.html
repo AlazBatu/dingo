@@ -1142,7 +1142,11 @@
     .file-head strong { font-weight: 600; } .file-head small { color: var(--muted); font-size: var(--t2); }
     .file-parts { display: flex; align-items: center; gap: 4px; flex: none; overflow-x: auto; padding: 0 12px 8px; }
     .file-parts span { padding: 0 8px; color: var(--muted); font-size: var(--t2); font-variant-numeric: tabular-nums; white-space: nowrap; }
-    .file-note { flex: none; margin: 0; padding: 0 16px 10px; color: var(--muted); font-size: var(--t2); text-wrap: pretty; }
+    .page-bar { flex-wrap: wrap; gap: 6px; overflow: visible; } .page-bar span { padding: 0 4px; white-space: normal; text-wrap: pretty; }
+    .page-run { position: relative; height: 100%; overflow: hidden; background: #ffffff; }
+    .page-run img { position: absolute; top: 0; left: 0; }
+    .page-run textarea { position: absolute; inset: 0; width: 100%; height: 100%; padding: 0; border: 0; border-radius: 0; opacity: 0; resize: none; cursor: default; }
+    .page-run:has(textarea:focus-visible)::after { content: ''; position: absolute; inset: 0; box-shadow: inset 0 0 0 2px var(--focus); pointer-events: none; }
     .file-body { position: relative; flex: 1; min-height: 0; overflow: auto; border-top: 1px solid var(--line); }
     .file-body > .msg-body, .file-page { max-width: 760px; margin: 0 auto; padding: 20px 24px 40px; }
     .file-body > p { margin: 24px; color: var(--muted); }
@@ -2285,7 +2289,7 @@
               <div class="settings-row">
                 <div class="settings-row-text">
                   <span class="settings-row-title">Browser testing</span>
-                  <span class="settings-row-desc">Agents open the pages of your project in a separate browser, try them out and show you pictures. That browser has none of your logins and reaches only this computer.</span>
+                  <span class="settings-row-desc">Agents open the pages of your project in a separate browser, try them out and show you pictures. That browser has none of your logins and reaches only this computer. When you run an HTML file in the file preview, it also runs there.</span>
                   <div id="browser-setting-note" class="settings-row-desc" role="status"></div>
                 </div>
                 <div id="browser-setting-control" class="settings-row-control"></div>
@@ -5382,6 +5386,7 @@
       var host = document.getElementById('run-files');
       var which = data(filesState), shown = which.slice(0, 5);
       host.hidden = !shown.length;
+      if (openFile && openFile.live) drawPageBar(openFile);
       redraw(host, JSON.stringify([filesState.runId, which.map(function (f) { return [f.path, f.made]; })]), function () {
         var out = shown.map(function (f) {
           var b = plainButton('btn-secondary', '', function () { showFile(f.path); });
@@ -5517,8 +5522,9 @@
       },
       notebook: function (file, data) { return page(file, notebook(JSON.parse(data.text))); },
       html: function (file, data) {
-        /* No scripts and no requests: the page can only draw itself. Scripts stay off, also behind a button:
-           in WebKit one that never ends would hold Dingo's own page, and WebRTC gets past every policy. */
+        /* No scripts and no requests: the page can only draw itself. Scripts never run in a frame of Dingo:
+           in WebKit one that never ends would hold Dingo's own page, and WebRTC gets past every policy.
+           `runPage` runs them, in a browser of its own. */
         var frame = el('iframe'), page = new DOMParser().parseFromString(data.text, 'text/html');
         file.hasScripts = Array.from(page.querySelectorAll('*')).some(function (n) {
           if (n.localName === 'script') return /^$|javascript|ecmascript|^module$/i.test(n.getAttribute('type') || '');
@@ -5552,7 +5558,7 @@
       file.edit.hidden = !data.editable;
       file.edit.textContent = 'Edit';
       if (file.parts) file.parts.remove();
-      file.parts = file.hasScripts ? el('p', 'file-note', 'The scripts of this page do not run here, so parts of it can stand still. To see it in full, choose “Show in folder” and open the file in your browser.') : fileParts(file, data);
+      file.parts = data.kind === 'html' ? pageBar(file) : fileParts(file, data);
       if (file.parts) file.body.before(file.parts);
       drawMarks(file);
     }
@@ -5770,6 +5776,293 @@
       }) }]);
       file.marks = [];
       drawMarks(file);
+    }
+
+    /* ---------- Run a page ----------
+       An HTML file runs in a browser of its own, outside of Dingo's page. The answer to one request has
+       its pictures and stays open while it runs: ending the request ends the browser. */
+    var PAGE_ENDS = { unused: 'Stopped, because nobody used it for 10 minutes.', stuck: 'The page stopped answering, so Dingo ended it.', closed: 'The page has ended.' };
+    var pageBrowser = null;
+    function pageBar(file) {
+      file.bar = el('div', 'file-parts page-bar');
+      drawPageBar(file);
+      apiGet('/api/browser').then(function (data) { pageBrowser = data; drawPageBar(file); }).catch(function () {});
+      return file.bar;
+    }
+    function drawPageBar(file) {
+      var live = file.live, now = pageBrowser, note = file.ended || (file.hasScripts ? 'Scripts are off in this view.' : ''), acts = [];
+      var known = filesState.files.find(function (f) { return f.path === file.path; });
+      function settings(text) { acts.push(['btn-secondary', text, function () {
+        openSettingsPage('general');
+        document.getElementById('browser-setting-control').scrollIntoView({ block: 'center' });
+      }]); }
+      if (live) {
+        if (known && live.modified === undefined) live.modified = known.modified_ms;
+        acts.push(['btn-secondary', 'Reload', function () { runPage(file); }], ['btn-secondary', 'Stop', function () { endPage(file); }]);
+        note = !live.shown ? live.late ? 'The page shows nothing yet. It may be stuck.' : 'Starting…' : known && known.modified_ms > live.modified ? 'The file has changed. Reload to see it.'
+          : live.blocked.length ? 'Blocked here: ' + live.blocked.slice(0, 2).join(', ') + (live.blocked.length > 2 ? ' and ' + (live.blocked.length - 2) + ' more' : '') + '.' : 'To leave the page, press Esc twice.';
+      } else if (now && now.state === 'unsupported') note = 'Pages run here only on a Mac for now.';
+      else if (now && !now.has_browser) note = 'To run pages here, install Google Chrome, Chromium or Microsoft Edge.';
+      else if (now && now.state === 'installing') { note = 'Dingo is downloading what it needs to run pages.'; settings('Open Settings'); }
+      else if (now && now.state === 'missing') { note = 'To run pages here, Dingo needs a small download.'; settings('Open Settings'); }
+      else if (now && !now.enabled) { note = 'Browser testing is off, so pages do not run here.'; settings('Turn on in Settings'); }
+      else if (now) acts.push(['btn-primary', file.ended ? 'Run again' : 'Run page', function () { runPage(file); }]);
+      acts.push(['btn-secondary', 'Open in browser', function () {
+        apiPost(fileUrl(file.path, '/open'), {}).catch(function (e) { toast(e.message, 'error'); });
+      }]);
+      redraw(file.bar, JSON.stringify([acts.map(function (a) { return a[1]; }), note]), function () {
+        var at = document.activeElement, held = file.bar.contains(at) && at.textContent;
+        var out = acts.map(function (a) { return plainButton(a[0], a[1], a[2]); });
+        var words = el('span', '', note);
+        words.setAttribute('role', 'status');
+        if (file.ended) words.title = file.why;
+        if (live && live.blocked.length) words.title = live.blocked.join('\n');
+        if (held) setTimeout(function () { if (document.activeElement === document.body) (out.find(function (b) { return b.textContent === held; }) || out[0]).focus(); });
+        return note ? out.concat(words) : out;
+      });
+    }
+
+    function runPage(file) {
+      endPage(file, true);
+      file.ended = '';
+      var live = file.live = { file: file, abort: new AbortController(), queue: [], keys: {}, blocked: [], shown: false, over: false };
+      var view = live.view = el('div', 'page-run'), picture = live.picture = el('img'), box = live.box = el('textarea');
+      picture.alt = '';
+      box.setAttribute('aria-label', folderName(file.path) + ', running. Press Escape twice to leave the page.');
+      box.setAttribute('autocapitalize', 'off');
+      box.setAttribute('autocomplete', 'off');
+      box.spellcheck = false;
+      view.append(picture, box);
+      file.edit.hidden = true;
+      file.body.replaceChildren(view);
+      drawPageBar(file);
+      setTimeout(function () { live.late = true; if (file.live === live) drawPageBar(file); }, 8000);
+      listenToPage(live);
+      var size = pageSize(live), next = null, busy = false;
+      /* Only the newest picture counts, and the next one waits until this one is drawn. */
+      function draw() {
+        if (busy || !next) return;
+        busy = true;
+        picture.src = 'data:image/jpeg;base64,' + next;
+        next = null;
+      }
+      picture.addEventListener('load', function () { busy = false; draw(); });
+      picture.addEventListener('error', function () { busy = false; draw(); });
+      function show(line) {
+        if (live.over) return;
+        if (!view.isConnected || !isPanelOpen('right')) return endPage(file);
+        if (!line) return;
+        var news = JSON.parse(line);
+        if (news.page) { live.url = '/api/runs/' + encodeURIComponent(file.runId) + '/page/' + news.page; pumpPage(live); }
+        if (news.image) {
+          next = news.image;
+          draw();
+        }
+        /* A page can ask something before it has drawn anything. */
+        if (!live.shown && (news.image || news.dialog)) { live.shown = true; drawPageBar(file); }
+        if ('dialog' in news) askForPage(live, news.dialog);
+        if (news.blocked) {
+          live.blocked = live.blocked.concat(news.blocked.map(function (b) { return b.replace(/:(?:443|80)$/, ''); }).filter(function (b) { return live.blocked.indexOf(b) < 0; }));
+          drawPageBar(file);
+        }
+        if (news.state) endPage(file, false, PAGE_ENDS[news.state] || PAGE_ENDS.closed);
+      }
+      apiFetch(fileUrl(file.path, '/run', '&width=' + size.width + '&height=' + size.height + '&scale=' + size.scale), { method: 'POST', cache: 'no-store', signal: live.abort.signal }).then(function (r) {
+        if (!r.ok) return r.json().then(function (d) { throw new Error(d.error); });
+        var reader = r.body.getReader(), decoder = new TextDecoder(), rest = '';
+        return reader.read().then(function step(part) {
+          var lines = (rest + decoder.decode(part.value || new Uint8Array(), { stream: !part.done })).split('\n');
+          rest = part.done ? '' : lines.pop();
+          lines.forEach(show);
+          return part.done ? null : reader.read().then(step);
+        });
+      }).then(function () { if (!live.over) endPage(file, false, PAGE_ENDS.closed); }, function (e) {
+        if (!live.over) endPage(file, false, live.shown ? PAGE_ENDS.closed : e.message || 'The page did not start.');
+      });
+    }
+    /* `quiet` when something else takes its place. */
+    function endPage(file, quiet, why) {
+      var live = file.live;
+      if (!live) return;
+      var had = file.node.contains(document.activeElement);
+      live.over = true;
+      file.live = null;
+      live.abort.abort();
+      live.sizes.disconnect();
+      if (live.ask) live.ask.remove();
+      if (quiet) return;
+      /* The part in brackets is for whoever looks into it. */
+      file.why = why || '';
+      file.ended = file.why.replace(/ \([\s\S]*\)$/, '');
+      if (!live.view.isConnected) return;
+      paintFile(file);
+      if (had) file.bar.querySelector('button').focus();
+      /* The agent may have changed it in the meantime. */
+      if (openFile === file) readFile(file, 0).then(function (data) {
+        if (file.live || file.editor || data.version === file.data.version) return;
+        file.data = data;
+        paintFile(file);
+      }).catch(function () {});
+    }
+
+    function pageSize(live) {
+      var box = live.view.getBoundingClientRect();
+      return { width: Math.round(box.width), height: Math.round(box.height), scale: Math.min(2, Math.max(1, Math.round(devicePixelRatio))) };
+    }
+    /* One request at a time, so that everything arrives in its order. Moves in between become one. */
+    function tellPage(live, input) {
+      var last = live.queue[live.queue.length - 1];
+      if (last && last.type === input.type && (input.type === 'move' || input.type === 'resize')) live.queue.pop();
+      else if (last && last.type === 'wheel' && input.type === 'wheel') { input.dx += last.dx; input.dy += last.dy; live.queue.pop(); }
+      live.queue.push(input);
+      pumpPage(live);
+    }
+    function pumpPage(live) {
+      if (live.sending || !live.url || live.over || !live.queue.length) return;
+      live.sending = apiPost(live.url, { inputs: live.queue.splice(0, 100) }).catch(function (e) {
+        if (!live.over && e.status === 413) toast('This text is too long to paste here', 'error');
+      }).then(function () { live.sending = null; pumpPage(live); });
+    }
+    function pageIsTold(live) {
+      return live.sending ? live.sending.then(function () { return pageIsTold(live); }) : Promise.resolve();
+    }
+    function modifiersOf(e) { return (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0); }
+
+    function listenToPage(live) {
+      var box = live.box, held = false, escaped = 0;
+      function at(e) {
+        var area = live.view.getBoundingClientRect();
+        return { x: e.clientX - area.left, y: e.clientY - area.top, modifiers: modifiersOf(e) };
+      }
+      function button(e, down) {
+        var name = ['left', 'middle', 'right'][e.button];
+        if (name) tellPage(live, Object.assign(at(e), { type: 'button', button: name, down: down, clicks: Math.min(3, e.detail || 1) }));
+      }
+      box.addEventListener('mousedown', function (e) {
+        e.preventDefault();
+        box.focus();
+        held = e.button === 0;
+        button(e, true);
+        /* A drag may end anywhere. */
+        window.addEventListener('mouseup', function up(e) {
+          window.removeEventListener('mouseup', up);
+          window.removeEventListener('mousemove', move);
+          held = false;
+          button(e, false);
+        });
+        window.addEventListener('mousemove', move);
+      });
+      function move(e) { tellPage(live, Object.assign(at(e), { type: 'move', held: held })); }
+      box.addEventListener('mousemove', function (e) { if (!held) move(e); });
+      box.addEventListener('contextmenu', function (e) { e.preventDefault(); });
+      box.addEventListener('wheel', function (e) {
+        if (e.ctrlKey) return;
+        e.preventDefault();
+        var line = e.deltaMode === 1 ? 16 : 1;
+        tellPage(live, Object.assign(at(e), { type: 'wheel', dx: e.deltaX * line, dy: e.deltaY * line }));
+      }, { passive: false });
+
+      function key(e, down) { tellPage(live, { type: 'key', key: e.key, code: e.code || '', down: down, modifiers: modifiersOf(e) }); }
+      box.addEventListener('keydown', function (e) {
+        /* A sign that takes several keys comes as text once it is complete. */
+        if (e.isComposing || e.keyCode === 229 || e.key === 'Dead') return;
+        var command = IS_MAC ? e.metaKey : e.ctrlKey && !e.altKey;
+        var name = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+        if (e.key === 'Meta' || /^F\d+$/.test(e.key) || command && name === 'v') return;
+        if (command && !/^(?:[acxyz]|Arrow.*|Backspace|Delete|Home|End|Enter)$/.test(name)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.key === 'Escape') {
+          if (Date.now() - escaped < 1000) { escaped = 0; return live.file.bar.querySelector('button').focus(); }
+          escaped = Date.now();
+        } else escaped = 0;
+        if (command && (name === 'c' || name === 'x')) copyFromPage(live);
+        key(e, true);
+        /* A Mac never says that a key was let go while ⌘ is down. */
+        if (command) key(e, false);
+        else live.keys[e.code] = e;
+      });
+      box.addEventListener('keyup', function (e) {
+        if (!live.keys[e.code]) return;
+        delete live.keys[e.code];
+        e.stopPropagation();
+        key(e, false);
+      });
+      box.addEventListener('blur', function () {
+        Object.keys(live.keys).forEach(function (code) { key(live.keys[code], false); });
+        live.keys = {};
+      });
+      function typed(e) {
+        if (e.isComposing || !box.value) return;
+        tellPage(live, { type: /\n/.test(box.value) ? 'paste' : 'text', text: box.value });
+        box.value = '';
+      }
+      box.addEventListener('input', typed);
+      box.addEventListener('compositionend', function () { setTimeout(typed, 0, {}); });
+      box.addEventListener('paste', function (e) {
+        e.preventDefault();
+        var text = e.clipboardData && e.clipboardData.getData('text/plain');
+        if (text) tellPage(live, { type: 'paste', text: text });
+      });
+      live.sizes = new ResizeObserver(function () {
+        var size = pageSize(live);
+        /* A message of the page takes room for a moment. */
+        if (!size.width || !size.height || live.ask) return;
+        live.picture.style.width = size.width + 'px';
+        live.picture.style.height = size.height + 'px';
+        var is = size.width + ' ' + size.height, first = !live.size;
+        if (live.size === is) return;
+        live.size = is;
+        if (first) return;
+        clearTimeout(live.resizing);
+        live.resizing = setTimeout(function () { tellPage(live, Object.assign({ type: 'resize' }, size)); }, 150);
+      });
+      live.sizes.observe(live.view);
+    }
+    /* The page has its own clipboard. What is selected there goes to the one of the user. */
+    function copyFromPage(live) {
+      var text = pageIsTold(live).then(function () { return apiPost(live.url, { copy: true }); }).then(function (d) {
+        if (!d.text) throw new Error('Nothing is selected');
+        return d.text;
+      });
+      function later() { text.then(function (t) { copyToClipboard(t, function (ok) { live.box.focus(); if (!ok) toast('Could not copy', 'error'); }); }, function () {}); }
+      if (!window.ClipboardItem || !navigator.clipboard || !navigator.clipboard.write) return later();
+      /* It has to begin with the key press, before the text is here. */
+      try {
+        navigator.clipboard.write([new ClipboardItem({ 'text/plain': text.then(function (t) { return new Blob([t], { type: 'text/plain' }); }) })]).catch(later);
+      } catch (_) { later(); }
+    }
+
+    /* The page waits until its message is answered. */
+    function askForPage(live, dialog) {
+      if (live.ask) live.ask.remove();
+      live.ask = null;
+      if (!dialog) return;
+      var form = live.ask = el('form', 'file-marks'), line = el('div', 'decision-foot'), input = null;
+      form.setAttribute('role', 'alertdialog');
+      form.setAttribute('aria-label', 'Message of the page');
+      form.append(el('p', '', 'The page says: ' + (dialog.message || 'nothing')));
+      if (dialog.kind === 'prompt') {
+        input = el('input');
+        input.type = 'text';
+        input.value = dialog.suggested;
+        input.setAttribute('aria-label', 'Your answer');
+        form.append(input);
+      }
+      function answer(accept) {
+        form.remove();
+        live.ask = null;
+        tellPage(live, { type: 'answer', accept: accept, text: accept && input ? input.value : null });
+        live.box.focus();
+      }
+      if (dialog.kind !== 'alert') line.append(plainButton('btn-secondary', 'Cancel', function () { answer(false); }));
+      var yes = el('button', 'btn-primary', dialog.kind === 'alert' ? 'Close message' : 'Confirm');
+      yes.type = 'submit';
+      line.append(yes);
+      form.append(line);
+      form.addEventListener('submit', function (e) { e.preventDefault(); answer(true); });
+      live.file.body.after(form);
+      (input || yes).focus();
     }
 
     /* ---------- Edit text by hand ---------- */
@@ -19714,6 +20007,8 @@
       });
     }
     function renderBrowserSetting(data) {
+      pageBrowser = data;
+      if (openFile && openFile.bar) drawPageBar(openFile);
       var note = document.getElementById('browser-setting-note');
       var control = document.getElementById('browser-setting-control');
       var hadFocus = control.contains(document.activeElement);
