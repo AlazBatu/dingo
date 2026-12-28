@@ -22805,13 +22805,15 @@
       if (live.over) return;
       for (var i = 0; i < samples.length; i++) live.waiting.push(samples[i]);
       if (live.busy || live.waiting.length < job.ctx.sampleRate / 4) return;
-      live.busy = apiFetch(livePath(job, live.sent ? 'next' : 'first'), {
-        method: 'POST', body: liveSound(job), headers: { 'Content-Type': 'application/octet-stream' }
+      var at = live.sent ? 'next' : 'first', sound = liveSound(job), seconds = live.sent / 16000;
+      live.busy = apiFetch(livePath(job, at), {
+        method: 'POST', body: sound, headers: { 'Content-Type': 'application/octet-stream' }
       }).then(function (response) { return response.json(); }).then(function (data) {
         live.busy = null;
         if (typeof data.text !== 'string') { live.over = true; return; }
         if (dictation !== job || !data.text) return;
         live.text = spokenText(job, data.text);
+        live.heard.push([seconds, live.text.length]);
         noteTime(job, 'First live words');
         drawDictation();
         if (live.words) live.words.show(live.text);
@@ -22990,11 +22992,27 @@
       job.length = all.length - cut;
       return all.slice(0, cut);
     }
-    function writeDown(job, piece) {
-      job.writing = job.writing.then(function () { return textOf(job, piece); }).catch(function (error) {
+    /* The live words between two moments of the recording, and "[…]" where they do not reach. */
+    var GAP = '[…]';
+    function liveWordsOf(job, piece) {
+      var text = job.live.text, heard = job.live.heard, last = heard.length ? heard[heard.length - 1][0] : 0;
+      function place(seconds) {
+        var at = 0;
+        heard.forEach(function (step) { if (step[0] <= seconds) at = step[1]; });
+        while (at > 0 && at < text.length && !/\s/.test(text[at])) at++;
+        return at;
+      }
+      var words = text.slice(place(piece.from), piece === job.pieces[job.pieces.length - 1] ? text.length : place(piece.to)).trim();
+      return words && last >= piece.to - 2 ? words : (words + ' ' + GAP).trim();
+    }
+    function writeDown(job, samples) {
+      var rate = job.ctx.sampleRate, before = job.pieces[job.pieces.length - 1], from = before ? before.to : 0;
+      var piece = { from: from, to: from + samples.length / rate, text: '', lost: null };
+      job.pieces.push(piece);
+      job.writing = job.writing.then(function () { return textOf(job, samples); }).catch(function (error) {
         // The program can be busy for a moment, or end once.
-        return new Promise(function (done) { setTimeout(done, 1500); }).then(function () { return textOf(job, piece); }).catch(function () { throw error; });
-      }).then(function (text) { if (text) job.texts.push(text); }, function (error) { job.failed = error; });
+        return new Promise(function (done) { setTimeout(done, 1500); }).then(function () { return textOf(job, samples); }).catch(function () { throw error; });
+      }).then(function (text) { piece.text = text; }, function (error) { piece.lost = error; });
       return job.writing;
     }
     async function textOf(job, piece) {
@@ -23037,21 +23055,26 @@
       job.parts.forEach(function (part) { rest.set(part, offset); offset += part.length; });
       await writeDown(job, rest);
       if (dictation !== job) return;
-      var text = job.texts.join(' '), live = job.live.text;
-      if ((job.failed || !text) && live) {
-        writeSpoken(job, live);
-        toast('The final transcription failed, so Dingo kept the live words. Read them once more.', 'error');
-      } else if (text) {
+      var lost = job.pieces.filter(function (piece) { return piece.lost; }), live = job.live.text;
+      var written = job.pieces.some(function (piece) { return piece.text; });
+      if (!written && !live) toast(lost.length ? lost[0].lost.message : 'No speech detected', 'error');
+      else {
+        // What is written stays. Only a lost piece is filled in.
+        var text = !written && !lost.length ? live : job.pieces.map(function (piece) { return piece.lost ? liveWordsOf(job, piece) : piece.text; })
+          .filter(function (part, i, all) { return part && !(part === GAP && i && all[i - 1].endsWith(GAP)); }).join(' ');
         writeSpoken(job, spokenText(job, text));
-        if (job.failed) toast('A part of what you said could not be written down. Read the text once more.', 'error');
-      } else toast(job.failed ? job.failed.message : 'No speech detected', 'error');
+        if (lost.length || !written) {
+          toast((written ? 'A part of what you said could not be transcribed.' : 'The final transcription failed, so Dingo kept the live words.')
+            + (text.indexOf(GAP) >= 0 ? ' Words are missing at ' + GAP + '.' : written ? ' Dingo kept the live words there, so read them once more.' : ' Read them once more.'), 'error');
+        }
+      }
       cancelDictation();
     }
 
     async function toggleDictation(target) {
       if (dictation) { stopDictation(dictation); return; }
-      var job = { target: target, owner: target.owner(), parts: [], length: 0, texts: [], writing: Promise.resolve(), controller: new AbortController(), clicked: performance.now(), times: {},
-        id: queueMessageId(), live: { waiting: [], from: 0, sent: 0, text: '' } };
+      var job = { target: target, owner: target.owner(), parts: [], length: 0, pieces: [], writing: Promise.resolve(), controller: new AbortController(), clicked: performance.now(), times: {},
+        id: queueMessageId(), live: { waiting: [], from: 0, sent: 0, text: '', heard: [] } };
       dictation = job;
       micState(job, false, 'Cancel, waiting for microphone', 'Waiting…');
       try {
