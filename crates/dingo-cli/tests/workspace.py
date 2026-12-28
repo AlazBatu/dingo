@@ -6019,6 +6019,142 @@ def price_diff(*rows, start=10, path="src/price.rs"):
 PRICE = [" fn price() {", "-    let rate = 1;", "+    let rate = 2;", "+    let tax = `x`;", "     rate * tax", " }"]
 
 
+def meeting_page(browser, active, saved=()):
+    """A page with a recording that the test changes through `active`. Returns the page and what it posted."""
+    posted = []
+    page = browser.new_page(viewport={"width": 1360, "height": 860})
+    page.set_default_timeout(5000)
+    page.route("**/*", respond)
+
+    def answer():
+        return {"available": True, "missing": [], "output_dir": "/tmp/dingo-meetings", "lang": "tr", "bot_id": None,
+                "installed_languages": [{"code": "tr", "label": "Turkish (tr)"}], "active": active or None,
+                "recent_files": [dict(name=name, title=title, path="/tmp/dingo-meetings/" + name, modified=1700000000, size=9)
+                                 for name, title in [*saved, *([(active["file_name"], active["title"])] if active else [])]]}
+
+    def meetings(route):
+        request, path = route.request, urlparse(route.request.url).path
+        if path.endswith("/file"):
+            name = parse_qs(urlparse(request.url).query)["name"][0]
+            return route.fulfill(json=dict(name=name, title=dict(saved)[name], path="/tmp/" + name,
+                                           content=f"# {dict(saved)[name]}\n\n- **[00:04] Others:** An old line.\n"))
+        if request.method == "POST":
+            body, what = request.post_data_json, path.rsplit("/", 1)[1]
+            posted.append((what, body))
+            if what == "rename-speaker":
+                for entry in active["entries"]:
+                    if entry["channel"] == body["from"]:
+                        entry["channel"] = body["to"]
+            if what == "rename":
+                active["title"] = body["title"]
+            if what.startswith("rename"):
+                return route.fulfill(json=dict(name=body["name"], title=body.get("title", ""), path="", content=""))
+        return route.fulfill(json=answer())
+
+    page.route(re.compile(r"/api/meetings"), meetings)
+    page.goto(PRIVATE_LINK)
+    return page, posted
+
+
+def recorded(count=2, **more):
+    return dict(id="m1", title="Sync", lang="tr", file_name="now.md", file_path="/tmp/dingo-meetings/now.md", elapsed_secs=61,
+                silent_secs=0, mic_level=10, sys_level=10, warning=None, partial_mic="", partial_system="",
+                entries=[dict(channel="Others", timestamp=f"00:{n:02}", text=f"Line {n}") for n in range(count)], **more)
+
+
+def test_meeting_while_it_records():
+    """The page follows the recording and leaves alone what somebody types."""
+    problems = []
+    with sync_playwright() as playwright:
+        browser = launch(playwright)
+        active = recorded(60)
+        page, posted = meeting_page(browser, active, [("old.md", "Weekly")])
+        keep_errors(page, problems)
+        get = page.locator
+        get("#tab-meetings").click()
+        note = get(".meetings-bookmark-bar input")
+        rows = get("#meetings-reader .mt-row")
+        expect(rows).to_have_count(60)
+        # It is in the list once.
+        expect(get("#meetings-list .meetings-item")).to_have_count(2)
+
+        def goes_on(line, **change):
+            active["entries"].append(dict(channel="Others", timestamp="01:30", text=line))
+            active.update(elapsed_secs=active["elapsed_secs"] + 7, **change)
+            expect(rows.last).to_contain_text(line)
+            expect(get("#meetings-list")).to_contain_text(f"{active['elapsed_secs'] // 60:02}:{active['elapsed_secs'] % 60:02}")
+
+        # A note keeps its text, the caret and the focus while time, levels and lines go on.
+        note.click()
+        page.keyboard.type("Ask about the budget")
+        note.evaluate("n => n.setSelectionRange(3, 3)")
+        rows.first.evaluate("n => { n.kept = true; }")
+        goes_on("A new line", mic_level=80, partial_mic="I am say")
+        expect(get(".meetings-live-partial")).to_have_text("You: I am say")
+        assert get(".meetings-meter-fill").first.evaluate("n => n.style.width") == "80%"
+        goes_on("Another line", partial_mic="")
+        expect(get(".meetings-live-partial")).to_have_count(0)
+        assert note.evaluate("n => [n.value, n.selectionStart, n === document.activeElement]") == ["Ask about the budget", 3, True]
+        assert rows.first.evaluate("n => n.kept"), "a line that did not change was drawn again"
+
+        # Reading further up stays there; at the end the page follows.
+        reader = get("#meetings-reader")
+        reader.evaluate("n => { n.scrollTop = 200; }")
+        goes_on("While reading")
+        assert reader.evaluate("n => n.scrollTop") == 200
+        reader.evaluate("n => { n.scrollTop = n.scrollHeight; }")
+        goes_on("At the end")
+        page.wait_for_function("n => n.scrollHeight - n.scrollTop - n.clientHeight < 2", arg=reader.element_handle())
+
+        # Lines leave at the front of a long meeting, and an echo leaves in the middle.
+        del active["entries"][:10]
+        del active["entries"][20]
+        goes_on("After the cut")
+        expect(rows).to_have_count(54)
+        assert rows.locator(".mt-text").all_inner_texts()[:2] == ["Line 10", "Line 11"]
+        expect(note).to_have_value("Ask about the budget")
+
+        # A name can be given now, for all lines.
+        rows.first.get_by_role("button", name="Others").click()
+        page.locator("#modal-box input").fill("Ayşe")
+        page.locator("#modal-box .btn-primary").click()
+        expect(rows.last).to_contain_text("Ayşe")
+        expect(rows.first).to_contain_text("Ayşe")
+        assert posted.pop() == ("rename-speaker", {"name": "now.md", "from": "Others", "to": "Ayşe"})
+
+        # So can a title, and the seconds do not take it away.
+        reader.get_by_role("button", name="Sync").click()
+        title = get(".meetings-title-edit")
+        title.fill("Budget")
+        goes_on("While naming it")
+        expect(title).to_have_value("Budget")
+        expect(title).to_be_focused()
+        title.press("Enter")
+        expect(reader.get_by_role("button", name="Budget")).to_be_visible()
+        expect(get("#meetings-list")).to_contain_text("Budget")
+        assert posted.pop() == ("rename", {"name": "now.md", "title": "Budget"})
+
+        # An older meeting is read and renamed meanwhile, and the note is still there afterwards.
+        get("#meetings-list").get_by_role("button", name="Weekly", exact=False).first.click()
+        expect(rows).to_have_count(1)
+        reader.get_by_role("button", name="Weekly").click()
+        title.fill("Weekly, renamed")
+        title.evaluate("n => n.setSelectionRange(2, 2)")
+        active["elapsed_secs"] = 600
+        expect(get("#meetings-list")).to_contain_text("10:00")
+        active["elapsed_secs"] = 660
+        expect(get("#meetings-list")).to_contain_text("11:00")
+        assert title.evaluate("n => [n.value, n.selectionStart, n === document.activeElement]") == ["Weekly, renamed", 2, True]
+        title.press("Escape")
+        get("#meetings-list .meetings-item").first.click()
+        expect(note).to_have_value("Ask about the budget")
+        note.press("Enter")
+        expect(note).to_have_value("")
+        assert posted.pop() == ("bookmark", {"text": "Ask about the budget"})
+        browser.close()
+    assert not problems, problems
+
+
 def test_diff_notes():
     """Notes on lines of the diff: write, change, remove, reload, send, and code that changed meanwhile."""
     was, status, updated, follows = list(diff_review_files), runs[1]["status"], runs[1]["updated_at_ms"], []
