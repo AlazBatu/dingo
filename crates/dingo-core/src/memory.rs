@@ -7,6 +7,7 @@ use std::path::Path;
 
 use crate::adapter::AgentEvent;
 use crate::config::ProjectConfig;
+use crate::private_run::is_private_run;
 use crate::store::{MemoryEntry, MemoryKind, RunRecord, SqliteStore, TodoItem, TodoStatus};
 use crate::workspace::VerificationResult;
 
@@ -158,6 +159,12 @@ pub fn capture_run_handoff(
         return Ok(None);
     };
 
+    if is_private_run(store.data_dir(), &run.project_root) {
+        return match trigger {
+            "manual" => Err("a private session leaves no notes for other sessions".to_owned()),
+            _ => Ok(None),
+        };
+    }
     let cfg = ProjectConfig::load_from_dir(&run.project_root)
         .map_err(|e| e.to_string())?
         .unwrap_or_default();
@@ -279,6 +286,9 @@ pub fn capture_compaction_memory(
     let Some(run) = store.get_run(run_id).map_err(|e| e.to_string())? else {
         return Ok(None);
     };
+    if is_private_run(store.data_dir(), &run.project_root) {
+        return Ok(None);
+    }
     let cfg = ProjectConfig::load_from_dir(&run.project_root)
         .map_err(|e| e.to_string())?
         .unwrap_or_default();
@@ -310,6 +320,9 @@ pub fn capture_merge_memory(
     branch: &str,
     base: &str,
 ) -> Result<Option<MemoryEntry>, String> {
+    if is_private_run(store.data_dir(), &run.project_root) {
+        return Ok(None);
+    }
     let cfg = ProjectConfig::load_from_dir(&run.project_root)
         .map_err(|e| e.to_string())?
         .unwrap_or_default();
