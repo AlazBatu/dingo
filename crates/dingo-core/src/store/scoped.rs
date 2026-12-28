@@ -98,6 +98,7 @@ impl SqliteStore {
         budget: usize,
         replace: Option<i64>,
     ) -> Result<MemoryEntry, StoreError> {
+        self.refuse_to_keep(root, "A note")?;
         let invalid = StoreError::InvalidData;
         crate::memory::validate_memory_write(note.title, note.body).map_err(invalid)?;
         let (title, body) = (&without_secrets(note.title), &without_secrets(note.body));

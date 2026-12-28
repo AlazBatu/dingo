@@ -300,7 +300,7 @@ fn follow_once_retry_with_same_message_id_after_response_loss_is_idempotent() {
         ClientRequest::FollowOnce {
             run_id: "run-idem-1".to_owned(),
             message_id: "msg-1".to_owned(),
-            prompt: "first follow-up".to_owned(),
+            prompt: "first follow-up".into(),
             no_review: true,
         },
     );
@@ -325,7 +325,7 @@ fn follow_once_retry_with_same_message_id_after_response_loss_is_idempotent() {
         ClientRequest::FollowOnce {
             run_id: "run-idem-1".to_owned(),
             message_id: "msg-1".to_owned(),
-            prompt: "first follow-up".to_owned(),
+            prompt: "first follow-up".into(),
             no_review: true,
         },
     );
@@ -380,7 +380,7 @@ fn follow_once_with_distinct_message_id_proceeds_normally() {
         ClientRequest::FollowOnce {
             run_id: "run-idem-2".to_owned(),
             message_id: "msg-alpha".to_owned(),
-            prompt: "turn alpha".to_owned(),
+            prompt: "turn alpha".into(),
             no_review: true,
         },
     );
@@ -393,7 +393,7 @@ fn follow_once_with_distinct_message_id_proceeds_normally() {
         ClientRequest::FollowOnce {
             run_id: "run-idem-2".to_owned(),
             message_id: "msg-beta".to_owned(),
-            prompt: "turn beta".to_owned(),
+            prompt: "turn beta".into(),
             no_review: true,
         },
     );
@@ -428,7 +428,7 @@ fn rejected_follow_once_releases_receipt_for_same_message_id_retry() {
         ClientRequest::FollowOnce {
             run_id: "run-idem-3".to_owned(),
             message_id: "msg-retry".to_owned(),
-            prompt: "retryable turn".to_owned(),
+            prompt: "retryable turn".into(),
             no_review: true,
         },
     );
@@ -455,7 +455,7 @@ fn rejected_follow_once_releases_receipt_for_same_message_id_retry() {
         ClientRequest::FollowOnce {
             run_id: "run-idem-3".to_owned(),
             message_id: "msg-retry".to_owned(),
-            prompt: "retryable turn".to_owned(),
+            prompt: "retryable turn".into(),
             no_review: true,
         },
     );
@@ -477,7 +477,7 @@ fn rejected_follow_once_releases_receipt_for_same_message_id_retry() {
         ClientRequest::FollowOnce {
             run_id: "run-idem-3".to_owned(),
             message_id: "msg-retry".to_owned(),
-            prompt: "retryable turn".to_owned(),
+            prompt: "retryable turn".into(),
             no_review: true,
         },
     );

@@ -425,7 +425,7 @@ fn run_turn(
         data_dir: project.data.clone(),
         parent_run_id: None,
         role_name: role.to_owned(),
-        prompt: "work".to_owned(),
+        prompt: "work".into(),
         provider: ProviderId::OPENCODE,
         watchdog: None,
         merge_policy,
