@@ -3613,6 +3613,7 @@ fn spawn_workflow_run(
         project_root
     };
 
+    crate::private_run::check_side_job(data_dir, &project_root, "A workflow")?;
     let config =
         ProjectConfig::load_for_new_run(&project_root, data_dir).map_err(|e| e.to_string())?;
     let resolved_name = workflow_name
@@ -3824,6 +3825,7 @@ fn spawn_retry_workflow_step(
             }
         }
     }
+    crate::private_run::check_side_job(data_dir, &ctx.project_root, "A workflow")?;
     let mut spec = load_workflow(&ctx.project_root, &ctx.workflow_name)
         .ok_or_else(|| format!("workflow '{}' was not found", ctx.workflow_name))?;
     let models = SqliteStore::open(&data_dir.join("state.db"))
@@ -4022,6 +4024,7 @@ fn spawn_goal_run(
         project_root
     };
 
+    crate::private_run::check_side_job(data_dir, &project_root, "A goal")?;
     let config =
         ProjectConfig::load_for_new_run(&project_root, data_dir).map_err(|e| e.to_string())?;
     let cleaned_verify = verify_command
@@ -5775,10 +5778,13 @@ fn notify_root_run_finished(data_dir: &Path, run: &RunRecord) {
     if goes_on {
         return;
     }
+    // A notification can go through Telegram, Slack or Discord.
+    let is_private = crate::private_run::is_private_run(Some(data_dir), &run.project_root);
     let summary = run
         .error
         .clone()
         .or_else(|| run.summary.clone())
+        .filter(|_| !is_private)
         .unwrap_or_default();
     maybe_dispatch_notification(
         data_dir,
@@ -5935,7 +5941,11 @@ fn make_approval_handler(
             crate::notify::NotificationEvent::ApprovalRequested {
                 request_id: req_id.clone(),
                 title: format!("Approval needed: {}", req.tool_name),
-                detail: req.summary,
+                // See `notify_root_run_finished`.
+                detail: match crate::private_run::is_private() {
+                    true => String::new(),
+                    false => req.summary,
+                },
             },
         );
 

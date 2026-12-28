@@ -38,6 +38,7 @@ use crate::permissions::{
     preview_tool_input, ApprovalCallback, ApprovalRequest, ControlPaths, PermissionDecision,
     PermissionMode, PermissionPolicy,
 };
+use crate::private_run::is_private_run;
 use crate::process::{
     run_command_capture, shell_command, shell_program_and_args, RunCommandOptions,
 };
@@ -2732,6 +2733,7 @@ fn tool_read_subagent(input: &Value) -> Result<String, String> {
         let run = store
             .find_run_by_prefix(run_id)
             .map_err(|e| e.to_string())?
+            .filter(|run| !is_private_run(Some(&data_dir), &run.project_root))
             .ok_or_else(|| format!("subagent run '{run_id}' not found"))?;
         if let Some(parent_ctx) = ctx.as_ref() {
             if run.parent_run_id.as_deref() == Some(parent_ctx.run_id.as_str())
@@ -3093,6 +3095,7 @@ fn tool_list_runs(input: &Value) -> Result<String, String> {
         .map_err(|e| e.to_string())?;
     let runs: Vec<Value> = fetched
         .into_iter()
+        .filter(|r| !is_private_run(Some(&data_dir), &r.project_root))
         .filter(|r| {
             if !include_subagents
                 && (r.parent_run_id.is_some() || r.trigger.as_deref() == Some("subagent"))
@@ -3169,6 +3172,7 @@ fn tool_read_run_logs(input: &Value) -> Result<String, String> {
     let run = store
         .find_run_by_prefix(run_id)
         .map_err(|e| e.to_string())?
+        .filter(|run| !is_private_run(Some(&data_dir), &run.project_root))
         .ok_or_else(|| format!("run '{run_id}' not found"))?;
     let mut all_events = store.list_events(&run.id).map_err(|e| e.to_string())?;
     // The caller is a model. Another model's reasoning is for people only.
@@ -3262,6 +3266,7 @@ fn tool_wait_subagent(input: &Value) -> Result<String, String> {
         let run = store
             .find_run_by_prefix(run_id)
             .map_err(|e| e.to_string())?
+            .filter(|run| !is_private_run(Some(&data_dir), &run.project_root))
             .ok_or_else(|| format!("subagent run '{run_id}' not found"))?;
 
         if crate::parent_notify::is_child_completion_status(run.status) {
@@ -4495,7 +4500,10 @@ fn tool_session_search(working_dir: &Path, input: &Value) -> Result<String, Stri
         .and_then(Value::as_bool)
         .unwrap_or(true);
 
-    let runs = store.search_runs(query, limit).map_err(|e| e.to_string())?;
+    // More than asked for, since some can be private.
+    let found = store.search_runs(query, 200).map_err(|e| e.to_string())?;
+    let is_open = |run: &RunRecord| !is_private_run(store.data_dir(), &run.project_root);
+    let runs: Vec<_> = found.into_iter().filter(is_open).take(limit).collect();
     let terms: Vec<String> = query
         .split_whitespace()
         .map(|t| t.to_ascii_lowercase())
