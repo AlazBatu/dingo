@@ -500,6 +500,9 @@ pub enum ServerMessage {
     Deleted {
         run_id: String,
         name: String,
+        /// What stays of a private session.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stays: Option<String>,
     },
     ApprovalRequested {
         request: ApprovalRequest,
@@ -5753,6 +5756,9 @@ fn execute_delete(
         force,
     )?;
 
+    // First, since a session without its copy can still be deleted, and a copy without its session
+    // would stay for good.
+    let stays = crate::private_chat::delete_copy_of(&store, data_dir, &run)?;
     let name = run.display_name();
     let left = store
         .delete_run_rows(&run.id)
@@ -5772,6 +5778,7 @@ fn execute_delete(
         b.broadcast(&ServerMessage::Deleted {
             run_id: run.id,
             name,
+            stays: stays.map(str::to_owned),
         });
     }
     let snapshot = build_snapshot(data_dir, 200, broker);
@@ -6551,6 +6558,7 @@ mod tests {
             ServerMessage::Deleted {
                 run_id: "r1".to_owned(),
                 name: "Atlas".to_owned(),
+                stays: None,
             },
             ServerMessage::ApprovalRequested {
                 request: ApprovalRequest {
