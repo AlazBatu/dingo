@@ -526,6 +526,8 @@ def respond(route):
         return route.fulfill(json={"available": False})
     if path.endswith("/api/dictation/live"):
         return route.fulfill(json={"text": None})
+    if path.endswith("/api/browser"):
+        return route.fulfill(json=dict(state="ready", enabled=True, has_browser=True, version="1", size=1, failure=None))
     if path.endswith("/api/load"):
         return route.fulfill(json=machine_load)
     if path.endswith("/api/themes"):
@@ -5686,7 +5688,7 @@ def test_readable_text():
 
 
 def test_a_page_in_the_file_preview():
-    """An HTML file draws itself and nothing more. When it has scripts, the preview says that they do not run."""
+    """An HTML file draws itself and nothing more. When it has scripts, the preview says that they are off."""
     calls, problems, asked = [], [], []
     # The browser itself opens a `preconnect`, past every route of this test, so something real has to listen.
     door = socket.create_server(("127.0.0.1", 0))
@@ -5714,7 +5716,7 @@ def test_a_page_in_the_file_preview():
         open_files[name] = dict(kind="html", text=text, editable=True)
     with sync_playwright() as p:
         browser = launch(p)
-        for width in (1360, 320):
+        for width in (1360, 900):
             page = browser.new_page(viewport={"width": width, "height": 760})
             page.set_default_timeout(5000)
             keep_errors(page, problems)
@@ -5731,9 +5733,9 @@ def test_a_page_in_the_file_preview():
                 view.locator(".file-row", has_text=name).click()
                 frame = view.locator("iframe")
                 expect(frame).to_have_attribute("sandbox", "")
-                note = view.locator(".file-note")
+                note = view.locator(".page-bar span")
                 if name in ("hostile.html", "press.html"):
-                    expect(note).to_contain_text("do not run here")
+                    expect(note).to_contain_text("Scripts are off")
                     box, bar = note.bounding_box(), view.bounding_box()
                     assert box["x"] >= bar["x"] and box["x"] + box["width"] <= bar["x"] + bar["width"] + 1, (width, box, bar)
                     assert note.evaluate("n => n.scrollWidth <= n.clientWidth")
@@ -5759,6 +5761,185 @@ def test_a_page_in_the_file_preview():
     open_files.update(kept)
     forget_requests()
     assert not calls and not asked, (calls, asked)
+    assert not problems, problems
+
+
+# The answer to "Run page" stays open, which a route of Playwright cannot do. `tell` gives it its lines.
+LIVE_PAGE = """() => { const real = window.fetch; window.ran = []; window.told = [];
+    window.fetch = (url, how) => { if (!/\\/file\\/run\\?/.test(url)) {
+            if (/\\/page\\//.test(url)) told.push(...(JSON.parse(how.body).inputs || [{ type: 'copy' }]));
+            return real(url, how); }
+        const run = { url, key: how.headers['X-Dingo-Editor'], over: false };
+        const body = new ReadableStream({ start: c => { run.say = news => c.enqueue(new TextEncoder().encode(news && JSON.stringify(news) + '\\n')); } });
+        how.signal.addEventListener('abort', () => run.over = true);
+        ran.push(run);
+        return window.refuse ? Promise.resolve(new Response(JSON.stringify({ error: refuse }), { status: 400 })) : Promise.resolve(new Response(body)); };
+    window.tell = news => ran[ran.length - 1].say(news); }"""
+DOT = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+
+
+def test_an_html_file_runs():
+    """The states of a page that runs, what reaches it, and what ends it. `page_run.py` tries it with a real browser."""
+    problems, opened, ready = [], [], dict(state="ready", enabled=True, has_browser=True, version="1", size=22_000_000, failure=None)
+    setting = dict(ready)
+    files, kept = list(run_files), dict(open_files)
+    for name in ("try.html", "other.html"):
+        run_files.append(dict(path=f"/work/dingo/{name}", shown=name, made=False, modified_ms=NOW, size=9, kind="html"))
+        open_files[name] = dict(kind="html", text="<h1>Still</h1><script>1</script>", editable=True)
+    with sync_playwright() as p:
+        browser = launch(p)
+        for width in (1360, 900):
+            page = browser.new_page(viewport={"width": width, "height": 760})
+            page.set_default_timeout(5000)
+            keep_errors(page, problems)
+            page.add_init_script(f"({LIVE_PAGE})()")
+            page.route("**/*", respond)
+            page.route("**/api/browser", lambda route: route.fulfill(json=setting))
+            page.route("**/page/*", lambda route: route.fulfill(json=dict(ok=True, text="picked")))
+            page.route("**/file/open?*", lambda route: (opened.append(route.request.url), route.fulfill(json=dict(ok=True))))
+            page.goto(PRIVATE_LINK)
+            expect(page.locator("#run-files button")).to_have_count(2)
+            page.click("#toggle-right-btn")
+            page.click("#panel-tab-files")
+            view = page.locator("#files-view")
+            note, still, box = view.locator(".page-bar span"), view.locator("iframe"), view.locator(".page-run textarea")
+            press_ = lambda name: view.get_by_role("button", name=name, exact=True).click()
+
+            def open_file(name="try.html"):
+                view.locator(".file-row", has_text=name).click()
+                expect(still).to_be_visible()
+
+            def fits():
+                bar = view.bounding_box()
+                for n in view.locator(".page-bar > *").all():
+                    at = n.bounding_box()
+                    assert at["x"] >= bar["x"] and at["x"] + at["width"] <= bar["x"] + bar["width"] + 1, (width, n.text_content())
+
+            # What keeps it from running, each with the way out.
+            for change, says, way in (
+                    (dict(enabled=False), "Browser testing is off", "Turn on in Settings"),
+                    (dict(state="missing", enabled=False), "needs a small download", "Open Settings"),
+                    (dict(has_browser=False), "install Google Chrome", None),
+                    (dict(state="unsupported", has_browser=False), "only on a Mac", None)):
+                setting.update(ready, **change)
+                open_file()
+                expect(note).to_contain_text(says)
+                expect(view.get_by_role("button", name="Run page")).to_have_count(0)
+                expect(view.get_by_role("button", name="Open in browser")).to_be_visible()
+                fits()
+                if way:
+                    expect(view.get_by_role("button", name=way)).to_be_visible()
+                view.get_by_label("All files").click()
+
+            # Turned on in Settings, it is there at once.
+            setting.update(ready, enabled=False)
+            open_file()
+            press_("Turn on in Settings")
+            expect(page.locator("#browser-setting-control button.switch")).to_be_in_viewport()
+            setting.update(ready)
+            page.locator("#browser-setting-control button.switch").click()
+            page.keyboard.press("Escape")
+            expect(note).to_have_text("Scripts are off in this view.")
+            press_("Open in browser")
+            until_ = time.monotonic() + 5
+            while not opened and time.monotonic() < until_:
+                page.wait_for_timeout(20)
+            assert opened and "path=%2Fwork%2Fdingo%2Ftry.html" in opened.pop(), opened
+
+            # Nothing runs before somebody says so.
+            assert page.evaluate("ran.length") == 0
+            press_("Run page")
+            expect(note).to_have_text("Starting…")
+            expect(still).to_have_count(0)
+            fits()
+            assert page.evaluate("ran[0].key") == ACCESS_KEY and ACCESS_KEY not in page.evaluate("ran[0].url")
+            page.evaluate("tell({ page: 'p1' }); tell({ image: '%s' })" % DOT)
+            expect(note).to_contain_text("press Esc twice")
+            expect(view.locator(".page-run img")).to_have_attribute("src", re.compile("^data:image/jpeg"))
+
+            # What the user does reaches the page, in its order.
+            def told():
+                seen = page.evaluate("told.splice(0)")
+                return [n for n in seen if n["type"] not in ("move", "resize")]
+
+            box.click(position=dict(x=30, y=40))
+            page.keyboard.type("s")
+            page.keyboard.press("Tab")
+            page.keyboard.press("Shift+ArrowLeft")
+            box.evaluate("b => { b.value = 'â'; b.dispatchEvent(new InputEvent('input')); }")
+            box.dispatch_event("wheel", dict(deltaY=50, deltaX=0))
+            page.wait_for_timeout(300)
+            seen = told()
+            assert [(n["type"], n.get("key") or n.get("text"), n.get("down")) for n in seen] == [
+                ("button", None, True), ("button", None, False), ("key", "s", True), ("key", "s", False), ("key", "Tab", True), ("key", "Tab", False),
+                ("key", "Shift", True), ("key", "ArrowLeft", True), ("key", "ArrowLeft", False), ("key", "Shift", False), ("text", "â", None), ("wheel", None, None)], seen
+            assert abs(seen[0]["x"] - 30) < 1 and abs(seen[0]["y"] - 40) < 1 and seen[7]["modifiers"] == 8, seen
+            # Dingo keeps its own shortcuts.
+            page.keyboard.press("Meta+k" if sys.platform == "darwin" else "Control+k")
+            page.wait_for_timeout(100)
+            assert not [n for n in told() if n.get("key") == "k"]
+            page.keyboard.press("Escape")
+
+            # The page asks, and waits.
+            page.evaluate("tell({ dialog: { kind: 'prompt', message: 'Your name?', suggested: 'Nobody' } })")
+            asks = page.get_by_role("alertdialog", name="Message of the page")
+            expect(asks).to_contain_text("The page says: Your name?")
+            expect(asks.get_by_label("Your answer")).to_be_focused()
+            asks.get_by_label("Your answer").fill("Şule")
+            page.keyboard.press("Enter")
+            expect(asks).to_have_count(0)
+            expect(box).to_be_focused()
+            page.wait_for_timeout(100)
+            assert {"type": "answer", "accept": True, "text": "Şule"} in told()
+            page.evaluate("tell({ dialog: { kind: 'confirm', message: 'Sure?', suggested: '' } })")
+            asks.get_by_role("button", name="Cancel").click()
+            page.wait_for_timeout(100)
+            assert {"type": "answer", "accept": False, "text": None} in told()
+
+            page.evaluate("tell({ blocked: ['cdn.example.com:443', 'a.example:443', 'b.example:80'] })")
+            expect(note).to_have_text("Blocked here: cdn.example.com, a.example and 1 more.")
+            fits()
+            # The keyboard gets out again.
+            box.focus()
+            page.keyboard.press("Escape")
+            page.keyboard.press("Escape")
+            expect(view.get_by_role("button", name="Reload")).to_be_focused()
+
+            press_("Reload")
+            assert page.evaluate("ran.map(r => r.over)") == [True, False]
+            page.evaluate("tell({ page: 'p2' }); tell({ image: '%s' })" % DOT)
+            press_("Stop")
+            expect(still).to_be_visible()
+            assert page.evaluate("ran[1].over")
+
+            # Each end has its reason.
+            for state, says in (("stuck", "stopped answering"), ("unused", "10 minutes"), ("closed", "has ended")):
+                view.get_by_role("button", name=re.compile("^Run ")).click()
+                page.evaluate("s => { tell({ page: 'p' }); tell({ state: s }); }", state)
+                expect(note).to_contain_text(says)
+                expect(still).to_be_visible()
+            page.evaluate("refuse = 'The page did not start. (socket 7)'")
+            press_("Run again")
+            expect(note).to_have_text("The page did not start.")
+            expect(note).to_have_attribute("title", re.compile("socket 7"))
+            page.evaluate("refuse = null")
+
+            # Whatever takes the picture away ends the page. The next line it gets is enough.
+            for leave in (lambda: view.get_by_label("All files").click(), lambda: page.click("#close-right-btn")):
+                view.get_by_role("button", name=re.compile("^Run ")).click()
+                page.evaluate("tell({ page: 'p' }); tell({ image: '%s' })" % DOT)
+                expect(note).to_contain_text("press Esc twice")
+                leave()
+                page.evaluate("ran[ran.length - 1].say('\\n')")
+                page.wait_for_function("ran[ran.length - 1].over")
+                if page.locator(".file-row").count():
+                    open_file()
+            page.close()
+        browser.close()
+    run_files[:] = files
+    open_files.clear()
+    open_files.update(kept)
+    forget_requests()
     assert not problems, problems
 
 

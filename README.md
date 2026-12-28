@@ -188,7 +188,7 @@ cd desktop; npx --yes @tauri-apps/cli@2 build    # avoids compiling tauri-cli fr
 | **Notifications** | Dingo tells you when a session finishes or needs an answer while you look at another app (macOS and Linux). |
 | **Review** | Approve or reject each change. Rejected changes hold the merge back, and one button puts them in the message box for the agent. |
 | **Files** | Preview of Word, Excel, CSV, PDF, Markdown, notebooks and images next to the chat, with notes on a cell or a paragraph that go back to the agent. |
-| **Browser testing (macOS)** | Agents open the page they build in Chrome, Chromium or Edge with an empty profile, click through it and take pictures. Off until you turn it on in Settings. It reaches only the project's own page and the local ports you allow. |
+| **Browser testing (macOS)** | Agents open the page they build in Chrome, Chromium or Edge with an empty profile, click through it and take pictures. Off until you turn it on in Settings. It reaches only the project's own page and the local ports you allow. You can run an HTML file in it yourself, from the file preview; that page has no internet. |
 | **Themes** | Light and dark, built-in palettes, and the color themes of your VS Code. |
 | **Composer Power Tools** | `@` autocomplete for project files and saved meeting notes, `/model`, `/caffeinate` (macOS keep-awake), `/rewind`, `/fork`, `/compact`, `/goal`, and `⌘K` instant search. |
 | **Multiple Frontends** | Native **Tauri Desktop app**, embedded **Web UI**, native **`ratatui` TUI** with sessions, approvals, questions and diffs, and scriptable **CLI** (`--json`) all backed by the same local daemon. |
