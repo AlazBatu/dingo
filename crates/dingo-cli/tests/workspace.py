@@ -8339,6 +8339,111 @@ def test_private_start_switch_on_failure_stays_private():
     assert not problems, problems
 
 
+def test_private_draft_never_reaches_an_ordinary_session():
+    """No command, button, second message or history entry takes private words to the real folder."""
+    saved, problems = [dict(r) for r in runs], []
+    posts, held, count = [], [], [0]
+
+    def handler(route):
+        path = route.request.url.split("?")[0]
+        if route.request.method != "POST":
+            return respond(route)
+        body = route.request.post_data_json
+        if path.endswith("/api/private/prepare"):
+            count[0] += 1
+            return route.fulfill(json=dict(
+                session=f"p{count[0]}", work="/private/work", ready=True, unconfirmed_tables=[], open_columns=[],
+                columns=dict(columns=[]), names=dict(open=[]), report=dict(written=1)))
+        if path.endswith("/api/private/delete"):
+            return route.fulfill(json=dict(ok=True, session=body["session"]))
+        if path.endswith(("/api/runs", "/api/workflows/run", "/api/goal")):
+            posts.append((path.rsplit("/api/", 1)[1], body))
+            return held.append(route)
+        return respond(route)
+
+    with sync_playwright() as p:
+        browser = launch(p)
+        page = browser.new_page(viewport={"width": 1360, "height": 860}, reduced_motion="reduce")
+        page.set_default_timeout(6000)
+        keep_errors(page, problems)
+        page.route("**/*", handler)
+        page.goto(PRIVATE_LINK)
+        expect(page.locator("#run-files button")).to_have_count(2)
+        box, toggle = page.locator("#main-input"), page.locator("#private-toggle")
+        opened = re.compile(r"\bopen\b")
+
+        def prepare():
+            toggle.click()
+            page.get_by_role("button", name="Use this copy").click()
+            expect(toggle).to_have_attribute("aria-pressed", "true")
+
+        def send(text):
+            before = len(held)
+            box.fill(text)
+            box.press("Enter")
+            for _ in range(40):
+                if len(held) > before:
+                    return
+                page.wait_for_timeout(50)
+            raise AssertionError("nothing was sent")
+
+        page.click("#new-session-btn")
+        prepare()
+        # The commands and the button that start work in the real folder are refused, and the words stay.
+        for command in ("/new", "/spawn", "/goal", "/workflow"):
+            box.fill(f"{command} Secret one")
+            box.press("Escape")
+            box.press("Enter")
+            expect(page.locator(".toast", has_text="Turn off Private session first").last).to_be_visible()
+            expect(page.locator("#modal-backdrop")).not_to_have_class(opened)
+            expect(box).to_have_value(f"{command} Secret one")
+        box.fill("Secret one")
+        page.evaluate("document.getElementById('run-workflow-btn').click()")
+        expect(page.locator("#modal-backdrop")).not_to_have_class(opened)
+        assert posts == [], posts
+
+        # A new session starts without the words.
+        page.click("#new-session-btn")
+        expect(toggle).to_have_attribute("aria-pressed", "false")
+        expect(box).to_have_value("")
+
+        # Words of a failed private start do not come back in an ordinary draft.
+        prepare()
+        send("Secret two")
+        held[-1].fulfill(status=500, json=dict(error="the provider did not answer", not_sent=True))
+        expect(box).to_have_value("Secret two")
+        page.click("#new-session-btn")
+        expect(box).to_have_value("")
+        for _ in range(3):
+            box.press("ArrowUp")
+            assert "Secret" not in box.input_value(), box.input_value()
+        box.fill("")
+
+        # During the start nothing else takes the composer, and a second text goes to the new session.
+        prepare()
+        send("Secret three")
+        box.fill("Secret four")
+        page.click("#new-session-btn")
+        page.evaluate("document.querySelector(\"#bot-list .bot-row[data-bot-id='hunter']\").click()")
+        expect(page.locator(".toast", has_text="The private session is starting").last).to_be_visible()
+        box.press("Enter")
+        expect(box).to_have_value("Secret four")
+        assert len(posts) == 2, posts
+        runs.insert(0, dict(saved[0], id="fresh", name="Private work", project_root="/private/work", status="running",
+                            private=True, private_folder="dingo", prompt="Secret three"))
+        held[-1].fulfill(json=dict(ok=True, run_id="fresh", left=0))
+        expect(page.locator("#run-header .micro-chip")).to_have_text("Private")
+        expect(box).to_have_value("Secret four")
+        page.click("#new-session-btn")
+        expect(toggle).to_have_attribute("aria-pressed", "false")
+        expect(box).to_have_value("")
+        assert [body.get("private_session") for _, body in posts] == ["p2", "p3"], posts
+        browser.close()
+    runs[:] = saved
+    forget_requests()
+    assert not problems, problems
+
+
 def test_private_answer_cancel_and_bot_deletes_copy():
     """Closing or leaving for bot chat while an answer is saved deletes the prepared copy after the answer finishes."""
     saved, problems = [dict(r) for r in runs], []
