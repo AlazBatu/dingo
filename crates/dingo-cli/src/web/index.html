@@ -23781,7 +23781,7 @@
     function openRenameSpeakerModal(doc, rawSpeaker) {
       openModal('Rename speaker', function (box) {
         box.appendChild(el('p', 'settings-section-sub',
-          'Replaces every "' + displaySpeakerLabel(rawSpeaker) + '" line in this meeting.'));
+          'Gives the new name to every line of "' + displaySpeakerLabel(rawSpeaker) + '" in this meeting.'));
         var inp = el('input', 'search-input');
         inp.type = 'text';
         inp.value = displaySpeakerLabel(rawSpeaker);
@@ -23797,9 +23797,9 @@
           if (!next) return;
           saveBtn.disabled = true;
           meetingsPost('rename-speaker', { name: doc.name, from: rawSpeaker, to: next }).then(function (updated) {
-            meetingState.doc = updated;
+            if (meetingState.selectedFile) meetingState.doc = updated;
             closeModal();
-            renderMeetingsView();
+            loadMeetings(true);
             toast('Renamed to ' + next);
           }).catch(function (e) {
             toast(e.message || 'Could not rename speaker', 'error');
@@ -23885,7 +23885,8 @@
       }
 
       var q = (meetingState.query || '').trim();
-      var recent = data.recent_files || [];
+      // The one that is being recorded stands above.
+      var recent = (data.recent_files || []).filter(function (f) { return !active || f.name !== active.file_name; });
       if (!recent.length && !active) {
         listEl.appendChild(el('p', 'settings-row-desc', q ? 'No matching meetings.' : 'No saved meetings yet.'));
       } else {
@@ -23902,41 +23903,38 @@
           item.addEventListener('click', function () { openMeetingFile(f.name); });
           wrap.appendChild(item);
 
-          var isRecordingThis = active && active.file_name === f.name;
-          if (!isRecordingThis) {
-            var del = iconButton('meetings-item-del', 'close');
-            del.type = 'button';
-            del.title = 'Delete meeting';
-            del.setAttribute('aria-label', 'Delete ' + (f.title || f.name));
-            del.addEventListener('click', function (e) {
-              e.stopPropagation();
-              openDangerConfirm({
-                title: 'Delete meeting',
-                intro: 'This removes the transcript file from your disk. It cannot be undone.',
-                rows: [['Meeting', f.title || f.name], ['File', f.name]],
-                confirmLabel: 'Delete meeting',
-                returnFocus: del,
-                onConfirm: function (token) {
-                  meetingsPost('delete', { name: f.name }).then(function (updated) {
-                    closeModal(token);
-                    toast('Meeting deleted');
-                    meetingState.data = updated;
-                    state.meetingFilesLoaded = false;
-                    if (meetingState.selectedFile === f.name) {
-                      meetingState.selectedFile = null;
-                      meetingState.doc = null;
-                      if (updated.recent_files && updated.recent_files.length) {
-                        openMeetingFile(updated.recent_files[0].name);
-                        return;
-                      }
+          var del = iconButton('meetings-item-del', 'close');
+          del.type = 'button';
+          del.title = 'Delete meeting';
+          del.setAttribute('aria-label', 'Delete ' + (f.title || f.name));
+          del.addEventListener('click', function (e) {
+            e.stopPropagation();
+            openDangerConfirm({
+              title: 'Delete meeting',
+              intro: 'This removes the transcript file from your disk. It cannot be undone.',
+              rows: [['Meeting', f.title || f.name], ['File', f.name]],
+              confirmLabel: 'Delete meeting',
+              returnFocus: del,
+              onConfirm: function (token) {
+                meetingsPost('delete', { name: f.name }).then(function (updated) {
+                  closeModal(token);
+                  toast('Meeting deleted');
+                  meetingState.data = updated;
+                  state.meetingFilesLoaded = false;
+                  if (meetingState.selectedFile === f.name) {
+                    meetingState.selectedFile = null;
+                    meetingState.doc = null;
+                    if (updated.recent_files && updated.recent_files.length) {
+                      openMeetingFile(updated.recent_files[0].name);
+                      return;
                     }
-                    renderMeetingsView();
-                  }).catch(function (err) { toast(err.message || 'Could not delete meeting', 'error'); });
-                }
-              });
+                  }
+                  renderMeetingsView();
+                }).catch(function (err) { toast(err.message || 'Could not delete meeting', 'error'); });
+              }
             });
-            wrap.appendChild(del);
-          }
+          });
+          wrap.appendChild(del);
           listEl.appendChild(wrap);
         });
       }
@@ -24026,7 +24024,7 @@
         } else {
           var liveList = el('div', 'mt-list');
           entries.forEach(function (entry) {
-            liveList.appendChild(buildTranscriptRow(entry.timestamp, entry.channel, entry.text, null));
+            liveList.appendChild(buildTranscriptRow(entry.timestamp, entry.channel, entry.text, { name: active.file_name }));
           });
           inner.appendChild(liveList);
         }
