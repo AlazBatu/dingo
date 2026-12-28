@@ -6201,6 +6201,66 @@ def test_meeting_problem_is_seen_everywhere():
     assert not problems, problems
 
 
+def test_the_agent_gets_the_whole_meeting():
+    """A long meeting goes out word for word. One that is too long says on the page that it goes in parts."""
+    problems, sent = [], []
+    lines = [f"- **[{n // 60:02}:{n % 60:02}] Ayşe:** Satır {n}, bütçe ve ölçüm üzerine uzunca bir cümle daha." for n in range(2600)]
+    content, parts = "# Uzun\n\n" + "\n".join(lines), [0]
+    assert 200_000 < len(content.encode()) < 240_000
+
+    def meeting(route):
+        query = parse_qs(urlparse(route.request.url).query)
+        asked.append((query.get("for"), query.get("used")))
+        text = "Read every file before you answer." if parts[0] and query.get("for") else content
+        route.fulfill(json=dict(name="meeting-1_sync.md", title="Uzun", path="/tmp/dingo-meetings/meeting-1_sync.md", content=text, parts=parts[0]))
+
+    def start(route):
+        if route.request.method != "POST":
+            return route.fallback()
+        sent.append(route.request.post_data_json["prompt"])
+        route.fulfill(status=201, json=dict(ok=True, run_id="vega"))
+
+    with sync_playwright() as playwright:
+        browser = launch(playwright)
+        page = browser.new_page(viewport={"width": 1360, "height": 860})
+        page.set_default_timeout(8000)
+        keep_errors(page, problems)
+        asked = []
+        page.route("**/*", respond)
+        page.route("**/api/meetings/file*", meeting)
+        page.route("**/api/runs", start)
+        page.goto(PRIVATE_LINK)
+        get = page.locator
+        get("#tab-meetings").click()
+        get("#meeting-summarize-btn").click()
+        expect(get("#composer-quotes")).to_contain_text("Meeting: Uzun")
+        began = time.monotonic()
+        page.click("#main-send-btn")
+        for _ in range(100):
+            if sent:
+                break
+            page.wait_for_timeout(50)
+        assert time.monotonic() - began < 4, "the page stood still"
+        missing = [line for line in lines if line not in sent[0]]
+        assert not missing, f"{len(missing)} of {len(lines)} lines are missing, the first is {missing[0]}"
+        assert asked[-1] == (["draft"], ["0"]), asked
+
+        # Into an open chat, beside what is there. The person reads that it goes in parts.
+        page.reload()
+        get('.run-row[data-run-id="vega"]').click()
+        parts[0] = 7
+        for count in (1, 2):
+            page.click("#composer-add-btn")
+            page.click("#attach-meeting-btn")
+            get(".pop .opt", has_text="Weekly Sync").click()
+            expect(get("#composer-quotes .composer-quote")).to_have_count(count)
+        expect(get(".toast").last).to_contain_text("too long for one message, so the agent reads it in 7 parts")
+        expect(get("#composer-quotes")).to_contain_text("in 7 parts")
+        assert asked[-2:] == [(["vega"], ["0"]), (["vega"], ["34"])], asked
+        browser.close()
+    assert not problems, problems
+
+
 def test_diff_notes():
     """Notes on lines of the diff: write, change, remove, reload, send, and code that changed meanwhile."""
     was, status, updated, follows = list(diff_review_files), runs[1]["status"], runs[1]["updated_at_ms"], []

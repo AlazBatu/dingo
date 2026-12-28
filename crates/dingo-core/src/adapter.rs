@@ -422,7 +422,19 @@ fn claude_disallowed_tools_arg(delegate_only: bool) -> Option<(&'static str, &'s
     delegate_only.then_some(("--disallowedTools", CLAUDE_DELEGATE_DISALLOWED_TOOLS))
 }
 
-/// The folders of pictures that this run may get in a message: its own, the one of a message sent
+/// The file `path` when it came with a message to this run, see [`attachment_folders`].
+pub(crate) fn own_attachment(ctx: &crate::tools::ToolRunContext, path: &str) -> Option<PathBuf> {
+    let all = std::fs::canonicalize(ctx.data_dir.join("attachments")).ok()?;
+    let file = std::fs::canonicalize(path).ok()?;
+    // Most files are not there, and then nothing has to be looked up.
+    file.starts_with(all).then_some(())?;
+    let mut folders = attachment_folders(ctx).into_iter();
+    folders
+        .any(|dir| std::fs::canonicalize(dir).is_ok_and(|dir| file.starts_with(dir)))
+        .then_some(file)
+}
+
+/// The folders of pictures and long texts that this run may get in a message: its own, the one of a message sent
 /// before the session existed, and those of the sessions it was started from.
 pub(crate) fn attachment_folders(ctx: &crate::tools::ToolRunContext) -> Vec<PathBuf> {
     let attachments = ctx.data_dir.join("attachments");

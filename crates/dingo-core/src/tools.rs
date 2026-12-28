@@ -1157,10 +1157,13 @@ fn tool_read(working_dir: &Path, input: &Value) -> Result<String, String> {
         .and_then(|v| usize::try_from(v).ok())
         .map(|v| v.max(1));
 
-    let log =
-        current_run_context().and_then(|ctx| crate::adapter::kept::own_log(&ctx.run_id, path));
-    let resolved = match log {
-        Some(log) => log,
+    // Dingo keeps two kinds of files for the agent outside its project.
+    let handed_over = current_run_context().and_then(|ctx| {
+        crate::adapter::kept::own_log(&ctx.run_id, path)
+            .or_else(|| crate::adapter::own_attachment(&ctx, path))
+    });
+    let resolved = match handed_over {
+        Some(file) => file,
         None => resolve_path(working_dir, path)?,
     };
     let policy = active_permission_policy();
@@ -7554,6 +7557,37 @@ post_edit = ["touch post-edit-ran; echo HOOK_RAN:{file}"]
             res.output
         );
         assert!(!file.exists());
+    }
+
+    #[test]
+    fn an_agent_reads_the_files_that_came_with_a_message() {
+        let dir = TempDirGuard::new("dingo-tools-attached");
+        let (repo, data) = (dir.0.join("repo"), dir.0.join("data"));
+        fs::create_dir_all(&repo).unwrap();
+        let file = |folder: &str| {
+            let folder = data.join("attachments").join(folder);
+            fs::create_dir_all(&folder).unwrap();
+            let file = folder.join("part.md");
+            fs::write(&file, format!("- Ayşe: {}\n", folder.display())).unwrap();
+            file
+        };
+        let mut ctx = run_ctx_for(&repo, &data, ActorContext::user());
+        ctx.run_id = "mine".to_owned();
+        let read = |path: &Path| execute_tool(&repo, "read", &json!({ "path": path }));
+        let outside = file("draft");
+        assert!(read(&outside).is_error, "nobody handed it over");
+        let _guard = enter_run_context(ctx);
+        for folder in ["draft", "mine"] {
+            let answer = read(&file(folder));
+            assert!(!answer.is_error, "{}", answer.output);
+            assert!(answer.output.contains("Ayşe"), "{}", answer.output);
+        }
+        assert!(read(&file("other")).is_error, "it came to another session");
+        let secret = data.join("state.txt");
+        fs::write(&secret, "secret").unwrap();
+        assert!(read(&secret).is_error);
+        let around = data.join("attachments/mine/../../state.txt");
+        assert!(read(&around).is_error);
     }
 
     #[test]
