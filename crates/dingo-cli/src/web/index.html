@@ -5625,7 +5625,8 @@
         strip(page);
         frame.setAttribute('sandbox', '');
         frame.title = folderName(file.path);
-        var doctype = page.doctype ? '<!doctype html>' : '';
+        /* srcdoc uses standards mode even without a doctype. The private check must parse it the same way. */
+        var doctype = !links || page.doctype ? '<!doctype html>' : '';
         var source = doctype + '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src data:; font-src data:; style-src \'unsafe-inline\'">' + page.documentElement.outerHTML;
         /* The frame parses the string again. Broken nesting can turn text into a new link.
            Allow one pass to normalize the head, one to strip new links and one to verify. */

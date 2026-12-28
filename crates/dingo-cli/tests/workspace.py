@@ -7661,6 +7661,9 @@ def test_private_names_stay_in_the_page():
     out = "https://example.test/?q=Mira"
     link = f"[the record]({out})"
     run_files.append(dict(path="/work/dingo/mira.html", shown="mira.html", made=False, modified_ms=NOW, size=9, kind="html"))
+    run_files.append(dict(path="/work/dingo/plain.html", shown="plain.html", made=False, modified_ms=NOW, size=9, kind="html"))
+    open_files["plain.html"] = dict(kind="html", editable=True, text=f"""<h1>No doctype</h1>
+        <math><mtext><p><table></table><mglyph><style></math><a href="{out}">Record</a></style></mglyph></p></mtext></math>""")
     open_files["notes.md"] = dict(kind="markdown", text=f"See {link}", editable=True)
     open_files["mira.html"] = dict(kind="html", editable=True, text=f"""<!doctype html><base href="https://example.test/Mira/"><h1 id="top">Still</h1>
         <a href="{out}">Out</a><a href="page">Beside</a><a href="#top">Up</a><map><area href="{out}"></map>
@@ -7778,6 +7781,12 @@ def test_private_names_stay_in_the_page():
             expect(view.locator(".page-bar span")).to_contain_text(
                 "This session is private, so its pages do not run here" if private else "Scripts are off")
             expect(view.get_by_role("button", name="Edit")).to_be_visible()
+            if private:
+                view.get_by_label("All files").click()
+                view.locator(".file-row", has_text="plain.html").click()
+                expect(inside.locator("h1")).to_have_text("No doctype")
+                expect(inside.locator("a[href]")).to_have_count(0)
+                assert view.locator("iframe").get_attribute("srcdoc").startswith("<!doctype html>")
             done(page)
 
         # A session that turns out to be private loses its title and its addresses at once.
