@@ -23,6 +23,7 @@ pub mod disk;
 pub mod docs;
 pub mod doctor;
 pub mod download;
+pub mod draft_parts;
 pub mod engine;
 pub mod eval;
 pub mod features;

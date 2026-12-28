@@ -3763,8 +3763,9 @@ pub fn create_queued_run(
     store: &SqliteStore,
     options: &RunOptions,
     routing: Option<crate::config::RoleModelConfig>,
+    run_id: Option<String>,
 ) -> Result<RunRecord, EngineError> {
-    let run_id = Uuid::new_v4().to_string();
+    let run_id = run_id.unwrap_or_else(|| Uuid::new_v4().to_string());
     let read_only = is_read_only_role(&options.role_name)
         || options.permission_policy.mode == crate::permissions::PermissionMode::ReadOnly;
     let is_direct_mode = read_only || is_direct_role(&options.role_name);
@@ -3820,7 +3821,7 @@ pub fn execute_run_with_routing(
     routing: Option<crate::config::RoleModelConfig>,
     on_progress: &mut dyn FnMut(RunProgress),
 ) -> Result<RunRecord, EngineError> {
-    let initial = create_queued_run(store, options, routing)?;
+    let initial = create_queued_run(store, options, routing, None)?;
     execute_queued_run_with_routing(
         store,
         provider_adapter,

@@ -110,6 +110,7 @@ fn turn(dir: &Path, db: &SqliteStore, room: &Room) -> Result<String, String> {
         model: None,
         effort: None,
         soul: None,
+        meeting_draft: None,
     };
     let run_id = daemon_call(dir, start, Duration::from_secs(30))?
         .into_iter()

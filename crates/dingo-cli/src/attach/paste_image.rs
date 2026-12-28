@@ -345,18 +345,26 @@ pub(crate) fn remove_run_attachments(data_dir: &Path, run_id: &str) -> std::io::
 pub(crate) const DRAFT_ATTACHMENT_MAX_AGE: std::time::Duration =
     std::time::Duration::from_secs(7 * 24 * 60 * 60);
 
-/// Lists files under `attachments/draft/` last modified more than `max_age` ago.
-///
-/// Draft images (pasted before a session exists) are not tied to a run, so
-/// `gc` and run deletion never reach them; this finds the stale ones.
+/// Lists the files of messages that never became a session, last modified more than `max_age` ago:
+/// the images in `attachments/draft/`, and the parts of a meeting in a folder for which
+/// `is_draft` is true. They are not tied to a run, so run deletion never reaches them.
 pub(crate) fn stale_draft_attachments(
     data_dir: &Path,
     max_age: std::time::Duration,
+    is_draft: impl Fn(&str) -> bool,
 ) -> Vec<PathBuf> {
-    let dir = data_dir.join("attachments").join("draft");
-    let Ok(entries) = fs::read_dir(&dir) else {
-        return Vec::new();
-    };
+    let folders = fs::read_dir(data_dir.join("attachments"))
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter(|e| {
+            let name = e.file_name();
+            name.to_str().is_some_and(|n| n == "draft" || is_draft(n))
+        });
+    let entries = folders
+        .filter_map(|e| fs::read_dir(e.path()).ok())
+        .flatten();
     let now = std::time::SystemTime::now();
     let mut stale: Vec<PathBuf> = entries
         .filter_map(Result::ok)
@@ -374,9 +382,17 @@ pub(crate) fn stale_draft_attachments(
     stale
 }
 
-/// Deletes the given draft files; returns how many were removed.
-pub(crate) fn remove_files(paths: &[PathBuf]) -> usize {
-    paths.iter().filter(|p| fs::remove_file(p).is_ok()).count()
+/// Deletes the given draft files, and the folder of a meeting when its last part is gone. Returns
+/// how many files were removed.
+pub(crate) fn remove_draft_files(paths: &[PathBuf]) -> usize {
+    let removed = paths.iter().filter(|p| fs::remove_file(p).is_ok()).count();
+    for folder in paths.iter().filter_map(|p| p.parent()) {
+        if !folder.ends_with("draft") {
+            // It fails while something is left inside, and then the folder has to stay.
+            let _ = fs::remove_dir(folder);
+        }
+    }
+    removed
 }
 
 /// Keeps run ids from escaping the attachment directory.
@@ -795,13 +811,16 @@ mod tests {
         let run = save_image_bytes(tmp.path(), "run-a", PNG).expect("run");
 
         // Fresh files are kept.
-        assert!(stale_draft_attachments(tmp.path(), DRAFT_ATTACHMENT_MAX_AGE).is_empty());
+        assert!(
+            stale_draft_attachments(tmp.path(), DRAFT_ATTACHMENT_MAX_AGE, |_| false).is_empty()
+        );
 
         // Age zero: every draft file is stale, run files are never listed.
         std::thread::sleep(std::time::Duration::from_millis(20));
-        let stale = stale_draft_attachments(tmp.path(), std::time::Duration::from_millis(1));
+        let stale =
+            stale_draft_attachments(tmp.path(), std::time::Duration::from_millis(1), |_| false);
         assert_eq!(stale, vec![draft.path.clone()]);
-        assert_eq!(remove_files(&stale), 1);
+        assert_eq!(remove_draft_files(&stale), 1);
         assert!(!draft.path.exists());
         assert!(run.path.exists());
     }
@@ -809,7 +828,9 @@ mod tests {
     #[test]
     fn stale_draft_attachments_missing_dir_is_empty() {
         let tmp = TempDir::new();
-        assert!(stale_draft_attachments(tmp.path(), DRAFT_ATTACHMENT_MAX_AGE).is_empty());
+        assert!(
+            stale_draft_attachments(tmp.path(), DRAFT_ATTACHMENT_MAX_AGE, |_| false).is_empty()
+        );
     }
 
     #[test]

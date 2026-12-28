@@ -2457,7 +2457,7 @@ fn start_subagent(working_dir: &Path, input: &Value) -> Result<String, String> {
 
     if !wait {
         let store = SqliteStore::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
-        let initial = crate::engine::create_queued_run(&store, &options, Some(routing))
+        let initial = crate::engine::create_queued_run(&store, &options, Some(routing), None)
             .map_err(|e| e.to_string())?;
         let child_run_id = initial.id.clone();
         let thread_data_dir = data_dir.clone();
@@ -2596,6 +2596,7 @@ fn spawn_via_daemon_now(
         model: routing.model,
         effort: routing.effort,
         soul: None,
+        meeting_draft: None,
     };
     let req_id = format!("spawn-{}", Uuid::new_v4());
     let envelope = crate::server::ClientEnvelope {

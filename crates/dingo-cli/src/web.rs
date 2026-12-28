@@ -4008,6 +4008,12 @@ fn api_start_run(data_dir: &Path, body: &str) -> (u16, String) {
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
 
+    let meeting_draft = match &val["meeting_draft"] {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(draft) => Some(draft.clone()),
+        _ => return (400, json_error("invalid meeting_draft")),
+    };
+
     let req = ClientRequest::Start {
         bot_id: val
             .get("bot_id")
@@ -4026,6 +4032,7 @@ fn api_start_run(data_dir: &Path, body: &str) -> (u16, String) {
         model,
         effort,
         soul,
+        meeting_draft,
     };
 
     match daemon_call(data_dir, req, Duration::from_secs(10)) {

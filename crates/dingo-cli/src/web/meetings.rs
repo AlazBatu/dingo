@@ -1026,8 +1026,9 @@ fn is_same_file(path: &Path, resolved: &Path) -> bool {
     fs::canonicalize(path).is_ok_and(|path| plain_path(path) == resolved)
 }
 
-/// The meeting `name`. With `for`, the session it goes to or `draft`, the answer is what its agent
-/// gets, see `attach`.
+/// The meeting `name`. With `for`, the answer is what an agent gets, see `attach`. `for` is the
+/// session it goes to, `draft` for a message that starts one, or the `draft` of an earlier answer
+/// for the same message.
 pub(super) fn read_file(data_dir: &Path, query: &str) -> (u16, String) {
     let Some(name) = query_param(query, "name") else {
         return (400, json_error("Missing transcript file name"));
@@ -1054,6 +1055,20 @@ pub(super) fn read_file(data_dir: &Path, query: &str) -> (u16, String) {
 }
 
 fn for_agent(data_dir: &Path, path: &Path, chat: &str, used: usize) -> (u16, String) {
+    let store = match crate::open_store(data_dir) {
+        Ok(store) => store,
+        Err(err) => return (500, json_error(&err)),
+    };
+    let draft = if chat == "draft" {
+        Some(uuid::Uuid::new_v4().to_string())
+    } else if dingo_core::draft_parts::is_draft(&store, chat) {
+        Some(chat.to_owned())
+    } else if matches!(store.get_run(chat), Ok(Some(_))) {
+        None
+    } else {
+        return (400, json_error("This session is not there any more"));
+    };
+    let chat = draft.as_deref().unwrap_or(chat);
     let Ok(content) = fs::read_to_string(path) else {
         return (500, json_error("Cannot read transcript file"));
     };
@@ -1066,6 +1081,7 @@ fn for_agent(data_dir: &Path, path: &Path, chat: &str, used: usize) -> (u16, Str
                 "title": title.unwrap_or(&name),
                 "content": made.text,
                 "parts": made.parts,
+                "draft": draft.filter(|_| made.parts > 0),
             });
             (200, body.to_string())
         }
@@ -2125,6 +2141,57 @@ mod tests {
             assert_eq!((code, made["parts"] != 0), (200, parts), "{name}");
         }
         assert_eq!(read_file(&tmp, "name=../secret.md&for=draft").0, 400);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn the_parts_for_a_new_session_wait_where_no_other_session_reads() {
+        let tmp = std::env::temp_dir().join(format!("dingo-parts-{}", uuid::Uuid::new_v4()));
+        let out = tmp.join("out");
+        fs::create_dir_all(&out).unwrap();
+        let cfg = MeetingConfig {
+            output_dir: out.clone(),
+            lang: "en".to_owned(),
+            bot_id: None,
+        };
+        save_config(&tmp, &cfg).unwrap();
+        let line = "- **[00:02] Mic:** And so on.\n";
+        fs::write(
+            out.join("long.md"),
+            "# Long\n\n".to_owned() + &line.repeat(10_000),
+        )
+        .unwrap();
+        let ask = |chat: &str| {
+            let (code, body) = read_file(&tmp, &format!("name=long.md&for={chat}&used=0"));
+            (
+                code,
+                serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+            )
+        };
+        let attachments = tmp.join("attachments");
+
+        let (code, first) = ask("draft");
+        assert_eq!(code, 200);
+        // Every agent may read the pictures in this one.
+        assert!(!attachments.join("draft").exists());
+        let id = first["draft"].as_str().expect("the ID of the draft");
+        let folder = attachments.join(id);
+        assert!(first["content"]
+            .as_str()
+            .unwrap()
+            .contains(&folder.display().to_string()));
+        assert_eq!(
+            fs::read_dir(&folder).unwrap().count() as u64,
+            first["parts"]
+        );
+        // A second meeting of the same message, and another message.
+        assert_eq!(ask(id).1["draft"], id);
+        assert_ne!(ask("draft").1["draft"], id);
+
+        for chat in ["..%2F..%2Fout", "nobody", "", "%2Ftmp"] {
+            assert_eq!(ask(chat).0, 400, "{chat}");
+        }
+        assert_eq!(fs::read_dir(&attachments).unwrap().count(), 2);
         let _ = fs::remove_dir_all(&tmp);
     }
 

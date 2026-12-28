@@ -190,6 +190,9 @@ pub enum ClientRequest {
         /// Optional soul/persona name (`.dingo/souls/<name>.md` or built-in) for this run.
         #[serde(default)]
         soul: Option<String>,
+        /// The parts of a long meeting that the prompt names, see [`crate::draft_parts`].
+        #[serde(default)]
+        meeting_draft: Option<String>,
     },
     FollowOnce {
         run_id: String,
@@ -1351,6 +1354,7 @@ fn run_scheduler_tick(data_dir: &Path, broker: &Arc<Mutex<Broker>>, now_secs: i6
                     None,
                     Some(job.bot.clone()),
                     Some(trigger.into()),
+                    None,
                 )
             })
         })
@@ -1381,6 +1385,7 @@ fn run_scheduler_tick(data_dir: &Path, broker: &Arc<Mutex<Broker>>, now_secs: i6
             None,
             job.role.clone(),
             false,
+            None,
             None,
             None,
             None,
@@ -1706,6 +1711,7 @@ fn handle_client(
                 model,
                 effort,
                 soul,
+                meeting_draft,
             } => match spawn_start_run(
                 data_dir,
                 broker,
@@ -1723,6 +1729,7 @@ fn handle_client(
                 soul,
                 bot_id,
                 trigger,
+                meeting_draft,
             ) {
                 Ok(run_id) => send_reply(
                     &mut writer,
@@ -3214,6 +3221,7 @@ fn run_parent_id(data_dir: &Path, run_id: &str, fallback: Option<String>) -> Opt
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_daemon_run_sync(
     data_dir: &Path,
     broker: &Arc<Mutex<Broker>>,
@@ -3222,6 +3230,7 @@ fn execute_daemon_run_sync(
     explicit_effort: Option<EffortLevel>,
     watchdog_model: Option<&str>,
     started_tx: Option<mpsc::SyncSender<Result<String, String>>>,
+    run_id: Option<String>,
 ) -> Result<RunRecord, String> {
     let store = SqliteStore::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
     let bot_effort = || {
@@ -3295,7 +3304,7 @@ fn execute_daemon_run_sync(
             }
         }
     };
-    let res = create_queued_run(&store, &options, Some(routing)).and_then(|initial| {
+    let res = create_queued_run(&store, &options, Some(routing), run_id).and_then(|initial| {
         on_record = true;
         execute_queued_run_with_routing(
             &store,
@@ -3395,6 +3404,7 @@ fn spawn_start_run(
     soul: Option<String>,
     bot_id: Option<String>,
     trigger: Option<String>,
+    meeting_draft: Option<String>,
 ) -> Result<String, String> {
     let max_parallel = ProjectConfig::load_from_dir(&project_root)
         .ok()
@@ -3498,7 +3508,14 @@ fn spawn_start_run(
     }) {
         options_tuple.0.actor.trigger = Some(kind);
     }
-    let (options, provider_model, watchdog_model) = options_tuple;
+    let (mut options, provider_model, watchdog_model) = options_tuple;
+    let run_id = uuid::Uuid::new_v4().to_string();
+    if let Some(draft) = &meeting_draft {
+        let store = SqliteStore::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
+        options.prompt =
+            crate::draft_parts::hand_over(&store, data_dir, draft, &run_id, &options.prompt)?;
+    }
+    let asked_id = run_id.clone();
     let thread_data_dir = data_dir.to_path_buf();
     let thread_broker = Arc::clone(broker);
     let (started_tx, started_rx) = mpsc::sync_channel::<Result<String, String>>(1);
@@ -3511,12 +3528,25 @@ fn spawn_start_run(
             effort,
             watchdog_model.as_deref(),
             Some(started_tx),
+            Some(asked_id),
         );
     });
 
     match started_rx.recv_timeout(Duration::from_secs(5)) {
-        Ok(Ok(run_id)) => Ok(run_id),
-        Ok(Err(err)) => Err(err),
+        Ok(Ok(run_id)) => {
+            if let Some(draft) = &meeting_draft {
+                crate::draft_parts::forget(data_dir, draft);
+            }
+            Ok(run_id)
+        }
+        Ok(Err(err)) => {
+            // A session on record keeps its files, also when its agent did not start.
+            let is_on_record = err.starts_with(crate::schedule::RUN_FAILED_AT_START);
+            if meeting_draft.is_some() && !is_on_record {
+                crate::draft_parts::forget(data_dir, &run_id);
+            }
+            Err(err)
+        }
         Err(_) => Err(format!("{} within 5s", crate::schedule::START_UNCONFIRMED)),
     }
 }
@@ -3720,6 +3750,7 @@ fn spawn_workflow_run(
                     None,
                     watchdog_model.as_deref(),
                     Some(tell_step_run(&thread_data_dir, &wf_run_id, &step.id)),
+                    None,
                 )
             },
             &|event| {
@@ -3913,6 +3944,7 @@ fn spawn_retry_workflow_step(
                         &ctx.workflow_run_id,
                         &step.id,
                     )),
+                    None,
                 )
             },
             &|event| {
@@ -4116,6 +4148,7 @@ fn spawn_goal_run(
                     resolved_model.as_deref(),
                     None,
                     watchdog_model.as_deref(),
+                    None,
                     None,
                 )
             },
