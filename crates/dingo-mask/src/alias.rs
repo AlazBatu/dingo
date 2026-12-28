@@ -723,6 +723,10 @@ fn people<'a>(value: &'a str) -> Cell<'a> {
             }
             2.. => {
                 cell.names.push(clean(name));
+                // The other words are searched for alone, but `Su` of `Eski Su` is too short.
+                let is_short = |word: &&str| word.chars().count() < SHORTEST;
+                let is_name = |word: &&str| !is_short(word) && suspects::is_name(word);
+                cell.has_more |= words.iter().any(is_short) && !words.iter().any(is_name);
                 // `Can Öz X` has no forms. In `Kaya, Ali C.` the last name is another word.
                 let least = &name[name_or_all(name, in_capitals, Beside::Either)];
                 let least_words = name_words(least);
@@ -787,15 +791,14 @@ fn companies(value: &str, is_company_column: bool) -> Cell<'_> {
             continue;
         }
         cell.has_more |= leaves_out_a_word(part, &range, in_capitals);
+        cell.has_more |= has_several_words(name);
         cell.names.push(name);
         let Some(least) = name_in(name, in_capitals, Beside::Either) else {
-            // `3 A 101`, `arkas X`
-            cell.has_more |= fold::words(name).len() > 2 || has_a_small_word(name, in_capitals);
+            // `A 101`, `7 X`
+            cell.has_more |= fold::words(name).len() > 1;
             continue;
         };
-        cell.has_more |= leaves_out_a_word(name, &least, in_capitals);
         let least = edges_off(&name[least]);
-        cell.has_more |= has_a_word(least);
         if least == name {
             continue;
         }
@@ -842,22 +845,17 @@ fn edges_off(part: &str) -> &str {
     &part[..end]
 }
 
-/// Whether an end of the name can be something beside it: in capitals nothing tells `ESKİ ARÇELİK`
-/// from `ARKAS LOJİSTİK`. Two ordinary words with a legal ending are a name, as in `Deniz Lojistik
-/// A.Ş.`
-fn has_a_word(name: &str) -> bool {
+/// Whether the name of a company has more than one word before its legal ending. Beside another name
+/// it can then be more than the name, because nothing searches for its words alone, and nothing
+/// tells `Eski Kaya A.Ş.` and `Ex Arçelik` from `Deniz Lojistik A.Ş.` and `Arkas Lojistik`. For a
+/// number see [`Beside::Either`].
+fn has_several_words(name: &str) -> bool {
     let core = company(name).map_or(name, |(core, _)| core);
-    let words = fold::words(core);
-    let is_word = |word: &fold::Word| {
-        let text = &core[word.range.clone()];
-        text.contains(char::is_numeric) || suspects::is_word(text)
-    };
-    let is_legal = core.len() < name.len();
-    match &words[..] {
-        [] | [_] => false,
-        [one, other] if is_legal => is_word(one) != is_word(other),
-        [first, .., last] => is_word(first) || is_word(last),
-    }
+    let words = fold::words(core).into_iter();
+    words
+        .filter(|word| !is_digits(&core[word.range.clone()]))
+        .count()
+        > 1
 }
 
 /// Whether every word is one of a legal ending.
