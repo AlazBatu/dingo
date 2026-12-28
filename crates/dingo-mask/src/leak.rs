@@ -156,11 +156,12 @@ impl Sorted {
 }
 
 impl Search {
-    /// `values` come with their labels.
-    pub fn new<'a>(values: impl Iterator<Item = (&'a str, &'a str, Care)>) -> Self {
+    /// `values` come with their labels, and whether the user says that they are names in small
+    /// letters too.
+    pub fn new<'a>(values: impl Iterator<Item = (&'a str, &'a str, Care, bool)>) -> Self {
         let mut all = [Vec::new(), Vec::new()];
-        for (value, label, care) in values {
-            all[0].extend(Value::of(value, care));
+        for (value, label, care, small) in values {
+            all[0].extend(Value::of(value, care, small));
             if care == Care::Hide {
                 for form in Value::forms(value, label) {
                     all[usize::from(!form.form.shape.can_be_inside())].push(form);
@@ -317,7 +318,7 @@ fn letters(c: char, mut take: impl FnMut(char)) {
 
 impl Value {
     /// The value, and how it is written before a vowel.
-    fn of(value: &str, care: Care) -> Vec<Self> {
+    fn of(value: &str, care: Care, small: bool) -> Vec<Self> {
         let plain = letters_of(value);
         let count = plain.chars().count();
         let number = apart::is_number(&plain);
@@ -325,7 +326,10 @@ impl Value {
         if count < least || care == Care::Count && count < tiny {
             return Vec::new();
         }
-        let form = Form::whole(value);
+        let form = Form {
+            small,
+            ..Form::whole(value)
+        };
         let new = |letters: String, soft| Self {
             form: Form { soft, ..form },
             long: apart::is_long(&letters),

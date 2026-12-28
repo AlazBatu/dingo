@@ -10,7 +10,7 @@ use crate::leak::Search;
 use crate::number::{self, Style};
 use crate::pseudonym::{Found, Part, NUMBER, VALUE};
 use crate::rules::Rule;
-use crate::vault::{Form, Vault};
+use crate::vault::{Form, Source, Vault};
 use crate::whose::Near;
 
 /// Why a file is not turned. It never contains a real value.
@@ -50,7 +50,12 @@ impl Turned {
 
 /// `None` always means that nothing changes.
 pub(crate) trait Turn {
+    /// Whether this goes to the places that masking hides, and refuses what cannot be masked.
     fn masking(&self) -> bool;
+    /// Whether somebody reads the notes about the file.
+    fn notes(&self) -> bool {
+        self.masking()
+    }
     /// A name as the rules know it.
     fn real(&self, name: &str) -> String;
     fn cell(&mut self, rule: Option<&Rule>, cell: Cell<'_>) -> Option<Turned>;
@@ -58,6 +63,10 @@ pub(crate) trait Turn {
     fn whole(&mut self, label: &'static str, text: &str) -> Option<String>;
     /// Free text.
     fn free(&mut self, text: &str) -> Option<String>;
+    /// The name of a font, which only changes when it has a known value.
+    fn font(&mut self, name: &str) -> Option<String> {
+        self.free(name)
+    }
     /// Tells what a row holds before its cells are turned.
     fn row(&mut self, _cells: &mut dyn Iterator<Item = (&Rule, &str)>) {}
     /// Notes that the user wrote this name into the rules, which shows it to the agent.
@@ -198,53 +207,71 @@ impl<'a> Masker<'a> {
     /// Gives every value its pseudonym, and the search that looks through the finished copies.
     pub fn finish_learning(&mut self) -> Search {
         let named = std::mem::take(&mut self.named);
+        let confirmed = self.vault.confirmed();
         let is_short = |vault: &Vault, value: &str, label: &str| {
             alias::is_short(value, label) && vault.known(value, label).is_none()
         };
         // Names in full come first: `Örnek Gıda` in one table is `Örnek Gıda A.Ş.` in another.
         let mut short = Vec::new();
         let mut parts = Vec::new();
-        for (value, label, form) in &named {
+        let in_tables = named.iter();
+        let in_tables =
+            in_tables.map(|(value, label, form)| (&**value, &**label, *form, Source::Rule));
+        let by_user = confirmed.iter();
+        let by_user =
+            by_user.map(|(value, label, source)| (&**value, *label, Form::Unknown, *source));
+        for (value, label, form, source) in in_tables.chain(by_user) {
             if is_short(self.vault, value, label) {
-                short.push((value, label, *form));
+                short.push((value, label, form, source));
             } else {
-                self.vault.learn(value, label, true, *form);
+                self.vault.learn(value, label, source, form);
             }
         }
         for (value, label) in std::mem::take(&mut self.patterns) {
-            self.vault.place(&value, &label, true, Form::Unknown);
+            self.vault
+                .place(&value, &label, Source::Rule, Form::Unknown);
         }
         for (value, label, form) in std::mem::take(&mut self.unnamed).into_values() {
-            self.vault.learn(&value, label, false, form);
+            self.vault.learn(&value, label, Source::File, form);
         }
-        for (name, label, is_named) in self.vault.names_in_cells() {
+        for (name, label, source) in self.vault.names_in_cells() {
             if is_short(self.vault, &name, &label) {
-                parts.push((name, label));
+                // A short form is searched for whatever said it, as one in a cell of its own is.
+                let source = match source {
+                    Source::File => Source::Rule,
+                    source => source,
+                };
+                parts.push((name, label, source));
             } else {
-                self.vault.learn(&name, &label, is_named, Form::Unknown);
+                self.vault.learn(&name, &label, source, Form::Unknown);
             }
         }
         // Whose the short forms are is asked anew each time: somebody else can have come since.
         let cells = self.vault.take_cells();
-        let cells = parts.iter().chain(&cells);
-        short.extend(cells.map(|(cell, label)| (cell, label, Form::Unknown)));
+        let cells = cells
+            .iter()
+            .map(|(cell, label)| (cell, label, Source::Rule));
+        let parts = parts.iter();
+        let parts = parts.map(|(part, label, source)| (part, label, *source));
+        let cells = parts.chain(cells);
+        short.extend(cells.map(|(cell, label, source)| (&**cell, &**label, Form::Unknown, source)));
         self.finder = self.vault.finder(&self.shown);
         let is_final = short.is_empty();
         let (mut known, mut unknown) = (Vec::new(), Vec::new());
-        for (value, label, form) in short {
+        for (value, label, form, source) in short {
             let whose = self.finder.whose_cell(value, label);
             if whose.is_empty() {
-                unknown.push((value, label, form));
+                unknown.push((value, label, form, source));
             } else {
-                known.push((value, label, one_of(&whose)));
+                known.push((value, label, one_of(&whose), source));
                 self.short.insert(named_key(value, label), whose);
             }
         }
-        for (value, label, form) in unknown {
-            self.vault.learn(value, label, true, form);
+        for (value, label, form, source) in unknown {
+            self.vault.learn(value, label, source, form);
         }
-        for (value, label, who) in known {
-            self.vault.learn_short(value, label, who);
+        for (value, label, who, source) in known {
+            self.vault.learn_short(value, label, who, source);
         }
         if !is_final {
             self.finder = self.vault.finder(&self.shown);
@@ -263,12 +290,12 @@ impl<'a> Masker<'a> {
     }
 
     fn hide(&mut self, text: &str, label: &str, form: Form) -> Option<String> {
-        self.replace(text, label, true, form)
+        self.replace(text, label, Source::Rule, form)
     }
 
     fn hide_unnamed(&mut self, text: &str, label: &'static str, form: Form) -> Option<String> {
         if !self.learning {
-            return self.replace(text, label, false, form);
+            return self.replace(text, label, Source::File, form);
         }
         let value = text.trim();
         if !value.is_empty() {
@@ -280,7 +307,7 @@ impl<'a> Masker<'a> {
     }
 
     /// Spaces around the value stay where they are.
-    fn replace(&mut self, text: &str, label: &str, named: bool, form: Form) -> Option<String> {
+    fn replace(&mut self, text: &str, label: &str, source: Source, form: Form) -> Option<String> {
         let value = text.trim();
         if value.is_empty() {
             return None;
@@ -289,7 +316,7 @@ impl<'a> Masker<'a> {
             self.learn_named(value, label, form);
             return None;
         }
-        if named && !self.short.is_empty() {
+        if source == Source::Rule && !self.short.is_empty() {
             if let Some(whose) = self.short.get(&named_key(value, label)) {
                 return Some(self.replace_with(one_of(whose), text, label));
             }
@@ -297,7 +324,7 @@ impl<'a> Masker<'a> {
         if self.vault.is_shared(value, label) {
             return Some(self.replace_with(Who::Unclear(Part::Whole), text, label));
         }
-        let at = self.vault.place(value, label, named, form);
+        let at = self.vault.place(value, label, source, form);
         Some(self.replace_with(Who::Known(at, Part::Whole), text, label))
     }
 
@@ -307,7 +334,7 @@ impl<'a> Masker<'a> {
         let (at, part) = match who {
             Who::Known(at, part) => (at, part),
             Who::New => {
-                let at = self.vault.place(value, label, true, Form::Unknown);
+                let at = self.vault.place(value, label, Source::Rule, Form::Unknown);
                 (at, Part::Whole)
             }
             Who::Unclear(part) => {

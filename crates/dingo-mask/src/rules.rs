@@ -86,6 +86,15 @@ impl Rules {
             .map(Self)
     }
 
+    /// The labels that columns of these rules give to their pseudonyms.
+    pub(crate) fn labels(&self) -> impl Iterator<Item = &str> {
+        let columns = self.0.iter().flat_map(|rules| rules.columns.values());
+        columns.filter_map(|rule| match rule {
+            Rule::Kind(label) => Some(label.as_str()),
+            _ => None,
+        })
+    }
+
     /// The rules for one table: a csv file, or one sheet of a workbook. `path` is the real path
     /// inside the folder, with `/` between its parts.
     pub(crate) fn table(&self, path: &str, sheet: Option<&str>) -> Table<'_> {
