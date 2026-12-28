@@ -618,7 +618,8 @@ fn a_wrong_answer_changes_nothing() {
     let desk = Desk::in_process("");
     desk.write("real/a.csv", "Yetkili\nAyşe Yılmaz\n");
     desk.write("real/b.csv", "Selin\n1\n");
-    let columns = confirm(&desk, &mut Rules::default());
+    let mut confirmed = Rules::default();
+    let columns = confirm(&desk, &mut confirmed);
     let good = all("Yetkili", Holds::Person);
     for wrong in [
         all("Yetkilli", Holds::Person),
@@ -627,7 +628,7 @@ fn a_wrong_answer_changes_nothing() {
         only("Selin", place("yok.csv", None), Holds::Keep),
         all("Selin", Holds::Kind("Sicil No".to_owned())),
     ] {
-        let mut rules = Rules::default();
+        let mut rules = confirmed.clone();
         let err = columns::answer(&columns, &[good.clone(), wrong], &mut rules).unwrap_err();
         let said = format!("{err} {err:?}");
         assert!(said.contains("number 2"), "{said}");
@@ -636,10 +637,7 @@ fn a_wrong_answer_changes_nothing() {
             None,
             "{said}"
         );
-        assert_eq!(
-            rules.to_toml().unwrap(),
-            Rules::default().to_toml().unwrap()
-        );
+        assert_eq!(rules.to_toml().unwrap(), confirmed.to_toml().unwrap());
     }
 }
 
@@ -1010,6 +1008,40 @@ fn several_tables_are_confirmed_at_once_or_none() {
         lines
     };
     assert_eq!(lines(&again), lines(&rules));
+}
+
+/// The columns can say that a table is confirmed when these rules do not: they are the ones from before,
+/// or somebody else's, or the user pointed to another row since.
+#[test]
+fn an_answer_needs_the_confirmation_in_the_rules_that_it_goes_into() {
+    let desk = Desk::in_process("");
+    let table = "Toni Kalan;kanser tedavisi\nKaan Uslu;grip tedavisi\n";
+    desk.write("real/a.csv", table);
+    let mut confirmed = Rules::default();
+    let columns = confirm(&desk, &mut confirmed);
+    assert!(columns.tables[0].confirmed);
+    let here = place("a.csv", None);
+    let mut moved = confirmed.clone();
+    moved.set_header_row(&here, 2).unwrap();
+    let by_hand = "[[file]]\nmatch = \"*\"\nheader_row = 1\n";
+    let by_hand = Rules::parse(by_hand).unwrap();
+    let name = "kanser tedavisi";
+    for rules in [Rules::default(), moved, by_hand] {
+        for answer in [
+            all(name, Holds::Keep),
+            only(name, here.clone(), Holds::Keep),
+        ] {
+            let mut answered = rules.clone();
+            let err = columns::answer(&columns, &[answer], &mut answered).unwrap_err();
+            assert!(err.to_string().ends_with("is not confirmed"), "{err}");
+            assert_eq!(answered.to_toml().unwrap(), rules.to_toml().unwrap());
+            let copy = desk_copy(&desk, &answered);
+            let real = ["Toni", "kanser", "tedavisi", "Kaan", "grip"];
+            assert_eq!(holds(copy.as_bytes(), &real), None, "{copy}");
+        }
+    }
+    columns::answer(&columns, &[all(name, Holds::Keep)], &mut confirmed).unwrap();
+    assert!(desk_copy(&desk, &confirmed).contains(";kanser tedavisi\n"));
 }
 
 /// Where the user points to another row, that one has to be seen too, and the old answers do not
