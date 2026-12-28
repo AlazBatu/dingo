@@ -370,6 +370,27 @@ fn files_that_cannot_be_masked_are_refused_with_a_reason() {
     assert_eq!(holds(said.as_bytes(), &["Ayşe", "Yılmaz"]), None, "{said}");
 }
 
+/// Whoever reads a pipe waits for a writer, and here there is none.
+#[cfg(unix)]
+#[test]
+fn a_pipe_in_the_folder_is_left_out() {
+    let desk = Desk::new(RULES);
+    desk.write("real/a.txt", "yeni");
+    let made = std::process::Command::new("mkfifo")
+        .arg(desk.path("real/boru.txt"))
+        .status();
+    assert!(made.unwrap().success());
+    let (done, wait) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let said = desk.mask();
+        done.send((said, desk.files("masked"))).unwrap();
+    });
+    let ended = wait.recv_timeout(std::time::Duration::from_secs(30));
+    let (said, files) = ended.expect("masking waits for the pipe");
+    assert!(said.contains("boru.txt"), "{said}");
+    assert_eq!(files, ["a.txt"]);
+}
+
 #[test]
 fn folders_are_protected() {
     let desk = Desk::new(RULES);
