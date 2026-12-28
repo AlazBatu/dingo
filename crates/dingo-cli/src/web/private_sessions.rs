@@ -151,8 +151,14 @@ pub(super) struct StartGuard {
 }
 
 impl StartGuard {
-    pub(super) fn mark_started(&self) -> Result<(), Error> {
+    /// Keeps the copy before the start leaves Dingo.
+    pub(super) fn protect_start(&self) -> Result<(), Error> {
         self.lock.mark_started()
+    }
+
+    /// Takes the protection back only for a start that was definitely refused or never sent.
+    pub(super) fn clear_start(&self) -> Result<(), Error> {
+        self.lock.clear_started()
     }
 }
 
@@ -385,22 +391,7 @@ pub(super) fn delete(data_dir: &Path, body: &str) -> Reply {
         Err(err) => return err,
     };
     let all = PrivateWorkspaces::new(data_dir);
-    if let Err(err) = require_existing(&all, &session) {
-        return err;
-    }
-    match all.has_chat(&session) {
-        Ok(true) => {
-            return (
-                409,
-                json_error(
-                    "This private session already has a chat. Delete the chat to remove the copy.",
-                ),
-            );
-        }
-        Ok(false) => {}
-        Err(why) => return (409, json_error(&why.to_string())),
-    }
-    match all.delete(&session) {
+    match all.delete_prepared(&session) {
         Ok(()) => (
             200,
             json!({
@@ -409,6 +400,13 @@ pub(super) fn delete(data_dir: &Path, body: &str) -> Reply {
                 "stays": private_chat::STAYS,
             })
             .to_string(),
+        ),
+        Err(Error::NoRecord) => no_session(),
+        Err(Error::Started) => (
+            409,
+            json_error(
+                "This private session already has a chat. Delete the chat to remove the copy.",
+            ),
         ),
         Err(err) => failed(err),
     }

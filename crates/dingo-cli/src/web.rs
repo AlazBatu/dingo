@@ -56,6 +56,7 @@ use dingo_core::providers::{Facts, Provider, SignIn};
 use dingo_core::retrospective::{
     format_retrospective_memory, generate_retrospective, RetrospectiveProposal,
 };
+use dingo_core::schedule::START_UNCONFIRMED;
 use dingo_core::server::{
     is_daemon_running, load_persisted_role_overrides, socket_path, ClientEnvelope, ClientRequest,
     ServerEnvelope, ServerMessage, TakeBack, PROTOCOL_VERSION,
@@ -1908,28 +1909,58 @@ fn is_transient_socket_error(err: &std::io::Error) -> bool {
     )
 }
 
+/// What is known about a request to the daemon when no answer came.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CallOutcome {
+    /// The request never reached a daemon.
+    NotSent,
+    /// The daemon answered that it did not start it.
+    Rejected,
+    /// The daemon may have the request, so it must not be sent a second time.
+    Unconfirmed,
+}
+
+struct CallFailure {
+    outcome: CallOutcome,
+    retry: bool,
+    message: String,
+}
+
+impl CallFailure {
+    fn new(outcome: CallOutcome, retry: bool, message: String) -> Self {
+        Self {
+            outcome,
+            retry,
+            message,
+        }
+    }
+}
+
 fn daemon_call_once(
     data_dir: &Path,
     req_id: &str,
     ping_id: &str,
     payload: &[u8],
     timeout: Duration,
-) -> Result<Vec<ServerMessage>, (bool, String)> {
+) -> Result<Vec<ServerMessage>, CallFailure> {
     let mut stream = LocalStream::connect(socket_path(data_dir)).map_err(|e| {
-        (
+        CallFailure::new(
+            CallOutcome::NotSent,
             is_transient_socket_error(&e),
             format!("cannot connect to dingo daemon: {e}"),
         )
     })?;
     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
     stream.write_all(payload).map_err(|e| {
-        (
+        CallFailure::new(
+            CallOutcome::Unconfirmed,
             is_transient_socket_error(&e),
             format!("daemon write failed: {e}"),
         )
     })?;
     stream.flush().map_err(|e| {
-        (
+        CallFailure::new(
+            CallOutcome::Unconfirmed,
             is_transient_socket_error(&e),
             format!("daemon flush failed: {e}"),
         )
@@ -1947,7 +1978,11 @@ fn daemon_call_once(
         match reader.read_line(&mut line) {
             Ok(0) => {
                 if collected.is_empty() {
-                    return Err((true, "daemon closed socket before replying".into()));
+                    return Err(CallFailure::new(
+                        CallOutcome::Unconfirmed,
+                        true,
+                        "daemon closed socket before replying".into(),
+                    ));
                 }
                 break;
             }
@@ -1960,7 +1995,12 @@ fn daemon_call_once(
                 }
                 if let ServerMessage::Error { message } = &msg {
                     if rid.as_deref() == Some(req_id) {
-                        return Err((false, message.clone()));
+                        let outcome = if message.starts_with(START_UNCONFIRMED) {
+                            CallOutcome::Unconfirmed
+                        } else {
+                            CallOutcome::Rejected
+                        };
+                        return Err(CallFailure::new(outcome, false, message.clone()));
                     }
                     // Ignore unrelated broadcast errors from concurrent runs.
                     continue;
@@ -1972,7 +2012,8 @@ fn daemon_call_once(
             Err(_) => break,
         }
     }
-    Err((
+    Err(CallFailure::new(
+        CallOutcome::Unconfirmed,
         false,
         "Daemon did not confirm the request. Check the session before resending.".into(),
     ))
@@ -1995,13 +2036,32 @@ fn daemon_call(
     ensure_daemon(data_dir)?;
     match daemon_call_once(data_dir, &req_id, &ping_id, payload.as_bytes(), timeout) {
         Ok(msgs) => Ok(msgs),
-        Err((true, _)) => {
+        Err(failure) if failure.retry => {
             ensure_daemon(data_dir)?;
             daemon_call_once(data_dir, &req_id, &ping_id, payload.as_bytes(), timeout)
-                .map_err(|(_, msg)| msg)
+                .map_err(|failure| failure.message)
         }
-        Err((false, msg)) => Err(msg),
+        Err(failure) => Err(failure.message),
     }
+}
+
+/// Sends a private start once and never again on its own. The reply tells a clear refusal from a
+/// lost or unclear answer, so that only a definite no frees the copy.
+fn daemon_call_private(
+    data_dir: &Path,
+    request: ClientRequest,
+    timeout: Duration,
+) -> Result<Vec<ServerMessage>, CallFailure> {
+    let req_id = next_web_req_id();
+    let ping_id = next_web_req_id();
+    let not_sent = |message: String| CallFailure::new(CallOutcome::NotSent, false, message);
+    let req_line = encode_daemon_envelope(Some(req_id.clone()), request).map_err(not_sent)?;
+    let ping_line =
+        encode_daemon_envelope(Some(ping_id.clone()), ClientRequest::Ping).map_err(not_sent)?;
+    let payload = format!("{req_line}\n{ping_line}\n");
+
+    ensure_daemon(data_dir).map_err(not_sent)?;
+    daemon_call_once(data_dir, &req_id, &ping_id, payload.as_bytes(), timeout)
 }
 
 /// Collects currently pending permission approval requests from the running daemon.
@@ -4065,6 +4125,19 @@ fn expand_home(path: &str) -> PathBuf {
 }
 
 fn api_start_run(data_dir: &Path, body: &str) -> (u16, String) {
+    api_start_run_wait(data_dir, body, Duration::from_secs(10))
+}
+
+#[cfg(test)]
+pub(crate) fn api_start_run_with_wait(
+    data_dir: &Path,
+    body: &str,
+    wait: Duration,
+) -> (u16, String) {
+    api_start_run_wait(data_dir, body, wait)
+}
+
+fn api_start_run_wait(data_dir: &Path, body: &str, wait: Duration) -> (u16, String) {
     let val = match parse_json_body(body) {
         Ok(v) => v,
         Err(e) => return e,
@@ -4164,6 +4237,17 @@ fn api_start_run(data_dir: &Path, body: &str) -> (u16, String) {
 
     let mut project_root = project_root;
     let mut private_start = None;
+    if private_session.is_none()
+        && !project_root.as_os_str().is_empty()
+        && is_private(data_dir, &project_root)
+    {
+        return (
+            409,
+            json_error(
+                "This folder is a masked copy of a private session. Start it from that session, not on its own. Nothing was started.",
+            ),
+        );
+    }
     if let Some(session) = private_session.as_deref() {
         if parent_run_id.is_some() {
             return (
@@ -4185,6 +4269,9 @@ fn api_start_run(data_dir: &Path, body: &str) -> (u16, String) {
         }
         match private_sessions::prepared_for_start(data_dir, session, &project_root) {
             Ok((prepared, guard)) => {
+                if let Err(err) = guard.protect_start() {
+                    return (500, json_error(&err.to_string()));
+                }
                 project_root = prepared.work;
                 private_start = Some(guard);
             }
@@ -4212,16 +4299,16 @@ fn api_start_run(data_dir: &Path, body: &str) -> (u16, String) {
         soul,
     };
 
-    let started = daemon_call(data_dir, req, Duration::from_secs(10));
+    let was_private = private_start.is_some();
+    let started = if was_private {
+        daemon_call_private(data_dir, req, wait)
+            .map_err(|failure| (failure.outcome, failure.message))
+    } else {
+        daemon_call(data_dir, req, wait).map_err(|message| (CallOutcome::Unconfirmed, message))
+    };
     if let Some(guard) = private_start {
-        let accepted = matches!(
-            &started,
-            Ok(msgs) if msgs
-                .iter()
-                .any(|message| matches!(message, ServerMessage::Started { .. }))
-        );
-        if accepted {
-            if let Err(err) = guard.mark_started() {
+        if let Err((CallOutcome::NotSent | CallOutcome::Rejected, _)) = &started {
+            if let Err(err) = guard.clear_start() {
                 return (500, json_error(&err.to_string()));
             }
         }
@@ -4239,7 +4326,13 @@ fn api_start_run(data_dir: &Path, body: &str) -> (u16, String) {
                 serde_json::json!({ "ok": true, "run_id": run_id, "left": left }).to_string(),
             )
         }
-        Err(err) => (500, json_error(&err)),
+        Err((CallOutcome::Unconfirmed, err)) if was_private => (
+            500,
+            json_error(&format!(
+                "{err} The private copy is kept, so it cannot be started again or deleted."
+            )),
+        ),
+        Err((_, err)) => (500, json_error(&err)),
     }
 }
 
