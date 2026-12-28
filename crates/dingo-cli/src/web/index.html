@@ -2856,8 +2856,9 @@
       }).then(function (r) {
         return r.json().then(function (data) {
           if (!r.ok || data.error) throw Object.assign(new Error(data.error || ('HTTP ' + r.status)), {status:r.status, data:data});
-          /* Every text that goes to a private session is answered with what masking may have missed. */
-          if (data.left > 0) toast('Your text may still show a name at ' + plural(data.left, 'place') + '.', 'notice');
+          /* `left` counts only what Dingo recognized in a text for a private session. A name that it
+             does not know is not in it, so the number never stands there as the whole truth. */
+          if (data.left > 0) toast('Dingo found ' + plural(data.left, 'place') + ' in your text that may still show a name. There can be others that it does not recognize.', 'notice');
           return data;
         });
       });
