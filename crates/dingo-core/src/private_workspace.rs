@@ -538,6 +538,12 @@ impl PrivateWorkspaces {
         Ok(record.map(|record| record.stage))
     }
 
+    /// The real folder of `session`.
+    pub(crate) fn folder(&self, session: &str) -> Result<PathBuf> {
+        let record = Record::read(&self.record_path(session)?, session)?;
+        Ok(record.folder)
+    }
+
     /// Whether parts of `session` remain after its record is gone: its copy, its staging folder,
     /// its turns or the marks of a turn or a start. An interrupted delete can be finished from
     /// these.

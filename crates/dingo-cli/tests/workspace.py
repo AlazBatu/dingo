@@ -7844,6 +7844,377 @@ def test_private_names_stay_in_the_page():
     assert not problems, problems
 
 
+
+def test_private_session_setup():
+    """The private setup asks headers, columns and names before a message starts, and shows what the server sends."""
+    saved, problems = [dict(r) for r in runs], []
+    private_posts, run_posts = [], []
+    sessions = {}
+    counter = [0]
+    work_of = lambda sid: f"/Users/me/.local/share/dingo/private/{sid}/work"
+
+    def base_report(**over):
+        report = dict(written=1, free_text=0, refused=[], left_out=[], unruled=[], counted=[], crossed=[],
+                      dropped=[], left=[], replaced={}, other_spelling=0, unclear=0, not_numbers=0,
+                      not_searched=0, turned_back=0, unknown=[])
+        report.update(over)
+        return report
+
+    def prepared(sid, stage):
+        data = dict(session=sid, work=work_of(sid), ready=False, unconfirmed_tables=[], open_columns=[],
+                    columns=dict(columns=[], tables=[], refused=[], left_out=[]),
+                    names=dict(open=[], still_there=[], answered=[], unread=[]), report=base_report())
+        if stage == "headers":
+            data["unconfirmed_tables"] = [dict(
+                place=dict(file="liste.csv", sheet=None), header_row=2,
+                headings=["Yetkili", "Tutar", "Not"], confirmed=False, decimal_comma=False, nameless=[])]
+        elif stage == "columns":
+            data["open_columns"] = ["Yetkili", "Tutar"]
+            data["columns"]["columns"] = [
+                dict(name="Yetkili", places=[dict(place=dict(file="liste.csv", sheet=None), answer=None, confirmed=True)],
+                     examples=["Zeynep Tuna", "Kaan Uslutürk", "Deniz Kaya"], guess="person", default_holds="person"),
+                dict(name="Tutar", places=[dict(place=dict(file="liste.csv", sheet=None), answer=None, confirmed=True)],
+                     examples=["1250", "980", "340"], guess="money", default_holds="code"),
+            ]
+        elif stage == "names":
+            data["names"]["open"] = [
+                dict(name="Mira Example", places=3, small=False,
+                     example=dict(before="Ask", name="Mira Example", after="about it."), reason="title"),
+                dict(name="Kuzey Lojistik", places=1, small=False,
+                     example=dict(before="from", name="Kuzey Lojistik", after="today"), reason="company"),
+            ]
+        else:
+            data["ready"] = True
+            data["report"] = base_report(
+                written=2, free_text=1,
+                refused=[["rapor.docx", "Word files are not copied"]],
+                left_out=[".hidden"],
+                dropped=[["tablo.xlsx", "pivot tables cannot be masked"]],
+                left=[dict(file="notlar.md", inside=1, tiny=2, unnamed=0, alone=1)],
+            )
+        return data
+
+    def handler(route):
+        req = route.request
+        path = req.url.split("?")[0]
+        body = req.post_data_json if req.method == "POST" else None
+        if path.endswith("/api/private/prepare"):
+            assert body["folder"] == "/work/dingo"
+            counter[0] += 1
+            sid = f"ps{counter[0]}"
+            sessions[sid] = dict(stage="headers")
+            private_posts.append(("prepare", body))
+            return route.fulfill(json=prepared(sid, "headers"))
+        if path.endswith("/api/private/headers"):
+            private_posts.append(("headers", body))
+            sid = body["session"]
+            assert body["tables"] == [dict(file="liste.csv", sheet=None)]
+            sessions[sid]["stage"] = "columns"
+            return route.fulfill(json=prepared(sid, "columns"))
+        if path.endswith("/api/private/hidden"):
+            private_posts.append(("hidden", body))
+            sid = body["session"]
+            assert body["tables"] == [dict(file="liste.csv", sheet=None)]
+            sessions[sid]["stage"] = "summary"
+            return route.fulfill(json=prepared(sid, "summary"))
+        if path.endswith("/api/private/columns"):
+            private_posts.append(("columns", body))
+            sid = body["session"]
+            sessions[sid]["stage"] = "names"
+            return route.fulfill(json=prepared(sid, "names"))
+        if path.endswith("/api/private/names"):
+            private_posts.append(("names", body))
+            sid = body["session"]
+            sessions[sid]["stage"] = "summary"
+            return route.fulfill(json=prepared(sid, "summary"))
+        if path.endswith("/api/private/delete"):
+            private_posts.append(("delete", body))
+            return route.fulfill(json=dict(ok=True, session=body["session"],
+                stays="The masked copy is deleted. The results in your folder, the encrypted list of names and your answers about the folder stay."))
+        if req.method == "POST" and path.endswith("/api/runs"):
+            run_posts.append(body)
+            runs.insert(0, dict(
+                id="fresh", name="Private work", generated_name=True, prompt=body.get("prompt", ""),
+                project_root=work_of(body.get("private_session", "ps1")), status="running",
+                provider="claude", role="alpha", created_at_ms=NOW, updated_at_ms=NOW,
+                tokens={"in": 1, "out": 1}, context=None, cost_usd=0, routing=dict(provider="claude", model=None),
+                private=True, private_folder="Gizli Proje",
+                names_hidden="The vault does not open: the key is another one, or the file is damaged",
+            ))
+            return route.fulfill(json=dict(ok=True, run_id="fresh", left=2))
+        if path.endswith("/api/runs/fresh/details"):
+            return route.fulfill(json=dict(
+                run_id="fresh", verifications=[], todos=[], checkpoints=[],
+                results=[dict(run_id="fresh", seq=4, at_ms=NOW, brought=dict(
+                    state="back", folder="/work/dingo/Dingo sonuçları/2026-12-29 01.00",
+                    written=["Rapor.md"], not_returned=[["notlar.md", "it has a hidden value"]],
+                    unknown=[["Rapor.md", "Kişi_999"]], deleted=["eski.txt"], changed_originals=["teklif.csv"]))],
+            ))
+        if path.endswith("/api/runs/fresh/delete"):
+            return route.fulfill(json=dict(ok=True, run_id="fresh",
+                stays="The masked copy is deleted. The results in your folder, the encrypted list of names and your answers about the folder stay."))
+        return respond(route)
+
+    with sync_playwright() as p:
+        browser = launch(p)
+        page = browser.new_page(viewport={"width": 1360, "height": 860}, reduced_motion="reduce")
+        page.set_default_timeout(6000)
+        keep_errors(page, problems)
+        page.route("**/*", handler)
+        page.add_init_script("""window.written = [];
+            const set = Storage.prototype.setItem;
+            Storage.prototype.setItem = function (k, v) { window.written.push(k + '=' + v); return set.call(this, k, v); };""")
+        page.goto(PRIVATE_LINK)
+        expect(page.locator("#run-files button")).to_have_count(2)
+
+        # The switch asks for the folder before any message exists.
+        page.click("#new-session-btn")
+        expect(page.locator("#welcome-view")).to_be_visible()
+        expect(page.locator("#private-toggle")).to_have_attribute("aria-pressed", "false")
+        page.locator("#private-toggle").click()
+        expect(page.locator("#modal-backdrop")).to_have_class(re.compile(r"\bopen\b"))
+        expect(page.locator("#modal-title")).to_have_text("Confirm headers")
+        expect(page.locator("#modal-box")).to_contain_text("liste.csv")
+        expect(page.locator("#modal-box")).to_contain_text("Row 2")
+        expect(page.locator("#modal-box")).to_contain_text("Yetkili")
+        expect(page.locator("#modal-box")).not_to_contain_text("What is in these columns?")
+        assert private_posts[-1] == ("prepare", {"folder": "/work/dingo"})
+
+        page.get_by_role("button", name="Approve headers").click()
+        expect(page.locator("#modal-title")).to_have_text("What is in these columns?")
+        assert private_posts[-1] == ("headers", {
+            "session": "ps1", "folder": "/work/dingo",
+            "tables": [dict(file="liste.csv", sheet=None)],
+        })
+        box = page.locator("#modal-box")
+        row_yetkili = box.locator(".private-row", has_text="Yetkili")
+        row_tutar = box.locator(".private-row", has_text="Tutar")
+        expect(row_yetkili).to_contain_text("Zeynep Tuna")
+        expect(row_yetkili.get_by_role("button", name="Person")).to_have_attribute("aria-pressed", "true")
+        expect(row_tutar.get_by_role("button", name="Hide")).to_have_attribute("aria-pressed", "true")
+        row_tutar.get_by_role("button", name="Open").click()
+        box.get_by_role("button", name="Save answers").click()
+        expect(page.locator("#modal-title")).to_have_text("Are these names?")
+        assert private_posts[-1] == ("columns", {
+            "session": "ps1", "folder": "/work/dingo",
+            "answers": [dict(column="Yetkili", holds="person"), dict(column="Tutar", holds="keep")],
+        })
+        box = page.locator("#modal-box")
+        names_box = box.locator(".private-row", has_text="Mira Example")
+        expect(names_box).to_contain_text("3 places")
+        expect(names_box).to_contain_text("Ask Mira Example about it.")
+        expect(box.locator(".private-row", has_text="Kuzey Lojistik")).to_contain_text("1 place")
+        save_names = box.get_by_role("button", name="Save answers")
+        expect(save_names).to_be_disabled()
+        names_box.get_by_role("button", name="Person").click()
+        box.locator(".private-row", has_text="Kuzey Lojistik").get_by_role("button", name="Company").click()
+        expect(save_names).to_be_enabled()
+        save_names.click()
+        expect(page.locator("#modal-box")).to_contain_text("The copy the agent sees")
+        assert private_posts[-1] == ("names", {
+            "session": "ps1", "folder": "/work/dingo",
+            "answers": [dict(name="Mira Example", answer="person"), dict(name="Kuzey Lojistik", answer="company")],
+        })
+        summary = page.locator("#modal-box")
+        expect(summary).to_contain_text(work_of("ps1"))
+        expect(summary).to_contain_text("2 files")
+        expect(summary).to_contain_text("rapor.docx")
+        expect(summary).to_contain_text("Word files are not copied")
+        expect(summary).to_contain_text("tablo.xlsx")
+        expect(summary).to_contain_text("Some names may still show in the copy")
+        expect(summary).to_contain_text("4 places")
+        expect(summary).to_contain_text("The words are not listed here.")
+        # The list of names and the answers never reach storage or the title.
+        leaked = page.evaluate("""() => window.written.concat(Object.entries(localStorage).flat(), Object.entries(sessionStorage).flat())
+            .filter(text => text.includes('Mira') || text.includes('Kuzey'))""")
+        assert leaked == [], leaked
+        expect(page).to_have_title("Dingo")
+
+        page.get_by_role("button", name="Use this copy").click()
+        expect(page.locator("#modal-backdrop")).not_to_have_class(re.compile(r"\bopen\b"))
+        expect(page.locator("#welcome-status")).to_have_text("Private session is ready")
+
+        # Attachments are refused in the page before any request goes out.
+        page.click("#composer-add-btn")
+        page.locator(".pop").get_by_role("button", name="Attach an image").click()
+        expect(page.locator(".toast", has_text="Attachments cannot be added in a private session")).to_have_count(1)
+
+        page.fill("#main-input", "Summarize the table")
+        with page.expect_request(lambda q: q.method == "POST" and q.url.endswith("/api/runs")) as started:
+            page.press("#main-input", "Enter")
+        assert run_posts[-1] == {
+            "project_root": "/work/dingo", "private_session": "ps1",
+            "prompt": "Summarize the table", "provider": "claude",
+        }
+        expect(page.locator("#run-header")).to_contain_text("Gizli Proje")
+        expect(page.locator("#run-header")).to_contain_text("Private")
+        expect(page).to_have_title("Dingo")
+        notice = page.locator("#private-notice")
+        expect(notice).to_be_visible()
+        expect(notice).to_contain_text("masked copy of Gizli Proje")
+        expect(notice).to_contain_text("Real names are hidden: The vault does not open")
+        expect(notice).to_contain_text("2 places")
+        expect(notice).to_contain_text("may still show a name")
+        main_text = page.locator("#center-pane").inner_text()
+        assert "/Users/me/.local/share/dingo/private" not in main_text, main_text
+        expect(page.locator("#modal-box")).not_to_contain_text(work_of("ps1"))
+        assert not any(p[0] == "delete" and p[1]["session"] == "ps1" for p in private_posts), private_posts
+
+        # Results that came back are in the details panel.
+        page.click("#toggle-right-btn")
+        page.click("#panel-tab-details")
+        results = page.locator("#run-results")
+        expect(results).to_be_visible()
+        expect(results).to_contain_text("Results back in your folder")
+        expect(results).to_contain_text("Rapor.md")
+        expect(results).to_contain_text("Not returned: notlar.md — it has a hidden value")
+        expect(results).to_contain_text("Unknown code kept in Rapor.md: Kişi_999")
+        expect(results).to_contain_text("The agent deleted: eski.txt")
+        expect(results).to_contain_text("Changed in your folder since the copy: teklif.csv")
+
+        # Deleting the chat says what stays.
+        page.click('#run-actions button[aria-label="More actions"]')
+        page.locator("#run-actions .menu-item", has_text="Delete session").click()
+        page.locator("#danger-confirm-modal").get_by_role("button", name="Confirm Delete").click()
+        expect(page.locator("#modal-backdrop")).not_to_have_class(re.compile(r"\bopen\b"))
+        expect(page.locator(".toast", has_text="The masked copy is deleted.")).to_have_count(1)
+
+        # Leaving the table hidden skips the columns screen for it, and Cancel deletes the prepared copy.
+        page.click("#new-session-btn")
+        expect(page.locator("#welcome-view")).to_be_visible()
+        page.locator("#private-toggle").click()
+        expect(page.locator("#modal-title")).to_have_text("Confirm headers")
+        page.get_by_role("button", name="Leave hidden").click()
+        expect(page.locator("#modal-box")).to_contain_text("The copy the agent sees")
+        assert private_posts[-1] == ("hidden", {
+            "session": "ps2", "folder": "/work/dingo",
+            "tables": [dict(file="liste.csv", sheet=None)],
+        })
+        page.locator("#modal-box").get_by_role("button", name="Cancel").click()
+        expect(page.locator("#modal-backdrop")).not_to_have_class(re.compile(r"\bopen\b"))
+        expect(page.locator("#private-toggle")).to_have_attribute("aria-pressed", "false")
+        assert any(p[0] == "delete" and p[1]["session"] == "ps2" for p in private_posts), private_posts
+        expect(page.locator(".toast", has_text="The masked copy is deleted.").last).to_be_visible()
+        browser.close()
+    runs[:] = saved
+    forget_requests()
+    assert not problems, problems
+
+
+def test_private_start_failure_stays_private():
+    """When a private start fails, the text comes back inside the same private session, never as an ordinary one."""
+    saved, problems = [dict(r) for r in runs], []
+    run_posts, deletes = [], []
+    work = "/Users/me/.local/share/dingo/private/ps-fail/work"
+    report = dict(written=1, free_text=0, refused=[], left_out=[], unruled=[], counted=[], crossed=[],
+                  dropped=[], left=[], replaced={}, other_spelling=0, unclear=0, not_numbers=0,
+                  not_searched=0, turned_back=0, unknown=[])
+
+    def handler(route):
+        req = route.request
+        path = req.url.split("?")[0]
+        body = req.post_data_json if req.method == "POST" else None
+        if path.endswith("/api/private/prepare"):
+            return route.fulfill(json=dict(
+                session="ps-fail", work=work, ready=True, unconfirmed_tables=[], open_columns=[],
+                columns=dict(columns=[], tables=[], refused=[], left_out=[]),
+                names=dict(open=[], still_there=[], answered=[], unread=[]), report=report))
+        if path.endswith("/api/private/delete"):
+            deletes.append(body)
+            return route.fulfill(json=dict(ok=True, session=body["session"], stays="The masked copy is deleted."))
+        if req.method == "POST" and path.endswith("/api/runs"):
+            run_posts.append(body)
+            return route.fulfill(status=500, json=dict(error="the provider did not answer", not_sent=True))
+        return respond(route)
+
+    with sync_playwright() as p:
+        browser = launch(p)
+        page = browser.new_page(viewport={"width": 1360, "height": 860}, reduced_motion="reduce")
+        page.set_default_timeout(6000)
+        keep_errors(page, problems)
+        page.route("**/*", handler)
+        page.goto(PRIVATE_LINK)
+        expect(page.locator("#run-files button")).to_have_count(2)
+        page.click("#new-session-btn")
+        page.locator("#private-toggle").click()
+        expect(page.locator("#modal-box")).to_contain_text(work)
+        page.get_by_role("button", name="Use this copy").click()
+        expect(page.locator("#welcome-status")).to_have_text("Private session is ready")
+        page.fill("#main-input", "Summarize the table")
+        page.press("#main-input", "Enter")
+        expect(page.locator(".toast", has_text="the provider did not answer")).to_have_count(1)
+        expect(page.locator("#main-input")).to_have_value("Summarize the table")
+        expect(page.locator("#private-toggle")).to_have_attribute("aria-pressed", "true")
+        assert run_posts == [{
+            "project_root": "/work/dingo", "private_session": "ps-fail",
+            "prompt": "Summarize the table", "provider": "claude",
+        }], run_posts
+        assert deletes == [], deletes
+        page.press("#main-input", "Enter")
+        expect(page.locator(".toast", has_text="the provider did not answer")).to_have_count(2)
+        assert run_posts == [{
+            "project_root": "/work/dingo", "private_session": "ps-fail",
+            "prompt": "Summarize the table", "provider": "claude",
+        }] * 2, run_posts
+        assert deletes == [], deletes
+        browser.close()
+    runs[:] = saved
+    forget_requests()
+    assert not problems, problems
+
+
+def test_private_cancel_while_preparing_deletes_copy():
+    """Closing the setup before the prepare answer arrives still deletes the copy the server made."""
+    saved, problems = [dict(r) for r in runs], []
+    held, deletes = [], []
+    work = "/Users/me/.local/share/dingo/private/ps-late/work"
+    report = dict(written=1, free_text=0, refused=[], left_out=[], unruled=[], counted=[], crossed=[],
+                  dropped=[], left=[], replaced={}, other_spelling=0, unclear=0, not_numbers=0,
+                  not_searched=0, turned_back=0, unknown=[])
+
+    def handler(route):
+        req = route.request
+        path = req.url.split("?")[0]
+        body = req.post_data_json if req.method == "POST" else None
+        if path.endswith("/api/private/prepare"):
+            return held.append(route)
+        if path.endswith("/api/private/delete"):
+            deletes.append(body)
+            return route.fulfill(json=dict(ok=True, session=body["session"], stays="The masked copy is deleted."))
+        return respond(route)
+
+    with sync_playwright() as p:
+        browser = launch(p)
+        page = browser.new_page(viewport={"width": 1360, "height": 860}, reduced_motion="reduce")
+        page.set_default_timeout(6000)
+        keep_errors(page, problems)
+        page.route("**/*", handler)
+        page.goto(PRIVATE_LINK)
+        expect(page.locator("#run-files button")).to_have_count(2)
+        page.click("#new-session-btn")
+        page.locator("#private-toggle").click()
+        expect(page.locator("#modal-box")).to_contain_text("Preparing the masked copy")
+        assert len(held) == 1
+        page.locator("#modal-box").get_by_role("button", name="Cancel").click()
+        expect(page.locator("#modal-backdrop")).not_to_have_class(re.compile(r"\bopen\b"))
+        expect(page.locator("#private-toggle")).to_have_attribute("aria-pressed", "false")
+        assert deletes == [], deletes
+        held[0].fulfill(json=dict(
+            session="ps-late", work=work, ready=True, unconfirmed_tables=[], open_columns=[],
+            columns=dict(columns=[], tables=[], refused=[], left_out=[]),
+            names=dict(open=[], still_there=[], answered=[], unread=[]), report=report))
+        for _ in range(40):
+            if deletes:
+                break
+            page.wait_for_timeout(50)
+        assert deletes == [{"session": "ps-late"}], deletes
+        expect(page.locator("#modal-backdrop")).not_to_have_class(re.compile(r"\bopen\b"))
+        expect(page.locator("#welcome-status")).not_to_contain_text("ready")
+        browser.close()
+    runs[:] = saved
+    forget_requests()
+    assert not problems, problems
+
 def main(words):
     """Runs the tests in the named engines, or in both, one after the other."""
     global engine

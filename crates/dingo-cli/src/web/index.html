@@ -429,6 +429,26 @@
     .add { color: var(--green); }
     .del { color: var(--red); }
     .modal-body { display: grid; gap: 12px; }
+    .private-list { display: flex; flex-direction: column; min-width: 0; }
+    .private-row { display: flex; flex-direction: column; gap: 8px; min-width: 0; padding: 12px 0; border-top: 1px solid var(--line); }
+    .private-row:first-child { padding-top: 0; border-top: 0; }
+    .private-row-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; min-width: 0; }
+    .private-row-title { font-weight: 500; overflow-wrap: anywhere; }
+    .private-examples { color: var(--muted); font-size: var(--t2); overflow-wrap: anywhere; }
+    .private-example-sentence { color: var(--text-2); font-size: var(--t3); }
+    .private-options { max-width: 100%; flex-wrap: wrap; height: auto; }
+    .private-summary { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+    .private-work { display: flex; flex-direction: column; gap: 4px; min-width: 0; padding: 10px 12px; border-radius: var(--r2); background: var(--fill); }
+    .private-work-path { color: var(--text-2); overflow-wrap: anywhere; }
+    .private-facts { display: grid; gap: 4px; margin: 0; }
+    .private-facts > div { display: flex; gap: 8px; min-width: 0; font-size: var(--t2); }
+    .private-facts dt { flex: none; min-width: 96px; margin: 0; color: var(--muted); }
+    .private-facts dd { min-width: 0; margin: 0; color: var(--text-2); overflow-wrap: anywhere; }
+    .private-notice { max-width: 752px; margin: 0 auto 8px; }
+    .private-notice span { display: block; overflow-wrap: anywhere; }
+    .private-left-list { display: flex; flex-direction: column; gap: 2px; margin-top: 4px; color: var(--muted); font-size: var(--t2); }
+    .private-turn { display: flex; flex-direction: column; gap: 4px; padding: 8px 0; border-top: 1px solid var(--line); }
+    .private-results-files { color: var(--text-2); font-size: var(--t2); overflow-wrap: anywhere; }
     #endpoint-form { display:grid; gap:10px; margin:12px 0; grid-template-columns:repeat(auto-fit,minmax(min(220px,100%),1fr)); }
     #endpoint-form label { display:grid; gap:5px; min-width:0; color:var(--muted); }
     #endpoint-list { overflow-wrap:anywhere; }
@@ -883,6 +903,7 @@
     .run-header { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; color: var(--muted); }
     .run-title { margin: 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); font-size: var(--t3); font-weight: 600; letter-spacing: -.005em; }
     .crumb-project { flex: none; }
+    .run-header .micro-chip { flex: none; }
     .tabs { position: relative; flex: none; }
     .tabs [role="tab"] { position: relative; z-index: 1; display: inline-flex; align-items: center; gap: 6px; height: calc(var(--ctl) - 6px); padding: 0 12px; border: 0; border-radius: calc(var(--r2) - 3px); background: none; color: var(--muted); font-size: var(--t2); font-weight: 500; white-space: nowrap; transition: color .12s ease-out; }
     .tabs [role="tab"]:is(:hover, [aria-selected="true"]) { color: var(--text); }
@@ -1392,7 +1413,8 @@
     .welcome-box { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; min-height: 100%; text-align: center; }
     .welcome-face { display: inline-flex; margin-bottom: 4px; }
     .welcome-box h1 { margin: 0; font-size: var(--t7); font-weight: 600; letter-spacing: -.024em; }
-    .welcome-where { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 4px; }
+    .welcome-where { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 4px 12px; }
+    .welcome-private { display: inline-flex; align-items: center; gap: 8px; color: var(--text-2); font-size: var(--t2); }
     .welcome-status { color: var(--faint); font-size: var(--t2); }
     .welcome-callout { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; justify-content: center; margin-top: 8px; color: var(--muted); }
     .welcome-suggestions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 16px; }
@@ -1894,6 +1916,7 @@
                 <h1>What should the pack work on?</h1>
                 <div class="welcome-where">
                   <button id="welcome-project-btn" class="quiet-btn" type="button" aria-haspopup="dialog" aria-expanded="false"><i data-icon="folder"></i><span id="welcome-project-name"></span><i data-icon="down"></i></button>
+                  <span class="welcome-private"><button id="private-toggle" class="switch" type="button" aria-pressed="false" aria-label="Private session"></button><span>Private session</span></span>
                   <span id="welcome-status" class="welcome-status" role="status">Connecting</span>
                 </div>
                 <div id="welcome-setup-callout" class="welcome-callout" role="status" hidden>
@@ -2098,6 +2121,7 @@
           <input id="quote-note-input" class="quote-note-input" type="text" placeholder="Add a note… (↵)" aria-label="Note for quoted text">
         </div>
         <div class="dock">
+          <div id="private-notice" class="agent-notice private-notice" role="status" hidden></div>
           <div id="approvals-bar" class="approvals-bar" role="region" aria-label="Pending approvals"></div>
           <div id="background-work" class="background-work" role="status" hidden>
             <span>Something the agent started still runs in the background.</span>
@@ -2173,6 +2197,7 @@
         <section id="files-view" class="files-view" aria-label="Files" hidden></section>
         <section id="overview" aria-label="Session details" hidden>
           <section class="inspector" id="run-summary"></section>
+          <section class="inspector" id="run-results" hidden></section>
           <section class="inspector" id="file-summary"></section>
         </section>
       </aside>
@@ -2497,7 +2522,7 @@
       diffReview: null,
       diffReviewLoaded: false,
       diffCollapsed: {},
-      details: { verifications: [], todos: [], checkpoints: [] },
+      details: { verifications: [], todos: [], checkpoints: [], results: [], results_error: null },
       retrospective: null,
       retrospectiveLoading: false,
       retrospectiveError: null,
@@ -2538,6 +2563,11 @@
       eventsLoadError: null,
       olderFailed: false
     };
+
+    /* The private session asked for in the new-session draft. It stays in this page only: the
+       list of names, the columns and the answers are never written to storage or the title. */
+    var privatePrep = null;
+    var privateLeft = {};
 
     /* -------------------------------------------------------------------
        Helpers
@@ -2774,7 +2804,7 @@
     function runName(r) { return r.name || r.id.slice(0, 8); }
     /* The last part of a path, on Windows too. */
     function folderName(path) { return String(path || '').split(/[\\/]/).filter(Boolean).pop() || ''; }
-    function projectName(r) { return folderName(r.project_root) || 'Local'; }
+    function projectName(r) { return (r && r.private_folder) || folderName(r && r.project_root) || 'Local'; }
     function signal(status) {
       var dot = el('span', 'status-dot ' + status);
       dot.title = statusLabel(status);
@@ -3272,6 +3302,10 @@
     /* Run-backed when a session is selected, otherwise the new-session draft. */
     function uploadAttachment(blob, textarea) {
       if (!blob) return Promise.resolve();
+      if (privateSessionNow()) {
+        toast(PRIVATE_ATTACH_REFUSED, 'error');
+        return Promise.resolve();
+      }
       var owner = state.selectedId;
       var path = owner
         ? '/api/runs/' + encodeURIComponent(state.selectedId) + '/attachments'
@@ -3366,6 +3400,7 @@
       return apiPost('/api/projects/pick', { current: getProjectRoot() }).then(function (r) { return r.path || ''; });
     }
     function useFolder(path) {
+      if (privatePrep && !getRun(state.selectedId)) cancelPrivatePrep();
       state.draftProject = path;
       rememberFolder(path);
       renderWelcomeStatus();
@@ -4068,7 +4103,7 @@
           list.append(b);
         }
         copyRow('Branch', run.branch);
-        if (run.project_root) copyRow('Project folder', run.project_root);
+        if (run.project_root) copyRow('Project folder', run.private ? projectName(run) : run.project_root);
         if (run.base_branch) list.append(el('p', 'pop-note', 'Compared with ' + (state.diffBase || run.base_branch)));
         list.append(optionButton(el('span', '', 'Open the diff'), '', false, function () { closePopover(false); setActiveTab('diff'); }));
         box.append(list);
@@ -4263,7 +4298,8 @@
         message_id: item.id,
         prompt: item.text,
         no_review: !!item.no_review
-      }).then(function () {
+      }).then(function (r) {
+        if (r && r.left > 0) rememberPrivateLeft(dest, r.left);
         takenByDingo(dest, item);
         var current = getRun(dest);
         optimisticBusy[dest] = { minPollSerial: pollSerial + 1, previousUpdate: previousUpdate };
@@ -4706,7 +4742,10 @@
       var root = getProjectRoot();
       document.getElementById('welcome-project-name').textContent = needsFolder() ? 'Choose a project folder' : folderName(root) || root;
       document.getElementById('welcome-project-btn').title = root;
-      status.textContent = offline ? 'The Dingo service did not answer.' : '';
+      var privateWaiting = privatePrep && privatePrep.on && !getRun(state.selectedId);
+      status.textContent = offline ? 'The Dingo service did not answer.'
+        : privateWaiting ? (privatePrep.ready ? 'Private session is ready' : privatePrep.busy ? 'Preparing the private copy…' : privatePrep.error ? '' : 'Private session')
+        : '';
       if (onboardingState.open && !onboardingState.projectTouched) {
         var onboardingProject = document.getElementById('onboarding-project');
         if (needsFolder()) root = '';
@@ -4768,7 +4807,7 @@
         var name = run ? agentName(run) : (owner && owner.name) || 'An agent';
         var lasting = LASTING_ASKS[req.tool_name];
         txt.appendChild(el('strong', '', name + ' asks to ' + (lasting || 'use ' + (req.tool_name || req.action || 'a tool'))));
-        var where = [owner && packRoleLabel(owner.role), run && run.id !== state.selectedId ? sessionTitle(run) : '', owner && owner.project_root].filter(Boolean).join(', ');
+        var where = [owner && packRoleLabel(owner.role), run && run.id !== state.selectedId ? sessionTitle(run) : '', owner && projectName(owner)].filter(Boolean).join(', ');
         if (where) txt.append(document.createElement('br'), el('small', '', where));
         var ask = requestText(req);
         if (ask.why) txt.append(el('p', '', ask.why));
@@ -5241,7 +5280,7 @@
       var said = String(run.summary || '').split('\n').map(function (l) { return l.replace(/^[#>*\s-]+/, '').replace(/[*`]/g, '').trim(); }).find(Boolean) || '';
       text.append(el('strong', '', sessionTitle(run)));
       if (said) text.append(el('p', '', said.length > 200 ? said.slice(0, 199) + '…' : said));
-      text.append(el('small', '', folderName(run.project_root) + ', ' + relTime(run.updated_at_ms)));
+      text.append(el('small', '', projectName(run) + ', ' + relTime(run.updated_at_ms)));
       acts.append(plainButton('btn-secondary', 'Open', function () { markResultSeen(run); setActiveTab('chat'); selectRun(run.id); }),
         plainButton('quiet-btn', 'Dismiss', function () { markResultSeen(run); }));
       row.append(text, acts);
@@ -5308,7 +5347,7 @@
       var failed = run.status === 'failed';
       var row = el('div', 'waiting-row'), text = el('div'), acts = el('div', 'waiting-acts');
       text.append(el('strong', '', sessionTitle(run)), el('p', '', failed ? endReason(run) || 'The agent stopped with an error.' : 'The work is done and can be merged.'),
-        el('small', '', folderName(run.project_root) + ', ' + relTime(run.updated_at_ms || run.created_at_ms)));
+        el('small', '', projectName(run) + ', ' + relTime(run.updated_at_ms || run.created_at_ms)));
       acts.append(plainButton('btn-secondary', failed ? 'Open' : 'Review changes', function () {
         markResultSeen(run);
         selectRun(run.id);
@@ -6518,7 +6557,8 @@
     function runHaystack(r) {
       return [
         r.name, r.id, r.role, packRoleLabel(r.role), r.provider, r.watchdog, r.status,
-        r.branch, r.base_branch, r.prompt, r.summary, r.error, r.project_root
+        r.branch, r.base_branch, r.prompt, r.summary, r.error, r.project_root,
+        r.private_folder || ''
       ].map(function (v) {
         return v === null || v === undefined ? '' : String(v).toLowerCase();
       }).join('\n');
@@ -6692,7 +6732,7 @@
         var closed = !!state.closedProjects[path] && !filtering && state.filter === 'all';
         var heading = el('button', 'project-heading');
         heading.type = 'button';
-        heading.title = path;
+        heading.title = sessions[0] && sessions[0].private ? projectName(sessions[0]) : path;
         heading.setAttribute('aria-expanded', String(!closed));
         heading.append(icon('down'), el('span', '', projectName(sessions[0])));
         heading.addEventListener('click', function () {
@@ -6871,6 +6911,7 @@
       renderStatusStrip();
       if (!run) {
         document.getElementById('run-summary').__sig = null;
+        renderPrivateResults();
         return;
       }
       var active = run.provider;
@@ -6881,6 +6922,7 @@
         break;
       }
       renderRunSummary(run, active);
+      renderPrivateResults();
     }
 
     /* Single source of truth for user-facing and canonical Pack role IDs,
@@ -7498,7 +7540,11 @@
         var list = el('div', 'pop-list');
         var file = document.getElementById('image-file');
         var plan = document.getElementById('composer-plan-mode');
-        list.append(optionButton(el('span', '', 'Attach an image'), '', false, function () { closePopover(false); file.click(); }));
+        list.append(optionButton(el('span', '', 'Attach an image'), '', false, function () {
+          closePopover(false);
+          if (privateSessionNow()) { toast(PRIVATE_ATTACH_REFUSED, 'error'); return; }
+          file.click();
+        }));
         list.firstChild.id = 'attach-btn';
         var mtgRow = optionButton(el('span', '', 'Attach a meeting note'), '@', false, function () {
           openAttachMeetingMenu(anchor);
@@ -7742,7 +7788,458 @@
       });
     });
 
+    /* -------------------------------------------------------------------
+       Private session setup: the masked copy is prepared before the first
+       message. Every answer and the name list stay in this page only.
+       ------------------------------------------------------------------- */
+    var PRIVATE_ATTACH_REFUSED = 'Attachments cannot be added in a private session, since nothing can hide the names in them. Nothing was saved.';
+
+    function privateSessionNow() {
+      var run = getRun(state.selectedId);
+      if (run) return !!run.private;
+      return !!(privatePrep && privatePrep.on);
+    }
+
+    function setPrivateSwitch(on) {
+      var toggle = document.getElementById('private-toggle');
+      if (toggle) toggle.setAttribute('aria-pressed', String(!!on));
+    }
+
+    function rememberPrivateLeft(runId, left) {
+      var count = Number(left) || 0;
+      if (!runId || count <= 0) return;
+      privateLeft[runId] = Math.max(privateLeft[runId] || 0, count);
+      renderPrivateNotice();
+    }
+
+    function renderPrivateNotice() {
+      var host = document.getElementById('private-notice');
+      if (!host) return;
+      var cur = getRun(state.selectedId);
+      if (!cur || !cur.private) { host.hidden = true; host.__sig = null; host.replaceChildren(); return; }
+      var left = Number(privateLeft[cur.id]) || 0;
+      var sig = JSON.stringify([cur.id, cur.private_folder || '', cur.names_hidden || '', left]);
+      if (host.__sig === sig) return;
+      host.__sig = sig;
+      var parts = [el('strong', '', 'Private session'),
+        el('span', '', 'The agent works on a masked copy of ' + projectName(cur) + '. Real names show only on this screen.')];
+      if (cur.names_hidden) parts.push(el('span', '', 'Real names are hidden: ' + String(cur.names_hidden)));
+      if (left > 0) parts.push(el('span', '', 'Dingo found ' + plural(left, 'place') + ' in your text that may still show a name. There can be others that it does not recognize.'));
+      host.replaceChildren.apply(host, parts);
+      host.hidden = false;
+    }
+
+    function deletePreparedCopy(session) {
+      if (!session) return Promise.resolve();
+      return apiPost('/api/private/delete', { session: session }).then(function (data) {
+        if (data && data.stays) toast(String(data.stays), 'notice');
+        return data;
+      }).catch(function () { return null; });
+    }
+
+    function cancelPrivatePrep() {
+      var old = privatePrep;
+      if (!old) { setPrivateSwitch(false); renderWelcomeStatus(); return; }
+      privatePrep = null;
+      setPrivateSwitch(false);
+      old.keepOnClose = true;
+      if (old.root) old.root.replaceChildren();
+      if (old.token === modalToken && document.getElementById('modal-backdrop').classList.contains('open')) closeModal();
+      if (old.session) deletePreparedCopy(old.session);
+      renderWelcomeStatus();
+      renderPrivateNotice();
+    }
+
+    function privatePrepareRequest(p) {
+      apiPost('/api/private/prepare', { folder: p.folder }).then(function (data) {
+        if (privatePrep !== p) {
+          if (data && data.session) deletePreparedCopy(data.session);
+          return;
+        }
+        p.busy = false;
+        p.error = null;
+        p.session = data.session || p.session;
+        p.data = data;
+        privateEnterStep();
+      }).catch(function (e) {
+        if (privatePrep !== p) return;
+        p.busy = false;
+        p.error = (e && e.message) || 'The folder could not be prepared.';
+        renderPrivateWizard();
+      });
+    }
+
+    function privateOpenWizard() {
+      var box = document.getElementById('modal-box');
+      if (privatePrep && privatePrep.box && privatePrep.box === box && document.getElementById('modal-backdrop').classList.contains('open')) {
+        renderPrivateWizard();
+        return;
+      }
+      openModal('Private session', function (body, token) {
+        if (!privatePrep) return;
+        privatePrep.box = body;
+        privatePrep.token = token;
+        var root = el('div', 'modal-body');
+        root.id = 'private-wizard';
+        body.appendChild(root);
+        privatePrep.root = root;
+        modalCloseHooks[token] = function () {
+          if (privatePrep && privatePrep.token === token && !privatePrep.keepOnClose) cancelPrivatePrep();
+        };
+        renderPrivateWizard();
+      });
+    }
+
+    function beginPrivatePrep() {
+      if (needsFolder()) { setPrivateSwitch(false); toast('Choose a project folder first.', 'error'); return; }
+      if (state.selectedId || state.directBotDraftId || state.meetingDraft) { setPrivateSwitch(false); return; }
+      var folder = getProjectRoot();
+      if (privatePrep && privatePrep.session) deletePreparedCopy(privatePrep.session);
+      var draftKey = attachmentOwnerKey(null);
+      if (pendingAttachments.has(draftKey)) { pendingAttachments.delete(draftKey); renderComposerAttachments(); }
+      privatePrep = {
+        on: true, folder: folder, session: '', data: null, busy: true, error: null, step: 'loading',
+        ready: false, columnAnswers: {}, nameAnswers: {}, box: null, root: null, token: null, keepOnClose: false
+      };
+      setPrivateSwitch(true);
+      renderWelcomeStatus();
+      privateOpenWizard();
+      privatePrepareRequest(privatePrep);
+    }
+
+    function privateRetryPrepare() {
+      var p = privatePrep;
+      if (!p) return;
+      if (p.session) deletePreparedCopy(p.session);
+      if (needsFolder()) { cancelPrivatePrep(); return; }
+      p.folder = getProjectRoot();
+      p.session = '';
+      p.data = null;
+      p.error = null;
+      p.busy = true;
+      p.step = 'loading';
+      p.ready = false;
+      p.columnAnswers = {};
+      p.nameAnswers = {};
+      renderPrivateWizard();
+      privatePrepareRequest(p);
+    }
+
+    function privateColumnsToAsk(data) {
+      var names = (data && Array.isArray(data.open_columns)) ? data.open_columns : [];
+      var all = (data && data.columns && Array.isArray(data.columns.columns)) ? data.columns.columns : [];
+      var found = [];
+      names.forEach(function (name) {
+        var column = all.find(function (one) { return one && one.name === name; });
+        if (column) found.push(column);
+      });
+      return found;
+    }
+
+    function privateDefaultHolds(column) {
+      var value = column && column.default_holds;
+      return ['person', 'company', 'code', 'keep'].indexOf(value) >= 0 ? value : 'code';
+    }
+
+    function privateStepOf(data) {
+      var unconfirmed = (data && Array.isArray(data.unconfirmed_tables)) ? data.unconfirmed_tables : [];
+      if (unconfirmed.length) return 'headers';
+      var openColumns = (data && Array.isArray(data.open_columns)) ? data.open_columns : [];
+      if (openColumns.length) return 'columns';
+      var openNames = (data && data.names && Array.isArray(data.names.open)) ? data.names.open : [];
+      if (openNames.length) return 'names';
+      return 'summary';
+    }
+
+    function privateEnterStep() {
+      var p = privatePrep;
+      if (!p) return;
+      p.error = null;
+      p.step = privateStepOf(p.data);
+      p.ready = !!(p.data && p.data.ready);
+      if (p.step === 'columns') {
+        p.columnAnswers = {};
+        privateColumnsToAsk(p.data).forEach(function (column) {
+          p.columnAnswers[column.name] = privateDefaultHolds(column);
+        });
+      }
+      if (p.step === 'names') p.nameAnswers = {};
+      renderPrivateWizard();
+    }
+
+    function privateAnswer(path, body) {
+      var p = privatePrep;
+      if (!p || p.busy) return;
+      p.busy = true;
+      p.error = null;
+      renderPrivateWizard();
+      apiPost(path, Object.assign({ session: p.session, folder: p.folder }, body || {})).then(function (data) {
+        if (privatePrep !== p) return;
+        p.busy = false;
+        p.session = data.session || p.session;
+        p.data = data;
+        privateEnterStep();
+      }).catch(function (e) {
+        if (privatePrep !== p) return;
+        p.busy = false;
+        p.error = (e && e.message) || 'The answer could not be saved.';
+        renderPrivateWizard();
+      });
+    }
+
+    function privateErrorCard(message, title) {
+      var card = el('div', 'err-card');
+      card.setAttribute('role', 'alert');
+      card.appendChild(el('div', 'err-title', title || 'The setup could not be saved'));
+      card.appendChild(el('div', 'err-state', String(message || '')));
+      return card;
+    }
+
+    function renderPrivateWizard() {
+      var p = privatePrep;
+      if (!p || !p.root || !p.root.isConnected) return;
+      var box = p.box;
+      var titleEl = box.querySelector('.modal-head h3');
+      var root = p.root;
+      root.replaceChildren();
+      if (p.step === 'loading' || (!p.data && p.busy)) {
+        if (titleEl) titleEl.textContent = 'Private session';
+        root.appendChild(el('p', 'field-hint', 'Preparing the masked copy…'));
+        var footWait = el('div', 'modal-foot');
+        footWait.appendChild(plainButton('btn-secondary', 'Cancel', function () { cancelPrivatePrep(); }));
+        root.appendChild(footWait);
+        return;
+      }
+      if (!p.data) {
+        if (titleEl) titleEl.textContent = 'Private session';
+        root.appendChild(privateErrorCard(p.error || 'The folder could not be prepared.', 'The folder could not be prepared'));
+        var footErr = el('div', 'modal-foot');
+        footErr.appendChild(plainButton('btn-secondary', 'Cancel', function () { cancelPrivatePrep(); }));
+        footErr.appendChild(plainButton('btn-primary', 'Try again', function () { privateRetryPrepare(); }));
+        root.appendChild(footErr);
+        return;
+      }
+      if (p.error) root.appendChild(privateErrorCard(p.error));
+
+      if (p.step === 'headers') {
+        if (titleEl) titleEl.textContent = 'Confirm headers';
+        root.appendChild(el('p', 'field-hint', 'Check that each row is the heading of its table. The agent sees the headings of approved tables. A table left hidden gives the agent nothing from it.'));
+        var tables = Array.isArray(p.data.unconfirmed_tables) ? p.data.unconfirmed_tables : [];
+        var tableList = el('div', 'private-list');
+        tables.forEach(function (table) {
+          var place = table.place || {};
+          var row = el('div', 'private-row');
+          var head = el('div', 'private-row-head');
+          var where = String(place.file || '') + (place.sheet ? ' · ' + place.sheet : '');
+          head.append(el('strong', 'private-row-title', where), el('span', 'meta-chip', 'Row ' + (table.header_row || 1)));
+          row.appendChild(head);
+          var examples = el('div', 'private-examples');
+          var headings = Array.isArray(table.headings) ? table.headings : [];
+          if (headings.length) {
+            headings.forEach(function (word, i) {
+              if (i) examples.appendChild(document.createTextNode(' · '));
+              examples.appendChild(el('span', '', word === '' ? '(empty)' : word));
+            });
+          } else examples.textContent = 'No headings found in the row.';
+          row.appendChild(examples);
+          tableList.appendChild(row);
+        });
+        root.appendChild(tableList);
+        var footH = el('div', 'modal-foot');
+        var cancelH = plainButton('btn-secondary', 'Cancel', function () { cancelPrivatePrep(); });
+        var places = tables.map(function (table) { return table.place; });
+        var hiddenBtn = plainButton('btn-secondary', 'Leave hidden', function () {
+          privateAnswer('/api/private/hidden', { tables: places });
+        });
+        var approveBtn = plainButton('btn-primary', p.busy ? 'Saving…' : 'Approve headers', function () {
+          privateAnswer('/api/private/headers', { tables: places });
+        });
+        if (p.busy) { cancelH.disabled = hiddenBtn.disabled = approveBtn.disabled = true; }
+        footH.append(cancelH, hiddenBtn, approveBtn);
+        root.appendChild(footH);
+      } else if (p.step === 'columns') {
+        if (titleEl) titleEl.textContent = 'What is in these columns?';
+        root.appendChild(el('p', 'field-hint', 'Choose what each column holds. Hidden columns stay as codes for the agent. Open columns reach the agent as they are.'));
+        var columnsToAsk = privateColumnsToAsk(p.data);
+        var columnList = el('div', 'private-list');
+        var COLUMN_OPTIONS = [['person', 'Person'], ['company', 'Company'], ['code', 'Hide'], ['keep', 'Open']];
+        columnsToAsk.forEach(function (column) {
+          var row = el('div', 'private-row');
+          row.appendChild(el('strong', 'private-row-title', column.name));
+          var ex = el('div', 'private-examples');
+          var examples = Array.isArray(column.examples) ? column.examples : [];
+          if (examples.length) {
+            examples.forEach(function (value, i) {
+              if (i) ex.appendChild(document.createTextNode(' · '));
+              ex.appendChild(el('span', '', value === '' ? '(empty)' : value));
+            });
+          } else ex.textContent = 'No examples';
+          row.appendChild(ex);
+          var seg = el('div', 'segmented private-options');
+          seg.setAttribute('role', 'group');
+          seg.setAttribute('aria-label', 'What the column ' + column.name + ' holds');
+          var current = p.columnAnswers[column.name] || privateDefaultHolds(column);
+          p.columnAnswers[column.name] = current;
+          COLUMN_OPTIONS.forEach(function (option) {
+            var b = el('button', 'seg-btn', option[1]);
+            b.type = 'button';
+            b.dataset.option = option[0];
+            b.setAttribute('aria-pressed', String(current === option[0]));
+            b.disabled = !!p.busy;
+            b.addEventListener('click', function () {
+              p.columnAnswers[column.name] = option[0];
+              seg.querySelectorAll('button').forEach(function (one) {
+                one.setAttribute('aria-pressed', String(one.dataset.option === option[0]));
+              });
+            });
+            seg.appendChild(b);
+          });
+          row.appendChild(seg);
+          columnList.appendChild(row);
+        });
+        root.appendChild(columnList);
+        var footC = el('div', 'modal-foot');
+        var cancelC = plainButton('btn-secondary', 'Cancel', function () { cancelPrivatePrep(); });
+        var saveC = plainButton('btn-primary', p.busy ? 'Saving…' : 'Save answers', function () {
+          var answers = columnsToAsk.map(function (column) {
+            return { column: column.name, holds: p.columnAnswers[column.name] || privateDefaultHolds(column) };
+          });
+          privateAnswer('/api/private/columns', { answers: answers });
+        });
+        if (p.busy) { cancelC.disabled = saveC.disabled = true; }
+        footC.append(cancelC, saveC);
+        root.appendChild(footC);
+      } else if (p.step === 'names') {
+        if (titleEl) titleEl.textContent = 'Are these names?';
+        root.appendChild(el('p', 'field-hint', 'Mark each word that Dingo found in the masked copy. A name is hidden from the agent. This list stays on this screen and is not saved.'));
+        var openNames = (p.data.names && Array.isArray(p.data.names.open)) ? p.data.names.open : [];
+        var nameList = el('div', 'private-list');
+        var NAME_OPTIONS = [['person', 'Person'], ['company', 'Company'], ['harmless', 'Not a name']];
+        var updateNameSave = function () {};
+        openNames.forEach(function (item) {
+          var row = el('div', 'private-row');
+          var head = el('div', 'private-row-head');
+          head.append(el('strong', 'private-row-title', item.name), el('span', 'meta-chip', plural(Number(item.places) || 0, 'place')));
+          row.appendChild(head);
+          var example = item.example || {};
+          var sentence = [example.before || '', example.name || item.name, example.after || ''].join(' ').replace(/\s+/g, ' ').trim();
+          row.appendChild(el('div', 'private-examples private-example-sentence', sentence));
+          var seg = el('div', 'segmented private-options');
+          seg.setAttribute('role', 'group');
+          seg.setAttribute('aria-label', 'What ' + item.name + ' is');
+          NAME_OPTIONS.forEach(function (option) {
+            var b = el('button', 'seg-btn', option[1]);
+            b.type = 'button';
+            b.dataset.option = option[0];
+            b.setAttribute('aria-pressed', String(p.nameAnswers[item.name] === option[0]));
+            b.disabled = !!p.busy;
+            b.addEventListener('click', function () {
+              p.nameAnswers[item.name] = option[0];
+              seg.querySelectorAll('button').forEach(function (one) {
+                one.setAttribute('aria-pressed', String(one.dataset.option === option[0]));
+              });
+              updateNameSave();
+            });
+            seg.appendChild(b);
+          });
+          row.appendChild(seg);
+          nameList.appendChild(row);
+        });
+        root.appendChild(nameList);
+        var footN = el('div', 'modal-foot');
+        var cancelN = plainButton('btn-secondary', 'Cancel', function () { cancelPrivatePrep(); });
+        var saveN = plainButton('btn-primary', p.busy ? 'Saving…' : 'Save answers', function () {
+          var answers = openNames.map(function (item) { return { name: item.name, answer: p.nameAnswers[item.name] }; });
+          privateAnswer('/api/private/names', { answers: answers });
+        });
+        updateNameSave = function () {
+          saveN.disabled = !!p.busy || openNames.some(function (item) { return !p.nameAnswers[item.name]; });
+        };
+        updateNameSave();
+        if (p.busy) { cancelN.disabled = saveN.disabled = true; }
+        footN.append(cancelN, saveN);
+        root.appendChild(footN);
+      } else {
+        if (titleEl) titleEl.textContent = 'Private session';
+        var summary = el('div', 'private-summary');
+        summary.appendChild(el('p', 'field-hint', 'The masked copy is ready. Real names show only on this screen and in your own folder.'));
+        var work = el('div', 'private-work');
+        work.appendChild(el('span', 'field-hint', 'The copy the agent sees'));
+        work.appendChild(el('code', 'mono private-work-path', String(p.data.work || '')));
+        if (p.data.work) {
+          var copyPathBtn = plainButton('quiet-btn', 'Copy path', function () {
+            navigator.clipboard.writeText(String(p.data.work)).then(function () { toast('Path copied'); }).catch(function () { toast('Could not copy the path', 'error'); });
+          });
+          copyPathBtn.style.alignSelf = 'flex-start';
+          work.appendChild(copyPathBtn);
+        }
+        summary.appendChild(work);
+        var report = p.data.report || {};
+        var written = Number(report.written) || 0;
+        var facts = el('dl', 'private-facts');
+        function addFact(name, value) {
+          var row = el('div');
+          row.append(el('dt', '', name), el('dd', '', value));
+          facts.appendChild(row);
+        }
+        addFact('Files ready', plural(written, 'file') + (Number(report.free_text) ? ' (' + Number(report.free_text) + ' with free text)' : ''));
+        summary.appendChild(facts);
+        var notCopied = [];
+        if (Array.isArray(report.refused)) report.refused.forEach(function (pair) { notCopied.push([String(pair[0] || ''), String(pair[1] || 'not copied')]); });
+        if (Array.isArray(report.dropped)) report.dropped.forEach(function (pair) { notCopied.push([String(pair[0] || ''), String(pair[1] || 'left out of the workbook')]); });
+        if (Array.isArray(report.left_out)) report.left_out.forEach(function (name) { notCopied.push([String(name), 'hidden files and links are never copied']); });
+        if (notCopied.length) {
+          var notBox = el('div', 'agent-notice');
+          notBox.appendChild(el('strong', '', 'Not copied'));
+          notCopied.forEach(function (pair) { notBox.appendChild(el('span', '', pair[0] + ' — ' + pair[1])); });
+          summary.appendChild(notBox);
+        }
+        var leftRows = Array.isArray(report.left) ? report.left : [];
+        var totalLeft = 0;
+        var leftList = el('div', 'private-left-list');
+        leftRows.forEach(function (one) {
+          var inside = Number(one.inside) || 0, tiny = Number(one.tiny) || 0, unnamed = Number(one.unnamed) || 0, alone = Number(one.alone) || 0;
+          var total = inside + tiny + unnamed + alone;
+          if (!total) return;
+          totalLeft += total;
+          var parts = [];
+          if (inside) parts.push(plural(inside, 'place') + ' inside another word');
+          if (tiny) parts.push(plural(tiny, 'short value'));
+          if (unnamed) parts.push(plural(unnamed, 'single word'));
+          if (alone) parts.push(plural(alone, 'first or last name'));
+          leftList.appendChild(el('div', 'private-left-row', String(one.file || '') + ' — ' + parts.join(', ')));
+        });
+        if (totalLeft > 0) {
+          var leftNotice = el('div', 'agent-notice');
+          leftNotice.setAttribute('role', 'status');
+          leftNotice.appendChild(el('strong', '', 'Some names may still show in the copy'));
+          leftNotice.appendChild(el('span', '', 'Dingo found ' + plural(totalLeft, 'place') + ' in the copy that may still show a name. The words are not listed here. There can be others that Dingo does not recognize.'));
+          leftNotice.appendChild(leftList);
+          summary.appendChild(leftNotice);
+        }
+        root.appendChild(summary);
+        var footS = el('div', 'modal-foot');
+        var cancelS = plainButton('btn-secondary', 'Cancel', function () { cancelPrivatePrep(); });
+        var useBtn = plainButton('btn-primary', 'Use this copy', function () {
+          var cur = privatePrep;
+          if (!cur || !cur.ready) return;
+          cur.keepOnClose = true;
+          if (cur.root) cur.root.replaceChildren();
+          closeModal(cur.token);
+          cur.box = null;
+          cur.root = null;
+          renderWelcomeStatus();
+          document.getElementById('main-input').focus();
+        });
+        if (!p.ready || p.busy) useBtn.disabled = true;
+        footS.append(cancelS, useBtn);
+        root.appendChild(footS);
+      }
+      associateFieldLabels(root);
+    }
+
     function beginSession(projectRoot) {
+      if (privatePrep) cancelPrivatePrep();
       state.draftProject = projectRoot !== undefined
         ? (String(projectRoot || '').trim() || state.cwd || '.')
         : getProjectRoot();
@@ -7835,6 +8332,7 @@
 
     function selectRun(runId) {
       if (dictation && runId !== state.selectedId) cancelDictation();
+      if (runId && privatePrep && privatePrep.on) cancelPrivatePrep();
       if (runId) { state.draftProject = null; state.meetingDraft = null; }
       var changed = state.selectedId !== runId;
       var begun = !!starting && !!runId && starting.runId === runId;
@@ -7887,7 +8385,7 @@
         state.diffReviewLoaded = false;
         state.diffCollapsed = {};
         paintDiffNotes();
-        state.details = { verifications: [], todos: [], checkpoints: [] };
+        state.details = { verifications: [], todos: [], checkpoints: [], results: [], results_error: null };
         state.retrospective = null;
         state.retrospectiveLoading = false;
         state.retrospectiveError = null;
@@ -7940,6 +8438,7 @@
       if (!cur && SESSION_TABS.indexOf(state.activeTab) > 0) setActiveTab('chat');
       if (cur && state.page !== 'session') setActiveTab('chat');
       document.getElementById('session-tabs').hidden = !cur || state.page !== 'session';
+      document.getElementById('toggle-right-btn').hidden = !cur || state.page !== 'session';
 
       showTarget();
       autoToggleAgentMap(cur);
@@ -8028,6 +8527,7 @@
       var acts = document.getElementById('run-actions');
       var cur = getRun(state.selectedId);
       nameTab();
+      renderPrivateNotice();
       if (!cur) {
         hdr.textContent = '';
         hdr.__sig = null;
@@ -8038,7 +8538,7 @@
         return;
       }
       hdr.hidden = state.page !== 'session';
-      var headerSig = [cur.id, cur.name, cur.status, cur.branch, cur.project_root, cur.trigger || '', state.uiMode, state.evFilter, sessionTitle(cur)].join('~');
+      var headerSig = [cur.id, cur.name, cur.status, cur.branch, cur.project_root, cur.trigger || '', state.uiMode, state.evFilter, sessionTitle(cur), cur.private ? 1 : 0, cur.private_folder || '', cur.names_hidden || ''].join('~');
       renderStatusStrip();
       if (hdr.__sig === headerSig) return;
       hdr.__sig = headerSig;
@@ -8049,10 +8549,15 @@
       title.title = titleText;
       if (cur.trigger !== 'bot_chat') {
         var project = el('span', 'crumb-project', projectName(cur));
-        project.title = cur.project_root || '';
+        project.title = cur.private ? projectName(cur) : (cur.project_root || '');
         hdr.append(project, el('span', 'crumb-slash', '/'));
       }
       hdr.append(title);
+      if (cur.private) {
+        var privateChip = el('span', 'micro-chip', 'Private');
+        privateChip.title = 'Private session: the agent works on a masked copy';
+        hdr.append(privateChip);
+      }
 
       acts.replaceChildren();
       if (cur.branch && (cur.status === 'ready_for_merge' || cur.status === 'completed')) {
@@ -11259,16 +11764,20 @@
         state.details = {
           verifications: data.verifications || [],
           todos: data.todos || [],
-          checkpoints: data.checkpoints || []
+          checkpoints: data.checkpoints || [],
+          results: data.results || [],
+          results_error: data.results_error || null
         };
         var n = state.details.verifications.length + state.details.todos.length + state.details.checkpoints.length;
         document.getElementById('count-checks').textContent = n ? String(n) : '';
         renderChecks();
+        renderPrivateResults();
         drawProof();
       }).catch(function (err) {
         if (request !== checksRequest || state.selectedId !== runId) return;
         document.getElementById('count-checks').textContent = '';
-        state.details = { verifications: [], todos: [], checkpoints: [] };
+        state.details = { verifications: [], todos: [], checkpoints: [], results: [], results_error: null };
+        renderPrivateResults();
         document.getElementById('checks-stack').textContent = 'Unable to load checks: ' + err.message;
       });
     }
@@ -13555,6 +14064,54 @@
       box.replaceChildren(el('h3', '', 'Session'), list);
     }
 
+    function renderPrivateResults() {
+      var box = document.getElementById('run-results');
+      if (!box) return;
+      var run = getRun(state.selectedId);
+      var results = (state.details && Array.isArray(state.details.results)) ? state.details.results : [];
+      var error = state.details && state.details.results_error;
+      if (!run || !run.private) {
+        box.hidden = true;
+        box.__sig = null;
+        box.replaceChildren();
+        return;
+      }
+      box.hidden = false;
+      var sig = JSON.stringify([run.id, results, error || null]);
+      if (box.__sig === sig) return;
+      box.__sig = sig;
+      var title = el('h3', '', 'Results back in your folder');
+      if (results.length) title.appendChild(el('span', 'count', results.length));
+      box.replaceChildren(title);
+      if (error) box.appendChild(el('p', '', String(error)));
+      if (!results.length) {
+        if (!error) box.appendChild(el('p', '', 'No results have come back yet.'));
+        return;
+      }
+      results.forEach(function (turn) {
+        var body = el('div', 'private-turn');
+        var when = turn.at_ms ? messageTime(turn.at_ms) : '';
+        var brought = turn.brought || {};
+        if (brought.state === 'missing') {
+          body.appendChild(el('p', '', 'Results were not brought back' + (when ? ' at ' + when : '') + '.' + (brought.why ? ' ' + brought.why : '')));
+        } else {
+          var written = Array.isArray(brought.written) ? brought.written : [];
+          body.appendChild(el('p', '', (when ? when + ': ' : '') + plural(written.length, 'file') + ' came back' + (written.length ? ' to your folder.' : '.')));
+          if (brought.folder) body.appendChild(el('div', 'private-results-files', 'Saved in ' + String(brought.folder)));
+          if (written.length) body.appendChild(el('div', 'private-results-files', written.join(', ')));
+          (Array.isArray(brought.not_returned) ? brought.not_returned : []).forEach(function (pair) {
+            body.appendChild(el('p', '', 'Not returned: ' + String(pair[0] || '') + ' — ' + String(pair[1] || '')));
+          });
+          (Array.isArray(brought.unknown) ? brought.unknown : []).forEach(function (pair) {
+            body.appendChild(el('p', '', 'Unknown code kept in ' + String(pair[0] || '') + ': ' + String(pair[1] || '')));
+          });
+          if (Array.isArray(brought.deleted) && brought.deleted.length) body.appendChild(el('p', '', 'The agent deleted: ' + brought.deleted.join(', ')));
+          if (Array.isArray(brought.changed_originals) && brought.changed_originals.length) body.appendChild(el('p', '', 'Changed in your folder since the copy: ' + brought.changed_originals.join(', ')));
+        }
+        box.appendChild(body);
+      });
+    }
+
     function renderFileSummary(files, emptyLabel) {
       var box = document.getElementById('file-summary');
       var signature = JSON.stringify([files.map(function (f) { return [f.name, f.add, f.del]; }), emptyLabel]);
@@ -15107,7 +15664,12 @@
       state.runs = state.runs.filter(function (r) { return r.id !== run.id; });
       renderSidebar();
       apiPost('/api/runs/' + encodeURIComponent(run.id) + '/delete', { force: !!force })
-        .then(function () { drafts.delete(run.id); dropDiffDesk(run.id); })
+        .then(function (r) {
+          drafts.delete(run.id);
+          dropDiffDesk(run.id);
+          delete privateLeft[run.id];
+          if (r && r.stays) toast(String(r.stays), 'notice');
+        })
         .catch(function (e) {
           delete deletingRuns[run.id];
           if (queue) {
@@ -15602,6 +16164,17 @@
       var rawText = inp.value.trim();
       var text = resolveAttachmentPrompt(rawText, attached);
       var quoted = activeQuoteList();
+      var privateDraft = !destination && privatePrep && privatePrep.on;
+      var selectedRun = destination ? getRun(destination) : null;
+      if (privateDraft && (!privatePrep.ready || !privatePrep.session)) {
+        if (!privatePrep.busy) privateOpenWizard();
+        toast('Finish the private setup first.');
+        return;
+      }
+      if ((privateDraft || (selectedRun && selectedRun.private)) && attached.length) {
+        toast(PRIVATE_ATTACH_REFUSED, 'error');
+        return;
+      }
       function recoverDraft() {
         var current = destination === state.selectedId;
         var newer = current ? inp.value : drafts.get(destination);
@@ -15854,7 +16427,13 @@
       } else {
         var directBot = state.directBotDraftId ? botForId(state.directBotDraftId) : null;
         var meetingDraft = state.meetingDraft || null;
-        var startPayload = {
+        var privateStart = !!(privatePrep && privatePrep.on && privatePrep.ready && privatePrep.session);
+        var startPayload = privateStart && !directBot && !meetingDraft ? {
+          project_root: privatePrep.folder || getProjectRoot(),
+          private_session: privatePrep.session,
+          prompt: text,
+          provider: 'claude'
+        } : {
           project_root: getProjectRoot(),
           prompt: text,
           role_name: planMode ? 'scout' : 'alpha',
@@ -15877,20 +16456,27 @@
           }
           startPayload.trigger = 'meeting_notes';
         }
-        showStarting(text, startPayload.role_name);
+        showStarting(text, startPayload.role_name || 'alpha');
         chatEnd.go();
         sendOff('prompt', document.getElementById('timeline'), chatEnd, from);
         setComposerMode();
         apiPost('/api/runs', startPayload).then(function (r) {
           if (starting) starting.runId = r.run_id;
           prompt.run = r.run_id;
+          if (privateStart) {
+            rememberPrivateLeft(r.run_id, r.left);
+            privatePrep = null;
+            setPrivateSwitch(false);
+            renderWelcomeStatus();
+            renderPrivateNotice();
+          }
           if (directBot) state.directBotDraftId = null;
           if (meetingDraft) {
             if (r.run_id && meetingDraft.fileName) rememberMeetingChat(meetingDraft.fileName, r.run_id);
             state.meetingDraft = null;
           }
           pollRuns().then(function () {
-            if (r.run_id && (!state.selectedId || directBot || meetingDraft)) selectRun(r.run_id);
+            if (r.run_id && (!state.selectedId || directBot || meetingDraft || privateStart)) selectRun(r.run_id);
             else if (starting) selectRun(null);
           });
         }).catch(function (e) {
@@ -16119,6 +16705,7 @@
 
     var subEventRequest = 0;
     var modalToken = 0;
+    var modalCloseHooks = {};
     function markModalDirty(e) {
       var target = e && e.target;
       if (target && target.matches && target.matches('input, textarea, select')) {
@@ -16133,6 +16720,7 @@
     }
     function openModal(title, buildBody) {
       var opener = document.activeElement;
+      delete modalCloseHooks[modalToken];
       var token = ++modalToken;
       var back = document.getElementById('modal-backdrop');
       var box = document.getElementById('modal-box');
@@ -16179,6 +16767,9 @@
       }
       state.modalReturnFocus = [];
       if (returnTo) returnTo.focus();
+      var hook = modalCloseHooks[modalToken];
+      delete modalCloseHooks[modalToken];
+      if (hook) hook();
     }
 
     function verificationLabel(v) {
@@ -18016,7 +18607,7 @@
         lastRunsOkAt = Date.now();
         setPollOffline(false);
         var previousSignature = state.runs.map(function (r) {
-          return [r.id, r.updated_at_ms, r.status, r.name, !!r.private, JSON.stringify(r.routing)].join(':');
+          return [r.id, r.updated_at_ms, r.status, r.name, !!r.private, r.private_folder || '', r.names_hidden || '', JSON.stringify(r.routing)].join(':');
         }).join('|');
         state.runs = (data.runs || []).filter(function (r) { return !deletingRuns[r.id]; });
         sortKeptWords();
@@ -18030,7 +18621,7 @@
           }
         });
         var nextSignature = state.runs.map(function (r) {
-          return [r.id, r.updated_at_ms, r.status, r.name, !!r.private, JSON.stringify(r.routing)].join(':');
+          return [r.id, r.updated_at_ms, r.status, r.name, !!r.private, r.private_folder || '', r.names_hidden || '', JSON.stringify(r.routing)].join(':');
         }).join('|');
         if (state.search.trim() && nextSignature !== previousSignature) {
           // New or updated runs may add event text; drop the cached hits for the same query, but
@@ -19128,6 +19719,11 @@
         btn.addEventListener('click', function () {
           applyWelcomeScenario(parseInt(btn.getAttribute('data-welcome-scenario'), 10) || 0);
         });
+      });
+      var privateToggle = document.getElementById('private-toggle');
+      if (privateToggle) privateToggle.addEventListener('click', function () {
+        if (privatePrep && privatePrep.on) cancelPrivatePrep();
+        else beginPrivatePrep();
       });
     })();
     document.getElementById('spawn-subagent-btn').addEventListener('click', function () {
@@ -21852,6 +22448,7 @@
       }
       if (!images.length) return; /* plain text paste keeps working */
       e.preventDefault();
+      if (privateSessionNow()) { toast(PRIVATE_ATTACH_REFUSED, 'error'); return; }
       var ta = e.currentTarget;
       images.forEach(function (blob) { uploadAttachment(blob, ta); });
     });
@@ -21870,12 +22467,12 @@
       card.addEventListener('dragenter', function (e) {
         if (!hasFiles(e)) return;
         e.preventDefault();
-        card.classList.add('drag-over');
+        if (!privateSessionNow()) card.classList.add('drag-over');
       });
       card.addEventListener('dragover', function (e) {
         if (!hasFiles(e)) return;
         e.preventDefault();
-        e.dataTransfer.dropEffect = 'copy';
+        if (!privateSessionNow()) e.dataTransfer.dropEffect = 'copy';
       });
       card.addEventListener('dragleave', function (e) {
         if (!hasFiles(e)) return;
@@ -21885,6 +22482,11 @@
         if (!hasFiles(e)) return;
         e.preventDefault();
         card.classList.remove('drag-over');
+        if (privateSessionNow()) {
+          var hadImage = Array.prototype.some.call(e.dataTransfer.files || [], isImageFile);
+          if (hadImage) toast(PRIVATE_ATTACH_REFUSED, 'error');
+          return;
+        }
         var files = e.dataTransfer.files;
         for (var i = 0; i < files.length; i++) {
           if (isImageFile(files[i])) uploadAttachment(files[i], ta);
@@ -24513,7 +25115,8 @@
     var imageFile = document.getElementById('image-file');
     imageFile.onchange = function () {
       var file = imageFile.files[0];
-      if (isImageFile(file)) uploadAttachment(file, document.getElementById('main-input'));
+      if (privateSessionNow()) { if (file) toast(PRIVATE_ATTACH_REFUSED, 'error'); }
+      else if (isImageFile(file)) uploadAttachment(file, document.getElementById('main-input'));
       else if (file) toast('Choose a PNG or JPEG file', 'error');
       imageFile.value = '';
     };

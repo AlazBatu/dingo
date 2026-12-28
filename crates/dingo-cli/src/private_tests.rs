@@ -186,6 +186,7 @@ fn the_page_gets_the_real_names_and_the_store_does_not() {
         (&run["private"], &run["names_hidden"]),
         (&json!(true), &Value::Null)
     );
+    assert_eq!(run["private_folder"], "real");
     assert_eq!(run["id"], "run-1");
 
     let steer = |text: &str| {

@@ -2879,6 +2879,7 @@ fn shown_run_json(data_dir: &Path, run: &RunRecord) -> serde_json::Value {
     if view.is_private() {
         json["private"] = serde_json::json!(true);
         json["names_hidden"] = serde_json::json!(view.names_are_hidden());
+        json["private_folder"] = serde_json::json!(view.folder_name());
     }
     json
 }
