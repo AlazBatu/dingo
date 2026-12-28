@@ -19,6 +19,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
+use crate::private_workspace::resolve;
+
 /// Closed folders. Empty unless somebody asks for more.
 #[derive(Debug, Clone, Default)]
 pub struct PrivateFolders(Arc<Inner>);
@@ -27,6 +29,7 @@ pub struct PrivateFolders(Arc<Inner>);
 struct Inner {
     /// Each by the path the system has for it.
     folders: Vec<Closed>,
+    records: Records,
     /// The end of every Seatbelt profile.
     rules: String,
 }
@@ -35,6 +38,32 @@ struct Inner {
 struct Closed {
     path: PathBuf,
     id: Id,
+}
+
+/// Places where a copy of a private file can lie, by the path the system has for each.
+#[derive(Debug, Default)]
+struct Records {
+    /// Files and folders, also some that are not there yet.
+    closed: Vec<PathBuf>,
+    /// What stays open inside of them.
+    open: Vec<PathBuf>,
+}
+
+impl Records {
+    fn hold(&self, path: &Path) -> bool {
+        if self.closed.is_empty() {
+            return false;
+        }
+        let Ok(real) = resolve(path) else {
+            return true;
+        };
+        // The nearest one decides.
+        let decides = |place: &Path| {
+            let is_open = self.open.iter().any(|open| open == place);
+            (is_open || self.closed.iter().any(|closed| closed == place)).then_some(!is_open)
+        };
+        real.ancestors().find_map(decides).unwrap_or(false)
+    }
 }
 
 /// The volume and the number of a file on it. Another spelling, a link and a new place of the
@@ -125,8 +154,31 @@ impl PrivateFolders {
         }
         names.all_inside()?;
         let rules = rules_for(&closed)?;
-        let folders = closed;
-        Ok(Self(Arc::new(Inner { folders, rules })))
+        Ok(Self(Arc::new(Inner {
+            folders: closed,
+            records: Records::default(),
+            rules,
+        })))
+    }
+
+    /// Closes `closed` as well, files and folders where copies of a private file can lie, except for
+    /// what is in `open`. Only their paths count. Nobody looks for second names of their files or
+    /// for Git histories, since Dingo's own data has files of every project.
+    pub fn with_records(self, closed: &[PathBuf], open: &[PathBuf]) -> Result<Self, String> {
+        let real = |paths: &[PathBuf]| -> Result<Vec<PathBuf>, String> {
+            let real = |path: &PathBuf| resolve(path).map_err(|err| cannot_look(path, &err));
+            paths.iter().map(real).collect()
+        };
+        let records = Records {
+            closed: real(closed)?,
+            open: real(open)?,
+        };
+        let rules = format!("{}{}", self.rules()?, rules_for_records(&records)?);
+        Ok(Self(Arc::new(Inner {
+            folders: self.0.folders.clone(),
+            records,
+            rules,
+        })))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -138,6 +190,9 @@ impl PrivateFolders {
     pub fn holds(&self, path: &Path) -> bool {
         if self.is_empty() {
             return false;
+        }
+        if self.0.records.hold(path) {
+            return true;
         }
         let mut there = path;
         let real = loop {
@@ -268,10 +323,8 @@ impl PrivateFolders {
     pub(super) fn rules(&self) -> Result<&str, String> {
         for one in self.0.folders.iter() {
             if Closed::at(&one.path).as_ref() != Ok(one) {
-                return Err(format!(
-                    "The private folder {} was moved or replaced, so it is no longer closed. Nothing was started. Start the session again.",
-                    one.path.display()
-                ));
+                // The user sees this in the session, and so can the agent.
+                return Err("A private folder was moved or replaced, so it is no longer closed. Nothing was started. Start the session again.".to_owned());
             }
         }
         Ok(&self.0.rules)
@@ -285,7 +338,8 @@ impl PrivateFolders {
         }
         let rules = self.rules().map_err(io::Error::other)?;
         let profile = cmd.get_args().nth(1).and_then(|arg| arg.to_str());
-        if cmd.get_program() == super::SANDBOX_EXEC && profile.is_some_and(|it| it.contains(rules))
+        if cmd.get_program() == super::sandbox_exec()
+            && profile.is_some_and(|it| it.contains(rules))
         {
             return Ok(());
         }
@@ -338,7 +392,46 @@ fn rules_for(closed: &[Closed]) -> Result<String, String> {
     Ok(rules)
 }
 
+/// Closes the records, and in those that have something open the way to it as well: a program may
+/// ask what these folders are, as it does for each part of a path, but not what else is in them.
+fn rules_for_records(records: &Records) -> Result<String, String> {
+    use std::fmt::Write;
+    let mut rules = String::new();
+    for closed in &records.closed {
+        let inside = records.open.iter().filter(|open| open.starts_with(closed));
+        let mut not = String::new();
+        let mut way = BTreeSet::new();
+        for open in inside {
+            let _ = write!(not, " (require-not (subpath {}))", quoted(open)?);
+            let around = open.ancestors().skip(1);
+            way.extend(around.take_while(|dir| dir.starts_with(closed)));
+        }
+        for folder in &way {
+            let _ = write!(not, " (require-not (literal {}))", quoted(folder)?);
+        }
+        let path = quoted(closed)?;
+        let _ = writeln!(
+            rules,
+            "(deny file* process-exec* (require-all (subpath {path}){not}))"
+        );
+        for folder in way {
+            let path = quoted(folder)?;
+            let _ = writeln!(
+                rules,
+                "(deny file-read-data file-read-xattr file-write* file-clone (literal {path}))"
+            );
+        }
+    }
+    Ok(rules)
+}
+
 const CLOSED: &str = "this lies in a private folder, which is closed for this session";
+
+/// Like [`fs::read`], for a file in Dingo's own data folder, which is closed for a private session
+/// itself. Only for what Dingo needs to know, never for the agent.
+pub(crate) fn read_own_file(path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
+    fs::read(path)
+}
 
 /// Like [`fs::read`], for a file that an agent can have replaced with a link: every file of a project.
 pub(crate) fn read_file(path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
@@ -382,7 +475,7 @@ pub(crate) fn confined(cmd: Command) -> io::Result<Command> {
     if rules.is_empty() {
         return Ok(cmd);
     }
-    let mut wrapped = Command::new(super::SANDBOX_EXEC);
+    let mut wrapped = Command::new(super::sandbox_exec());
     wrapped
         .arg("-p")
         .arg(format!("(version 1)\n(allow default)\n{rules}"))
@@ -406,7 +499,7 @@ fn supported() -> Result<(), String> {
         "macos" if super::sandbox_exec_available() => Ok(()),
         "macos" => Err(format!(
             "Dingo cannot close a private folder: {} is missing. {NOT_STARTED}",
-            super::SANDBOX_EXEC
+            super::sandbox_exec()
         )),
         "linux" => Err(format!(
             "Dingo cannot close a private folder on Linux yet: the sandbox there can only allow folders, not close one. {NOT_STARTED}"

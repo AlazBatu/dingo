@@ -52,6 +52,7 @@ pub use results::Results;
 
 use crate::config::{resolve_data_dir, user_home_dir};
 use crate::sandbox::PrivateFolders;
+pub(crate) use files::resolve;
 use files::{private_folder, Hashes};
 use questions::Questions;
 use record::Record;
@@ -115,6 +116,49 @@ pub enum Error {
 pub struct PrivateWorkspaces {
     data: PathBuf,
     keys: KeySource,
+}
+
+/// The private session that a folder belongs to.
+pub(crate) struct Found {
+    pub session: String,
+    /// An agent may only start while these are closed.
+    pub closed: Vec<PathBuf>,
+    /// The masked copy.
+    pub work: PathBuf,
+    /// The data folder with the session.
+    pub data: PathBuf,
+}
+
+/// Asks [`PrivateWorkspaces::locked`] about `dir` for every data folder that it can belong to:
+/// `data`, the one of this process, and each that lies around it, such as that of another profile.
+pub(crate) fn find(data: Option<&Path>, dir: &Path) -> Result<Option<Found>> {
+    let written = match dir.as_os_str().is_empty() {
+        true => std::path::absolute(".")?,
+        false => std::path::absolute(dir)?,
+    };
+    let real = resolve(&written)?;
+    let around = written.ancestors().chain(real.ancestors());
+    // Also when the vaults are gone.
+    let is_data = |dir: &&Path| dir.join(SECRETS).is_dir() || dir.join("state.db").is_file();
+    let around = around.filter(is_data);
+    let known = [data.map(Path::to_owned), resolve_data_dir().ok()];
+    for data in known
+        .into_iter()
+        .flatten()
+        .chain(around.map(Path::to_owned))
+    {
+        let all = PrivateWorkspaces::new(&data);
+        if let Lock::Private { session, closed } = all.locked(&written)? {
+            let work = all.work(&session);
+            return Ok(Some(Found {
+                session,
+                closed,
+                work,
+                data,
+            }));
+        }
+    }
+    Ok(None)
 }
 
 /// Whether a folder belongs to a private session.
