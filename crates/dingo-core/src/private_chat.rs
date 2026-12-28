@@ -13,6 +13,7 @@
 use std::fmt;
 use std::path::Path;
 
+use dingo_mask::chat::Edit;
 use serde::{Deserialize, Serialize};
 
 use crate::engine::EngineError;
@@ -92,6 +93,28 @@ impl UserText {
     pub fn accept(&self, data_dir: &Path, folder: &Path) -> Result<Accepted, NotSent> {
         Ok(accept_all(data_dir, folder, &[self])?.remove(0))
     }
+
+    /// Like [`accept`](Self::accept) for what the user has made of a text file in `folder`. `copy`
+    /// is the file as it is on the disk, and `names_shown` says whether the user saw the real names
+    /// in it. What is hidden there stays hidden, also a value that is too short for a message.
+    pub fn accept_edit(
+        &self,
+        data_dir: &Path,
+        folder: &Path,
+        copy: &str,
+        names_shown: bool,
+    ) -> Result<Accepted, NotSent> {
+        let Some(found) = find(Some(data_dir), folder)? else {
+            return Ok(Accepted(self.typed().into()));
+        };
+        let edit = Edit {
+            copy,
+            names_shown,
+            text: self.typed(),
+        };
+        let masked = PrivateWorkspaces::new(&found.data).mask_edit(&found.session, &edit)?;
+        Ok(Accepted::masked(masked, &found.session))
+    }
 }
 
 /// The same for several texts, which all get in or none.
@@ -119,18 +142,22 @@ pub(crate) fn accept_all(
             return Accepted(UserText::clone(text));
         }
         let masked = masked.next().expect("each new text was masked");
-        Accepted(UserText {
-            text: masked.text,
-            masked: Some(Masked {
-                session: found.session.clone(),
-                left: masked.left,
-            }),
-        })
+        Accepted::masked(masked, &found.session)
     });
     Ok(accepted.collect())
 }
 
 impl Accepted {
+    fn masked(masked: dingo_mask::chat::Masked, session: &str) -> Self {
+        Self(UserText {
+            text: masked.text,
+            masked: Some(Masked {
+                session: session.to_owned(),
+                left: masked.left,
+            }),
+        })
+    }
+
     pub fn text(&self) -> &str {
         &self.0.text
     }

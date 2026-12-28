@@ -119,7 +119,7 @@ impl Finder {
             return false;
         };
         let number = apart::is_number(&letters);
-        let is_short = letters.chars().count() < if number { 5 } else { 3 };
+        let is_short = is_too_short(&letters);
         let index = self.values.len() as u32;
         self.values.push(Value {
             label: label.to_owned(),
@@ -566,6 +566,11 @@ impl Value {
         };
         is(text) || fold::unglued(text).is_some_and(|text| is(&text))
     }
+}
+
+/// Whether folded `letters` would be found everywhere.
+pub fn is_too_short(letters: &str) -> bool {
+    letters.chars().count() < if apart::is_number(letters) { 5 } else { 3 }
 }
 
 /// The legal ending after the core of a company that ends at `at`, and where it ends.

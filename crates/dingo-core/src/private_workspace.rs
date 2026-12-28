@@ -45,7 +45,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use dingo_mask::chat::{self, Masked};
+use dingo_mask::chat::{self, Edit, Masked};
 use dingo_mask::columns::{Column, Columns, Table};
 use dingo_mask::names::List;
 use dingo_mask::{Existing, Rules, Vault};
@@ -115,10 +115,22 @@ pub enum Error {
     Place,
     #[error("The agent still works in this session. Wait until it is done, or stop it.")]
     Working,
+    /// It says itself what to do.
+    #[error("{0}")]
+    UnclearEdit(dingo_mask::Error),
     #[error("Masking failed: {0}")]
-    Mask(#[from] dingo_mask::Error),
+    Mask(dingo_mask::Error),
     #[error("Dingo could not read or write a file: {0}")]
     Io(#[from] io::Error),
+}
+
+impl From<dingo_mask::Error> for Error {
+    fn from(why: dingo_mask::Error) -> Self {
+        match why {
+            dingo_mask::Error::Unclear(_) => Self::UnclearEdit(why),
+            _ => Self::Mask(why),
+        }
+    }
 }
 
 /// The private sessions of one data folder.
@@ -407,14 +419,27 @@ impl PrivateWorkspaces {
     /// Gives `texts` of the user the pseudonyms of the copy, or none of them. The vault is opened
     /// once for all.
     pub(crate) fn mask(&self, session: &str, texts: &[&str]) -> Result<Vec<Masked>> {
+        self.with_vault(session, |rules, vault| {
+            let masked = texts.iter().map(|text| chat::mask(text, rules, vault));
+            masked.collect()
+        })
+    }
+
+    /// The same for a file of the copy that the user has changed.
+    pub(crate) fn mask_edit(&self, session: &str, edit: &Edit<'_>) -> Result<Masked> {
+        self.with_vault(session, |rules, vault| chat::mask_edit(edit, rules, vault))
+    }
+
+    fn with_vault<T>(
+        &self,
+        session: &str,
+        mask: impl FnOnce(&Rules, &mut Vault) -> dingo_mask::Result<T>,
+    ) -> Result<T> {
         let record = Record::read(&self.record_path(session)?, session)?;
         let rules = Rules::parse(&record.rules)?;
         let vault = self.vault_folder(&record.vault).join("vault");
         let mut vault = Vault::open_to_write(&vault, &self.keys)?;
-        let masked = texts
-            .iter()
-            .map(|text| chat::mask(text, &rules, &mut vault));
-        Ok(masked.collect::<dingo_mask::Result<_>>()?)
+        Ok(mask(&rules, &mut vault)?)
     }
 
     /// Where the vault of `session` lies.

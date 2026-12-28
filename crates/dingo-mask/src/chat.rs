@@ -13,6 +13,7 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
+use crate::edit::{line_number, one_line_end, Before};
 use crate::fold;
 use crate::folder::{holds_key, look};
 use crate::leak::Numbers;
@@ -64,6 +65,65 @@ impl fmt::Debug for Unmasked {
 ///
 /// An error means that the text must not go to the agent. It does not have the text in it.
 pub fn mask(text: &str, rules: &Rules, vault: &mut Vault) -> Result<Masked> {
+    mask_with(text, rules, vault, |masker| {
+        Ok(masker.free(text).unwrap_or_else(|| text.to_owned()))
+    })
+}
+
+/// A text file of the copy that the user has changed by hand.
+#[derive(Clone, Copy)]
+pub struct Edit<'a> {
+    /// The file as it is in the copy.
+    pub copy: &'a str,
+    /// Whether the user saw the real names in it, as [`unmask`] gives them, or the pseudonyms.
+    pub names_shown: bool,
+    /// What the user has made of it.
+    pub text: &'a str,
+}
+
+/// Like [`mask`] for a changed file, and stricter: whatever is hidden in the file stays hidden
+/// wherever it is now, also a value that is too short for [`mask`], such as `LG` or `42`. A short
+/// value that a rule or the user named is hidden too when it is new in this file.
+///
+/// [`Error::Unclear`] means that nobody can say which pseudonym a value has. Then, as after every
+/// error, nothing may be written.
+pub fn mask_edit(edit: &Edit<'_>, rules: &Rules, vault: &mut Vault) -> Result<Masked> {
+    let Edit { text, .. } = *edit;
+    // A field of a page has only one kind of line end.
+    let copy = match text.contains('\r') {
+        true => edit.copy.to_owned(),
+        false => one_line_end(edit.copy),
+    };
+    let before = Before::new(&copy, edit.names_shown, vault);
+    let is_same = before.shown == text;
+    let masked = mask_with(text, rules, vault, |masker| {
+        if is_same {
+            return Ok(edit.copy.to_owned());
+        }
+        masker.edited(&before, text).map_err(|places| {
+            let lines = places.into_iter().map(|at| line_number(text, at));
+            Error::Unclear(lines.collect::<BTreeSet<_>>().into_iter().collect())
+        })
+    })?;
+    // The user must find what they wrote when they open it again.
+    let back = |text: &str| one_line_end(&unmask(text, vault).text);
+    let wanted = match edit.names_shown {
+        true => one_line_end(text),
+        false => back(text),
+    };
+    if back(&masked.text) != wanted {
+        let why = "it would not come back as you wrote it";
+        return Err(Error::Text(why.to_owned()));
+    }
+    Ok(masked)
+}
+
+fn mask_with(
+    text: &str,
+    rules: &Rules,
+    vault: &mut Vault,
+    turn: impl FnOnce(&mut Masker<'_>) -> Result<String>,
+) -> Result<Masked> {
     if vault.has_key_in(text) {
         return Err(Error::Text(holds_key().0));
     }
@@ -73,7 +133,7 @@ pub fn mask(text: &str, rules: &Rules, vault: &mut Vault) -> Result<Masked> {
     masker.free(text);
     let mut search = masker.finish_learning();
     masker.start_file(0);
-    let masked = masker.free(text).unwrap_or_else(|| text.to_owned());
+    let masked = turn(&mut masker)?;
     vault.save()?;
     let seen = look(&mut search, vault, &masked, Numbers::All);
     if seen.leaks > 0 {
