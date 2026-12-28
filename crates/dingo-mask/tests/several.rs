@@ -154,14 +154,29 @@ fn joins() -> Vec<String> {
     joins
 }
 
-/// `part` with something at its start or at its end that is no part of the name. No list of the
-/// engine has the last words.
+/// What can stand beside a name and is no part of it. No list of the engine has some of the words.
+const EDGES: [&str; 28] = [
+    "1.", "1)", "(1)", "2-", "II.", "7", "2024", "%60", "60%", "№ 3", "#4", "X", "B.", "eski",
+    "yerine", "c/o", "sonra", "adına", "artık", "xqz", "brüt", "kapandı", "p.p.", "'nin", "ex",
+    "yeni", "ocak", "bay ex",
+];
+
+/// How many ways there are to put something at an edge.
+const WAYS: usize = EDGES.len() * 6;
+
+/// `part` with one of [`EDGES`] at its start or at its end: in small letters, with a capital, and
+/// all in capitals.
 fn with_an_edge(part: &str, at: usize) -> String {
-    let edges = [
-        "1.", "1)", "(1)", "2-", "II.", "7", "2024", "%60", "60%", "№ 3", "#4", "X", "B.", "eski",
-        "yerine", "c/o", "sonra", "adına", "artık", "xqz", "brüt", "kapandı", "p.p.", "'nin",
-    ];
-    let edge = edges[at / 2 % edges.len()];
+    let edge = EDGES[at / 2 % EDGES.len()];
+    let large = |text: &str| text.replace('i', "İ").to_uppercase();
+    let edge = match at / (2 * EDGES.len()) % 3 {
+        0 => edge.to_owned(),
+        1 => {
+            let first = edge.chars().next().map_or(0, char::len_utf8);
+            large(&edge[..first]) + &edge[first..]
+        }
+        _ => large(edge),
+    };
     if at.is_multiple_of(2) {
         format!("{edge} {part}")
     } else {
@@ -243,6 +258,37 @@ fn no_part_of_a_cell_is_passed_over_without_a_word() {
                     })
                     .collect();
                 checks.push((column, edged.join(join), all));
+            }
+        }
+    }
+    // Every edge with every part.
+    for (column, other, parts) in [
+        ("Yetkili", "Can Tok", people),
+        ("Müşteri", "Beko", companies),
+    ] {
+        let more = if column == "Müşteri" {
+            "Kaya A.Ş."
+        } else {
+            "Can Ö."
+        };
+        for (place, part) in parts.into_iter().chain([more]).enumerate() {
+            for way in 0..WAYS {
+                if (place + way) % 8 >= common::cases(1) {
+                    continue;
+                }
+                let part_and_edge = with_an_edge(part, way);
+                // `Ocak Su` and `E. Yeni` are written like `Ece Su` and `E. Kaya`: people have these
+                // words as their names.
+                let is_a_name = |word| ["yeni", "ocak", "bay ex"].contains(&word);
+                if ["Su", "E."].contains(&part) && is_a_name(EDGES[way / 2 % EDGES.len()]) {
+                    continue;
+                }
+                let cell = if way / 2 % 2 == 0 {
+                    format!("{other} / {part_and_edge}")
+                } else {
+                    format!("{part_and_edge}; {other}")
+                };
+                checks.push((column, cell, vec![other, part]));
             }
         }
     }
@@ -371,8 +417,9 @@ fn names_are_found_whatever_stands_at_their_edge() {
             "{name}: {line}"
         );
     }
+    // Nothing tells `Deniz Lojistik A.Ş.` from `Eski Lojistik A.Ş.`
     assert!(
-        !said.contains("Cells that can hold several names"),
+        said.contains("Cells that can hold several names: 1."),
         "{said}"
     );
 }
@@ -442,20 +489,27 @@ fn names_are_found_beside_what_belongs_to_no_name() {
     }
 }
 
-/// In capitals nothing tells a word beside the name from a word of it, so such a cell is counted.
+/// Nothing tells a word with a capital beside the name from a word of it, so the cell is counted.
 #[test]
 fn a_word_in_capitals_beside_a_name_is_counted() {
     for (cell, name) in [
         ("VESTEL / ESKİ ARÇELİK", "ARÇELİK"),
         ("Vestel / Arçelik Ocak 2024", "Arçelik"),
         ("Vestel / İptal Deniz Lojistik A.Ş.", "Deniz Lojistik"),
+        ("Vestel / Eski Kaya A.Ş.", "Kaya A.Ş."),
+        ("Vestel / Ex Arçelik", "Arçelik"),
+        ("Ex-Arçelik / Vestel", "Arçelik"),
+        ("Vestel / Güven-T-Mobile", "Güven"),
         ("eski Arçelik", "Arçelik"),
         ("1. Vestel", "Vestel"),
     ] {
         let (open, is_counted) = passed_over("Müşteri", cell, &[name]);
         assert!(is_counted, "{cell}: {open:?}");
     }
-    assert!(!passed_over("Müşteri", "Vestel / Deniz Lojistik A.Ş.", &[]).1);
+    // One word each, or both ways to write it are searched for.
+    for cell in ["Vestel / Deniz A.Ş. / LG", "1. Vestel / Arçelik 2024"] {
+        assert!(!passed_over("Müşteri", cell, &[]).1, "{cell}");
+    }
 }
 
 /// A sign without a space also stands inside a name, so the cell is counted as well.
