@@ -1,6 +1,6 @@
 //! The encrypted file that knows which pseudonym stands for which real value.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -12,14 +12,16 @@ use serde::{Deserialize, Serialize};
 use crate::detect::{Finder, Who};
 use crate::key::{random_bytes, to_hex, Key, KeySource};
 use crate::leak::{Care, Search};
+use crate::names::{Answer, Answered};
 use crate::number::Factor;
 use crate::pseudonym::{Found, Labels, Part, COMPANY, IBAN, PERSON, PHONE, TCKN};
+use crate::suspects::Harmless;
 use crate::{alias, files, fold, pseudonym, Error, Result};
 
-const MAGIC: &[u8] = b"dingo-mask vault 2\n";
-/// Before a value had several spellings. A program that only knows this one must not write a newer
-/// vault, because it would drop them.
-const MAGIC_1: &[u8] = b"dingo-mask vault 1\n";
+const MAGIC: &[u8] = b"dingo-mask vault 3\n";
+/// Before a value had several spellings, and before the vault had answers of the user. A program
+/// that only knows one of these must not write a newer vault, because it would drop them.
+const OLD_MAGIC: [&[u8]; 2] = [b"dingo-mask vault 1\n", b"dingo-mask vault 2\n"];
 const ID_BYTES: usize = 16;
 const HEADER: usize = MAGIC.len() + ID_BYTES;
 
@@ -39,6 +41,17 @@ impl Kind {
             _ => Self::Other,
         }
     }
+}
+
+/// What says that a value is worth hiding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Source {
+    /// A rule or a pattern.
+    Rule,
+    /// Nothing but its place, such as a cell without a rule.
+    File,
+    /// The user, about a word that was left in a copy, also where it is written in small letters.
+    Answer { small: bool },
 }
 
 /// Whether a value was a number or text where it was found. A workbook needs to know when the
@@ -91,6 +104,20 @@ struct Entry {
     form: Form,
     /// The rules or a pattern said what the value is, so it is searched for in free text.
     named: bool,
+    /// Only an answer of the user made it. When they take that back it stays, because older copies
+    /// have its pseudonym, but nothing searches for it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    only_answered: bool,
+    /// The user says now that it is a name. Each run asks the answers again, so that nothing is
+    /// left of one that was taken back.
+    #[serde(skip)]
+    answered: bool,
+    /// The same for where it is written in small letters.
+    #[serde(skip)]
+    small: bool,
+    /// Like `cells`, for the short forms that the user says are names now.
+    #[serde(skip)]
+    answered_cells: Vec<String>,
 }
 
 impl Entry {
@@ -109,15 +136,50 @@ impl Entry {
 
     fn add_to(&self, finder: &mut Finder, at: u32) {
         let label = pseudonym::clear(&self.label);
-        for cell in &self.cells {
-            finder.add_cell(cell, label, at, self.unclear);
+        for cell in self.all_cells() {
+            finder.add_cell(cell, label, at, self.small, self.unclear);
         }
         if self.unclear {
             return;
         }
         for spelling in std::iter::once(&self.value).chain(&self.also) {
-            finder.add(spelling, &self.label, at);
+            finder.add(spelling, &self.label, at, self.small);
         }
+    }
+
+    fn all_cells(&self) -> impl Iterator<Item = &String> {
+        self.cells.iter().chain(&self.answered_cells)
+    }
+
+    /// What says that it is a name, or nothing after the user took an answer back.
+    fn source(&self) -> Option<Source> {
+        match self {
+            Self { named: true, .. } => Some(Source::Rule),
+            Self {
+                answered: true,
+                small,
+                ..
+            } => Some(Source::Answer { small: *small }),
+            Self {
+                only_answered: true,
+                ..
+            } => None,
+            _ => Some(Source::File),
+        }
+    }
+
+    /// Adds what `source` says, and tells whether that has to be saved.
+    fn hear(&mut self, source: Source) -> bool {
+        let before = (self.named, self.only_answered);
+        match source {
+            Source::Rule => (self.named, self.only_answered) = (true, false),
+            Source::File => self.only_answered = false,
+            Source::Answer { small } => {
+                self.answered = true;
+                self.small |= small;
+            }
+        }
+        before != (self.named, self.only_answered)
     }
 
     fn parts(&mut self, part: Part) -> &mut Vec<String> {
@@ -148,6 +210,15 @@ struct Contents {
     secret: [u8; 32],
     factor: u64,
     entries: Vec<Entry>,
+    /// What the user said about words that were left in a copy, by [`fold::same_value_key`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    answers: BTreeMap<String, Kept>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Kept {
+    answered: Answered,
+    small: bool,
 }
 
 /// Counts that say nothing about the values.
@@ -157,6 +228,8 @@ pub struct Status {
     pub kinds: BTreeMap<String, usize>,
     /// Values that are too short to be looked for in free text.
     pub too_short: usize,
+    /// Words that the user called harmless.
+    pub harmless: usize,
 }
 
 /// Its `Debug` output shows no value.
@@ -206,6 +279,7 @@ impl Vault {
             secret: random_bytes()?,
             factor: Factor::from_random(u64::from_le_bytes(random_bytes()?)).stored(),
             entries: Vec::new(),
+            answers: BTreeMap::new(),
         };
         let mut vault = Self::new(path, id, key, contents, Some(lock));
         vault.key_file = keys.file();
@@ -235,7 +309,7 @@ impl Vault {
             Err(err) => return Err(err.into()),
         };
         if file.len() < HEADER + NONCE_LEN
-            || !(file.starts_with(MAGIC) || file.starts_with(MAGIC_1))
+            || !(file.starts_with(MAGIC) || OLD_MAGIC.iter().any(|old| file.starts_with(old)))
         {
             return Err(Error::VaultClosed);
         }
@@ -357,45 +431,113 @@ impl Vault {
         Ok(())
     }
 
+    /// Keeps an answer of the user for the next run. `small` tells whether they saw the name in
+    /// small letters too. Tells whether the answer says something new.
+    pub(crate) fn keep_answer(&mut self, name: &str, answer: Answer, small: bool) -> bool {
+        let key = fold::same_value_key(name);
+        let Some(kept) = self.contents.answers.get_mut(&key) else {
+            let name = name.to_owned();
+            let answered = Answered { name, answer };
+            self.contents.answers.insert(key, Kept { answered, small });
+            self.changed = true;
+            return true;
+        };
+        let is_new = kept.answered.answer != answer || small && !kept.small;
+        kept.answered.answer = answer;
+        kept.small |= small;
+        self.changed |= is_new;
+        is_new
+    }
+
+    /// Whether the user has said what `name` is, with `small` also where it is in small letters.
+    pub(crate) fn has_answer(&self, name: &str, small: bool) -> bool {
+        self.kept(name).is_some_and(|kept| kept.small || !small)
+    }
+
+    pub(crate) fn answer(&self, name: &str) -> Option<Answer> {
+        Some(self.kept(name)?.answered.answer)
+    }
+
+    fn kept(&self, name: &str) -> Option<&Kept> {
+        self.contents.answers.get(&fold::same_value_key(name))
+    }
+
+    pub(crate) fn answers(&self) -> impl Iterator<Item = &Answered> {
+        self.contents.answers.values().map(|kept| &kept.answered)
+    }
+
+    /// The names that the user confirmed, with their labels.
+    pub(crate) fn confirmed(&self) -> Vec<(String, &'static str, Source)> {
+        let kept = self.contents.answers.values();
+        let names = kept.filter_map(|kept| {
+            let source = Source::Answer { small: kept.small };
+            let Answered { name, answer } = &kept.answered;
+            Some((name.clone(), answer.label()?, source))
+        });
+        names.collect()
+    }
+
+    pub(crate) fn harmless(&self) -> Harmless {
+        let answers = self.answers();
+        let harmless = answers.filter(|one| one.answer == Answer::Harmless);
+        harmless.map(|one| one.name.as_str()).collect()
+    }
+
+    /// The labels of all values, each once.
+    pub(crate) fn own_labels(&self) -> BTreeSet<&str> {
+        let entries = self.contents.entries.iter();
+        entries.map(|entry| entry.label.as_str()).collect()
+    }
+
     /// The place of `value` in the vault, a new one when no spelling of it is known.
-    pub(crate) fn place(&mut self, value: &str, label: &str, named: bool, form: Form) -> u32 {
+    pub(crate) fn place(&mut self, value: &str, label: &str, source: Source, form: Form) -> u32 {
         let value = value.trim();
         match self.known(value, label) {
             Some(at) => {
                 let entry = &mut self.contents.entries[at as usize];
                 let form = entry.form.and(form);
-                if form != entry.form || (named && !entry.named) {
-                    entry.form = form;
-                    entry.named |= named;
-                    self.changed = true;
-                }
+                let is_new = entry.hear(source);
+                self.changed |= is_new || form != entry.form;
+                entry.form = form;
                 at
             }
             None => {
                 let key = value_key(value, label);
-                self.add(value, label, &key, named, form)
+                self.add(value, label, &key, source, form)
             }
         }
     }
 
-    /// Like [`Vault::place`], for a value that a table has. It is found in text in this spelling
-    /// too, whichever one was the first.
-    pub(crate) fn learn(&mut self, value: &str, label: &str, named: bool, form: Form) -> u32 {
-        let at = self.place(value, label, named, form);
+    /// Like [`Vault::place`], for a value that a table or the user has. It is found in text in this
+    /// spelling too, whichever one was the first.
+    pub(crate) fn learn(&mut self, value: &str, label: &str, source: Source, form: Form) -> u32 {
+        let at = self.place(value, label, source, form);
         self.changed |= self.contents.entries[at as usize].learn(value.trim());
         at
     }
 
-    /// Keeps a short form that stands in a table, which is `who`.
-    pub(crate) fn learn_short(&mut self, value: &str, label: &str, who: Who) {
+    /// Keeps a short form that `source` gave, which is `who`.
+    pub(crate) fn learn_short(&mut self, value: &str, label: &str, who: Who, source: Source) {
         let at = match who {
             Who::Known(at, _) => at,
             Who::Unclear(part) => self.place_unclear(value, part, label),
             Who::New => return,
         };
-        let cells = &mut self.contents.entries[at as usize].cells;
-        if !cells.iter().any(|cell| cell == value) {
-            cells.push(value.to_owned());
+        let entry = &mut self.contents.entries[at as usize];
+        let is_answer = match source {
+            Source::Answer { small } => {
+                entry.small |= small;
+                true
+            }
+            Source::Rule | Source::File => false,
+        };
+        if entry.all_cells().any(|cell| cell == value) {
+            return;
+        }
+        if is_answer {
+            entry.answered_cells.push(value.to_owned());
+        } else {
+            entry.cells.push(value.to_owned());
             self.changed = true;
         }
     }
@@ -412,14 +554,17 @@ impl Vault {
         all
     }
 
-    /// Everybody in cells such as `Can Öz / Ece Su`, with the label, and whether a rule named it.
-    /// Each is a value of its own, so that it is found alone.
-    pub(crate) fn names_in_cells(&self) -> Vec<(String, String, bool)> {
+    /// Everybody in cells such as `Can Öz / Ece Su`, with the label, and what named it. Each is a
+    /// value of its own, so that it is found alone.
+    pub(crate) fn names_in_cells(&self) -> Vec<(String, String, Source)> {
         let mut found = Vec::new();
         for entry in self.contents.entries.iter().filter(|entry| !entry.unclear) {
+            let Some(source) = entry.source() else {
+                continue;
+            };
             for value in std::iter::once(&entry.value).chain(&entry.also) {
                 for name in alias::cell(value, &entry.label).names {
-                    found.push((name.to_owned(), entry.label.clone(), entry.named));
+                    found.push((name.to_owned(), entry.label.clone(), source));
                 }
             }
         }
@@ -439,7 +584,12 @@ impl Vault {
         match kind {
             Kind::Person => person.or(other),
             Kind::Company => company.or(other),
-            Kind::Other => other.or(person).or(company),
+            Kind::Other => {
+                // One that the user took back gives way to the other.
+                let stands = |at: &u32| self.contents.entries[*at as usize].source().is_some();
+                let person = person.filter(|at| company.is_none() || stands(at));
+                other.or(person).or(company)
+            }
         }
     }
 
@@ -448,7 +598,8 @@ impl Vault {
         let is = |label: &str, kind: Kind| {
             let key = value_key(value.trim(), label);
             let known = self.by_value.get(&key);
-            known.is_some_and(|known| known[kind as usize].is_some())
+            let known = known.and_then(|known| known[kind as usize]);
+            known.is_some_and(|at| self.contents.entries[at as usize].source().is_some())
         };
         Kind::of(label) == Kind::Other
             && value.contains(char::is_alphabetic)
@@ -464,10 +615,10 @@ impl Vault {
         if let Some(at) = self.find(Kind::Other, &key) {
             return at;
         }
-        self.add(text, &label, &key, true, Form::Unknown)
+        self.add(text, &label, &key, Source::Rule, Form::Unknown)
     }
 
-    fn add(&mut self, value: &str, label: &str, key: &str, named: bool, form: Form) -> u32 {
+    fn add(&mut self, value: &str, label: &str, key: &str, source: Source, form: Form) -> u32 {
         let digits = self.free_digits(label, key);
         self.labels.add(label);
         self.contents.entries.push(Entry {
@@ -482,10 +633,15 @@ impl Vault {
             short: Vec::new(),
             unclear: is_unclear(key),
             form,
-            named,
+            named: source == Source::Rule,
+            only_answered: matches!(source, Source::Answer { .. }),
+            answered: false,
+            small: false,
+            answered_cells: Vec::new(),
         });
         self.changed = true;
         let at = self.contents.entries.len() - 1;
+        self.contents.entries[at].hear(source);
         self.index(at);
         at as u32
     }
@@ -581,9 +737,14 @@ impl Vault {
         Search::new(values.flat_map(|(_, entry, care)| {
             let own = std::iter::once(&entry.value).chain(&entry.also);
             let own = own.filter(|_| !entry.unclear);
-            let own = own.map(move |value| (&**value, &*entry.label, care));
+            let small = entry.small;
+            let own = own.map(move |value| (&**value, &*entry.label, care, small));
             // Without a label they have no other forms.
-            own.chain(entry.cells.iter().map(move |cell| (&**cell, "", care)))
+            own.chain(
+                entry
+                    .all_cells()
+                    .map(move |cell| (&**cell, "", care, small)),
+            )
         }))
     }
 
@@ -593,10 +754,10 @@ impl Vault {
     ) -> impl Iterator<Item = (u32, &'a Entry, Care)> {
         let entries = self.contents.entries.iter().zip(0..);
         let entries = entries.filter(|(entry, at)| {
-            !(entry.unclear && entry.cells.is_empty()) && !self.joined.contains(at)
+            !(entry.unclear && entry.all_cells().next().is_none()) && !self.joined.contains(at)
         });
         entries.filter_map(|(entry, at)| {
-            if entry.named {
+            if entry.source()? != Source::File {
                 return Some((at, entry, Care::Hide));
             }
             let is_shown = shown.contains(&fold::same_value_key(&entry.value));
@@ -626,11 +787,16 @@ impl Vault {
         let mut too_short = 0;
         for entry in &self.contents.entries {
             *kinds.entry(entry.label.clone()).or_default() += 1;
-            if entry.named && !entry.unclear && !finder.add(&entry.value, &entry.label, 0) {
+            if entry.named && !entry.unclear && !finder.add(&entry.value, &entry.label, 0, false) {
                 too_short += 1;
             }
         }
-        Status { kinds, too_short }
+        let answers = self.answers();
+        Status {
+            kinds,
+            too_short,
+            harmless: answers.filter(|one| one.answer == Answer::Harmless).count(),
+        }
     }
 }
 
@@ -702,6 +868,10 @@ mod tests {
             unclear: false,
             form: Form::Unknown,
             named: true,
+            only_answered: false,
+            answered: false,
+            small: false,
+            answered_cells: Vec::new(),
         };
         let contents = Contents {
             secret: [7; 32],
@@ -712,6 +882,7 @@ mod tests {
                 entry("KARATAŞ, Elif", "003"),
                 entry("Elif Karataş", "004"),
             ],
+            answers: BTreeMap::new(),
         };
         let key = Key::from_hex(&"0f".repeat(32)).unwrap();
         let vault = Vault::new(Path::new("none"), [0; ID_BYTES], key, contents, None);

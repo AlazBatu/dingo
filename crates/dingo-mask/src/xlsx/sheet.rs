@@ -276,7 +276,7 @@ impl Cells<'_, '_> {
             let range = formula.map(|at| self.xml.inner(at)).transpose()?;
             if let Some(range) = range.flatten() {
                 let text = self.xml.decoded(&range)?;
-                if turn.masking() && self.names.crosses(&self.sheet.name, &text) {
+                if turn.notes() && self.names.crosses(&self.sheet.name, &text) {
                     let column = format!("column {}", column_letters(cell.column));
                     let place = self.place_name(turn, &column);
                     self.notes.crossed.insert(place);
@@ -426,7 +426,7 @@ impl Cells<'_, '_> {
     }
 
     fn note_unruled(&mut self, turn: &mut dyn Turn, cell: &CellAt, place: &Place<'_>, text: &str) {
-        if !turn.masking() || text.trim().is_empty() {
+        if !turn.notes() || text.trim().is_empty() {
             return;
         }
         let is_multiplied = matches!(
