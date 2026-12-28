@@ -19,7 +19,7 @@ from array import array
 from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
-from playwright.sync_api import sync_playwright, expect
+from playwright.sync_api import Error, sync_playwright, expect
 
 HTML = Path(__file__).resolve().parents[1] / "src/web/index.html"
 NOW = int(time.time() * 1000)
@@ -6679,6 +6679,249 @@ def test_meetings_of_one_message_share_its_room():
         assert again.request.post_data_json["meeting_draft"] == draft
         again.fulfill(status=201, json=dict(ok=True, run_id="vega"))
         expect(page.locator(".run-title")).to_have_text("Vega")
+        browser.close()
+    assert not problems, problems
+
+
+def a_picture(name="a.png"):
+    path = f"/Users/me/.local/share/dingo/attachments/draft/{name}"
+    return dict(path=path, reference=f"[image: {path}] ")
+
+
+def comes_too_late(page, route, **answer):
+    # The browser has given the request up, so there may be nobody to take the answer.
+    try:
+        route.fulfill(**answer)
+    except Error:
+        pass
+    page.wait_for_timeout(300)
+
+
+def drop_picture(page):
+    page.evaluate("""name => {
+        const data = new DataTransfer();
+        data.items.add(new File(['png'], name, { type: 'image/png' }));
+        document.querySelector('main .composer-card').dispatchEvent(new DragEvent('drop', { dataTransfer: data, bubbles: true, cancelable: true }));
+    }""", "b.png")
+
+
+def paste_picture(page):
+    # WebKit gives a made-up paste event no data, so it is put there.
+    page.evaluate("""() => {
+        const file = new File(['png'], 'c.png', { type: 'image/png' });
+        const event = new Event('paste', { bubbles: true, cancelable: true });
+        event.clipboardData = { items: [{ kind: 'file', type: 'image/png', getAsFile: () => file }] };
+        document.getElementById('main-input').dispatchEvent(event);
+    }""")
+
+
+def test_nothing_is_attached_while_a_session_starts():
+    """What is added after the first message went out has no session yet. The page says so, and nothing turns up elsewhere."""
+    problems = []
+    with sync_playwright() as p:
+        browser = launch(p)
+        page, asked, uploads, starts = meeting_desk(browser, problems)
+        box, quotes = page.locator("#main-input"), page.locator("#composer-quotes .composer-quote")
+        pictures, waits = page.locator("#composer-attachments .composer-att-item"), page.locator(".toast", has_text="Add this in a moment")
+        image = dict(name="a.png", mimeType="image/png", buffer=PNG_BYTES)
+        page.route("**/api/dictation", lambda route: route.fulfill(json=dict(ready=True, available=True)))
+        page.reload()
+        expect(page.locator("#dictate-btn")).to_be_visible()
+        page.click("#new-session-btn")
+        box.fill("Look at the daemon restarts")
+        box.press("Enter")
+        start = page.wait_for(starts)
+        box.fill("And then ")
+
+        def quote():
+            select_quote_text(page.locator("#timeline .msg-user .bubble").last, "daemon restarts")
+            page.click("#quote-fab")
+
+        def mention():
+            box.fill("@Weekly")
+            page.locator("#slash-popup .slash-item", has_text="Weekly Sync").click()
+            expect(box).to_have_value("@Weekly")
+            box.fill("And then ")
+
+        ways = dict(choose=lambda: page.set_input_files("#image-file", image), drop=lambda: drop_picture(page),
+                    paste=lambda: paste_picture(page), menu=page.attach, mention=mention, quote=quote,
+                    dictate=lambda: page.click("#dictate-btn"))
+        for name, add in ways.items():
+            page.evaluate("document.getElementById('toast-host').replaceChildren()")
+            add()
+            expect(waits, name).to_have_count(1)
+        page.wait_for_timeout(200)
+        assert not uploads and not asked, "something was sent for a box without a session"
+        page.keyboard.press("Escape")
+        start.fulfill(status=201, json=dict(ok=True, run_id="vega"))
+        expect(page.locator(".run-title")).to_have_text("Vega")
+        expect(box).to_have_value("And then ")
+        # In the session every way is open again, and the next new session is empty.
+        page.set_input_files("#image-file", image)
+        expect(pictures).to_have_count(1)
+        page.click("#new-session-btn")
+        expect(box).to_have_value("")
+        expect(pictures).to_have_count(0)
+        expect(quotes).to_have_count(0)
+        browser.close()
+    assert not problems, problems
+
+
+def test_two_sessions_that_start_at_once_keep_apart():
+    """The answer to the first start changes nothing in the box of the second one, whether it is good or bad."""
+    problems = []
+    with sync_playwright() as p:
+        browser = launch(p)
+        for first_works in (True, False):
+            page, _, uploads, starts = meeting_desk(browser, problems)
+            box, pictures = page.locator("#main-input"), page.locator("#composer-attachments .composer-att-item")
+            page.click("#new-session-btn")
+            page.set_input_files("#image-file", dict(name="a.png", mimeType="image/png", buffer=PNG_BYTES))
+            page.wait_for(uploads).fulfill(json=a_picture())
+            expect(pictures).to_have_count(1)
+            box.press_sequentially("First")
+            box.press("Enter")
+            first = page.wait_for(starts)
+            page.locator('.run-row[data-run-id="zephyr"]').click()
+            page.click("#new-session-btn")
+            box.fill("Second")
+            box.press("Enter")
+            second = page.wait_for(starts, 2)
+            box.fill("More for the second")
+            if first_works:
+                first.fulfill(status=201, json=dict(ok=True, run_id="orion"))
+            else:
+                box.fill("")
+                first.fulfill(status=500, json=dict(error="no disk space"))
+                expect(page.locator(".toast.error")).to_contain_text("no disk space")
+            page.wait_for_timeout(400)
+            expect(page.locator("#timeline")).to_contain_text("Second")
+            expect(box).to_have_value("More for the second" if first_works else "")
+            second.fulfill(status=201, json=dict(ok=True, run_id="vega"))
+            expect(page.locator(".run-title")).to_have_text("Vega")
+            expect(box).to_have_value("More for the second" if first_works else "")
+            expect(pictures).to_have_count(0)
+            # The message that did not go out waits where it was written, with its picture.
+            page.click("#new-session-btn")
+            expect(box).to_have_value("" if first_works else "[image 1] First")
+            expect(pictures).to_have_count(0 if first_works else 1)
+            page.close()
+        browser.close()
+    assert not problems, problems
+
+
+def test_a_message_waits_for_its_picture():
+    """A picture that was chosen before the message goes out is part of it. One that never comes holds up nothing."""
+    problems, image = [], dict(name="a.png", mimeType="image/png", buffer=PNG_BYTES)
+    with sync_playwright() as p:
+        browser = launch(p)
+        page, _, uploads, starts = meeting_desk(browser, problems)
+        box, pictures = page.locator("#main-input"), page.locator("#composer-attachments .composer-att-item")
+        page.click("#new-session-btn")
+        page.set_input_files("#image-file", image)
+        late = page.wait_for(uploads)
+        box.fill("What is this? ")
+        box.press("Enter")
+        expect(page.locator("#toast-host")).to_contain_text("The image is being attached")
+        assert not starts
+        late.fulfill(json=a_picture())
+        expect(pictures).to_have_count(1)
+        box.press("Enter")
+        sent = page.wait_for(starts)
+        assert "attachments/draft/a.png" in sent.request.post_data_json["prompt"], sent.request.post_data_json
+        sent.fulfill(status=201, json=dict(ok=True, run_id="vega"))
+        expect(page.locator(".run-title")).to_have_text("Vega")
+        page.close()
+
+        page, _, uploads, starts = meeting_desk(browser, problems)
+        box, pictures = page.locator("#main-input"), page.locator("#composer-attachments .composer-att-item")
+        page.clock.install()
+        page.click("#new-session-btn")
+        box.fill("Look")
+        page.set_input_files("#image-file", image)
+        stuck = page.wait_for(uploads)
+        page.clock.run_for(31000)
+        expect(page.locator(".toast.error")).to_have_text("The image took too long to load. Attach it again.")
+        comes_too_late(page, stuck, json=a_picture())
+        expect(pictures).to_have_count(0)
+        expect(box).to_have_value("Look")
+        box.press("Enter")
+        page.wait_for(starts).fulfill(status=201, json=dict(ok=True, run_id="vega"))
+        expect(page.locator(".run-title")).to_have_text("Vega")
+        browser.close()
+    assert not problems, problems
+
+
+def test_an_attachment_that_never_comes_holds_up_nothing():
+    """The server does not answer: the person reads it, and the message box works again."""
+    problems = []
+    with sync_playwright() as p:
+        browser = launch(p)
+
+        def desk():
+            page, asked, uploads, starts = meeting_desk(browser, problems)
+            page.clock.install()
+            return page, asked, uploads, starts, page.locator("#main-input"), page.locator("#composer-quotes .composer-quote")
+
+        def sent(page, starts):
+            route = page.wait_for(starts)
+            route.fulfill(status=201, json=dict(ok=True, run_id="vega"))
+            return route.request.post_data_json["prompt"]
+
+        # A meeting in a new session. The one behind it still gets its turn.
+        page, asked, _, starts, box, quotes = desk()
+        page.click("#new-session-btn")
+        box.fill("Compare them")
+        page.attach()
+        page.attach()
+        stuck = page.wait_for(asked)
+        page.clock.run_for(29000)
+        assert len(asked) == 1
+        page.clock.run_for(2000)
+        expect(page.locator(".toast.error")).to_contain_text("The meeting took too long to load. Attach it again.")
+        page.wait_for(asked, 2).fulfill(json=a_meeting("The second one"))
+        expect(quotes).to_have_count(1)
+        comes_too_late(page, stuck, json=a_meeting())
+        expect(quotes).to_have_count(1)
+        box.press("Enter")
+        prompt = sent(page, starts)
+        assert "The second one" in prompt and "The words of the meeting" not in prompt, prompt
+        page.close()
+
+        # The message about a meeting: too slow.
+        page, asked, _, starts, box, quotes = desk()
+        page.summarize()
+        stuck = page.wait_for(asked)
+        page.clock.run_for(31000)
+        expect(page.locator(".toast.error")).to_have_text("The meeting took too long to load. Attach it again. The message has no meeting yet.")
+        comes_too_late(page, stuck, json=a_meeting())
+        expect(quotes).to_have_count(0)
+        page.attach()
+        page.wait_for(asked, 2).fulfill(json=a_meeting())
+        expect(quotes).to_have_count(1)
+        box.press("Enter")
+        sent(page, starts)
+        page.close()
+
+        # Whoever leaves that message gives the request up at once, and coming back asks again.
+        page, asked, _, starts, box, quotes = desk()
+        gone = []
+        page.on("requestfailed", lambda request: gone.append(request.url))
+        page.summarize()
+        stuck = page.wait_for(asked)
+        page.locator('.run-row[data-run-id="vega"]').click()
+        expect(page.locator(".toast")).to_contain_text("The meeting was not attached, because you opened another chat first.")
+        page.wait_for(gone)
+        assert "/api/meetings/file" in gone[0], gone
+        page.summarize()
+        page.wait_for(asked, 2).fulfill(json=a_meeting())
+        expect(quotes).to_have_count(1)
+        comes_too_late(page, stuck, json=a_meeting())
+        expect(quotes).to_have_count(1)
+        box.press("Enter")
+        sent(page, starts)
+        page.close()
+
         browser.close()
     assert not problems, problems
 
