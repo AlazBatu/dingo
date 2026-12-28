@@ -444,7 +444,7 @@
     .private-facts > div { display: flex; gap: 8px; min-width: 0; font-size: var(--t2); }
     .private-facts dt { flex: none; min-width: 96px; margin: 0; color: var(--muted); }
     .private-facts dd { min-width: 0; margin: 0; color: var(--text-2); overflow-wrap: anywhere; }
-    .private-notice { max-width: 752px; margin: 0 auto 8px; }
+    .dock .private-notice { max-width: 752px; margin: 0 auto 8px; }
     .private-notice span { display: block; overflow-wrap: anywhere; }
     .private-left-list { display: flex; flex-direction: column; gap: 2px; margin-top: 4px; color: var(--muted); font-size: var(--t2); }
     .private-turn { display: flex; flex-direction: column; gap: 4px; padding: 8px 0; border-top: 1px solid var(--line); }
@@ -7915,7 +7915,7 @@
       if (pendingAttachments.has(draftKey)) { pendingAttachments.delete(draftKey); renderComposerAttachments(); }
       privatePrep = {
         on: true, folder: folder, session: '', data: null, busy: true, error: null, step: 'loading',
-        ready: false, columnAnswers: {}, nameAnswers: {}, box: null, root: null, token: null, keepOnClose: false
+        ready: false, tableHidden: {}, columnAnswers: {}, nameAnswers: {}, box: null, root: null, token: null, keepOnClose: false
       };
       setPrivateSwitch(true);
       renderWelcomeStatus();
@@ -7935,6 +7935,7 @@
       p.busy = true;
       p.step = 'loading';
       p.ready = false;
+      p.tableHidden = {};
       p.columnAnswers = {};
       p.nameAnswers = {};
       renderPrivateWizard();
@@ -7950,6 +7951,11 @@
         if (column) found.push(column);
       });
       return found;
+    }
+
+    function privateTableKey(table) {
+      var place = table.place || {};
+      return JSON.stringify([place.file, place.sheet || null]);
     }
 
     function privateDefaultHolds(column) {
@@ -7983,7 +7989,8 @@
       renderPrivateWizard();
     }
 
-    function privateAnswer(path, body) {
+    /* `next` is a second answer to the same question, sent when the first one is saved. */
+    function privateAnswer(path, body, next) {
       var p = privatePrep;
       if (!p || p.busy) return;
       p.busy = true;
@@ -7998,6 +8005,7 @@
         p.session = data.session || p.session;
         p.data = data;
         privateEnterStep();
+        if (next) privateAnswer(next.path, next.body);
       }).catch(function (e) {
         if (privatePrep !== p) {
           deletePreparedCopy(p.session);
@@ -8045,7 +8053,7 @@
 
       if (p.step === 'headers') {
         if (titleEl) titleEl.textContent = 'Confirm headers';
-        root.appendChild(el('p', 'field-hint', 'Check that each row is the heading of its table. The agent sees the headings of approved tables. A table left hidden gives the agent nothing from it.'));
+        root.appendChild(el('p', 'field-hint', 'Check that each row holds headings and not data. The agent sees the headings as they are. A hidden table gives the agent nothing from it.'));
         var tables = Array.isArray(p.data.unconfirmed_tables) ? p.data.unconfirmed_tables : [];
         var tableList = el('div', 'private-list');
         tables.forEach(function (table) {
@@ -8064,20 +8072,36 @@
             });
           } else examples.textContent = 'No headings found in the row.';
           row.appendChild(examples);
+          var key = privateTableKey(table);
+          var seg = el('div', 'segmented private-options');
+          seg.setAttribute('role', 'group');
+          seg.setAttribute('aria-label', 'What the row in ' + where + ' is');
+          [['Headings', false], ['Hide table', true]].forEach(function (option) {
+            var b = el('button', 'seg-btn', option[0]);
+            b.type = 'button';
+            b.setAttribute('aria-pressed', String(!!p.tableHidden[key] === option[1]));
+            b.disabled = !!p.busy;
+            b.addEventListener('click', function () {
+              p.tableHidden[key] = option[1];
+              seg.querySelectorAll('button').forEach(function (one) { one.setAttribute('aria-pressed', String(one === b)); });
+            });
+            seg.appendChild(b);
+          });
+          row.appendChild(seg);
           tableList.appendChild(row);
         });
         root.appendChild(tableList);
         var footH = el('div', 'modal-foot');
         var cancelH = plainButton('btn-secondary', 'Cancel', function () { cancelPrivatePrep(); });
-        var places = tables.map(function (table) { return table.place; });
-        var hiddenBtn = plainButton('btn-secondary', 'Leave hidden', function () {
-          privateAnswer('/api/private/hidden', { tables: places });
+        var saveH = plainButton('btn-primary', p.busy ? 'Saving…' : 'Save answers', function () {
+          var calls = [['/api/private/hidden', true], ['/api/private/headers', false]].map(function (one) {
+            var chosen = tables.filter(function (table) { return !!p.tableHidden[privateTableKey(table)] === one[1]; });
+            return { path: one[0], body: { tables: chosen.map(function (table) { return table.place; }) } };
+          }).filter(function (call) { return call.body.tables.length; });
+          privateAnswer(calls[0].path, calls[0].body, calls[1]);
         });
-        var approveBtn = plainButton('btn-primary', p.busy ? 'Saving…' : 'Approve headers', function () {
-          privateAnswer('/api/private/headers', { tables: places });
-        });
-        if (p.busy) { cancelH.disabled = hiddenBtn.disabled = approveBtn.disabled = true; }
-        footH.append(cancelH, hiddenBtn, approveBtn);
+        if (p.busy) { cancelH.disabled = saveH.disabled = true; }
+        footH.append(cancelH, saveH);
         root.appendChild(footH);
       } else if (p.step === 'columns') {
         if (titleEl) titleEl.textContent = 'What is in these columns?';
