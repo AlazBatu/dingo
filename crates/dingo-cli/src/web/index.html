@@ -2793,7 +2793,7 @@
       t.setAttribute('role', isError ? 'alert' : 'status');
       if (action) t.append(plainButton('quiet-btn', action[0], function () { t.remove(); action[1](); }));
       host.appendChild(t);
-      setTimeout(function () { t.remove(); }, action ? 12000 : isError ? 7000 : 3200);
+      setTimeout(function () { t.remove(); }, action ? 12000 : isError || kind === 'notice' ? 7000 : 3200);
     }
 
     /* Every API call needs the access key. It arrives in the URL fragment, which
@@ -2856,6 +2856,8 @@
       }).then(function (r) {
         return r.json().then(function (data) {
           if (!r.ok || data.error) throw Object.assign(new Error(data.error || ('HTTP ' + r.status)), {status:r.status, data:data});
+          /* Every text that goes to a private session is answered with what masking may have missed. */
+          if (data.left > 0) toast('Your text may still show a name at ' + plural(data.left, 'place') + '.', 'notice');
           return data;
         });
       });
@@ -3490,6 +3492,11 @@
     function mayKeep(dest) {
       var run = getRun(dest);
       return !!run && !run.private;
+    }
+    /* A browser writes every title of a tab into its history on the disk. */
+    function nameTab() {
+      var id = state.selectedId;
+      document.title = mayKeep(id) ? sessionTitle(getRun(id)).slice(0, 80) + ' · Dingo' : 'Dingo';
     }
     /* The messages that are on the disk. Those of a session that is not in the list stay there. */
     var onDisk = new WeakSet();
@@ -4289,8 +4296,7 @@
     /* -------------------------------------------------------------------
        Safe Markdown Rendering (text nodes only)
        ------------------------------------------------------------------- */
-    function appendInlineMarkdown(parent, text, imgCounter) {
-      var counter = imgCounter || { count: 0 };
+    function appendInlineMarkdown(parent, text, counter) {
       var tokenRe = /((`+)([^`\n]+?)\2|\*\*[^*\n]+\*\*|\[image:\s*([^\]\n]+)\]|\[([^\]\n]+)\]\(((?:https?:\/\/|file:\/\/\/)[^\s)]+)\))/g;
       var last = 0;
       var m;
@@ -4330,6 +4336,8 @@
             var fref = el('span', 'file-ref', m[5]);
             fref.title = m[6].replace(/^file:\/\//, '');
             parent.appendChild(fref);
+          } else if (!counter.links) {
+            parent.appendChild(document.createTextNode(m[5] === m[6] ? m[6] : m[5] + ' (' + m[6] + ')'));
           } else {
             var link = el('a', 'md-link', m[5]);
             link.href = m[6];
@@ -4441,10 +4449,12 @@
       return segments;
     }
 
-    function renderRichText(container, text) {
+    /* `links` says whether an address can be pressed. In a private session it can have a real name in
+       it, which would go to that site, so it is only text there: pass `mayKeep()` of the session. */
+    function renderRichText(container, text, links) {
       container.textContent = '';
       if (!text) return;
-      var imgCounter = { count: 0 };
+      var imgCounter = { count: 0, links: links };
       var segments = splitFencedBlocks(text);
       segments.forEach(function (seg) {
         if (seg.type === 'code') {
@@ -5580,10 +5590,10 @@
       office: function (file, data) { return page(file, cleanDocument(data.html)); },
       markdown: function (file, data) {
         var box = el('div');
-        renderRichText(box, data.text);
+        renderRichText(box, data.text, mayKeep(file.runId));
         return page(file, box);
       },
-      notebook: function (file, data) { return page(file, notebook(JSON.parse(data.text))); },
+      notebook: function (file, data) { return page(file, notebook(JSON.parse(data.text), mayKeep(file.runId))); },
       html: function (file, data) {
         /* No scripts and no requests: the page can only draw itself. Scripts never run in a frame of Dingo:
            in WebKit one that never ends would hold Dingo's own page, and WebRTC gets past every policy.
@@ -5594,7 +5604,12 @@
           return Array.from(n.attributes).some(function (a) { return /^on/i.test(a.name); });
         });
         /* WebKit connects to the address of a `preconnect`, whatever the policy says. */
+        var links = mayKeep(file.runId);
         (function strip(root) {
+          if (!links) root.querySelectorAll('base, a, area, [attributeName$="href"]').forEach(function (n) {
+            if (n.localName !== 'a' && n.localName !== 'area') return n.remove();
+            ['href', 'xlink:href'].forEach(function (name) { if (!/^#/.test(n.getAttribute(name) || '')) n.removeAttribute(name); });
+          });
           root.querySelectorAll('link, iframe, frame, object, embed').forEach(function (n) { n.remove(); });
           root.querySelectorAll('template').forEach(function (n) { strip(n.content); });
         })(page);
@@ -5854,12 +5869,13 @@
     }
     function drawPageBar(file) {
       var live = file.live, now = pageBrowser, note = file.ended || (file.hasScripts ? 'Scripts are off in this view.' : ''), acts = [];
-      var known = filesState.files.find(function (f) { return f.path === file.path; });
+      var known = filesState.files.find(function (f) { return f.path === file.path; }), isPrivate = (getRun(file.runId) || {}).private;
       function settings(text) { acts.push(['btn-secondary', text, function () {
         openSettingsPage('general');
         document.getElementById('browser-setting-control').scrollIntoView({ block: 'center' });
       }]); }
-      if (live) {
+      if (isPrivate) note = 'This session is private, so its pages do not run here or open in your browser. A running page could read your real files.';
+      else if (live) {
         if (known && live.modified === undefined) live.modified = known.modified_ms;
         acts.push(['btn-secondary', 'Reload', function () { runPage(file); }], ['btn-secondary', 'Stop', function () { endPage(file); }]);
         note = !live.shown ? live.late ? 'The page shows nothing yet. It may be stuck.' : 'Starting…' : known && known.modified_ms > live.modified ? 'The file has changed. Reload to see it.'
@@ -5870,7 +5886,7 @@
       else if (now && now.state === 'missing') { note = 'To run pages here, Dingo needs a small download.'; settings('Open Settings'); }
       else if (now && !now.enabled) { note = 'Browser testing is off, so pages do not run here.'; settings('Turn on in Settings'); }
       else if (now) acts.push(['btn-primary', file.ended ? 'Run again' : 'Run page', function () { runPage(file); }]);
-      acts.push(['btn-secondary', 'Open in browser', function () {
+      if (!isPrivate) acts.push(['btn-secondary', 'Open in browser', function () {
         apiPost(fileUrl(file.path, '/open'), {}).catch(function (e) { toast(e.message, 'error'); });
       }]);
       redraw(file.bar, JSON.stringify([acts.map(function (a) { return a[1]; }), note]), function () {
@@ -6138,7 +6154,7 @@
           /* A private session tells what the text looks like after its names were masked again. */
           file.data.text = saved.text === undefined ? text : saved.text;
           file.data.version = saved.version;
-          toast(saved.note || 'Saved', 'success');
+          toast(saved.note || 'Saved', saved.note ? 'notice' : 'success');
           paintFile(file);
         }).catch(function (e) { toast(e.message, 'error'); }).finally(function () { file.edit.disabled = false; });
       }
@@ -6254,12 +6270,12 @@
       })(new DOMParser().parseFromString(String(html || ''), 'text/html').body, out);
       return out;
     }
-    function notebook(book) {
+    function notebook(book, links) {
       var out = el('div');
       var text = function (v) { return Array.isArray(v) ? v.join('') : String(v || ''); };
       (book.cells || []).forEach(function (cell) {
         var box = el('div');
-        if (cell.cell_type === 'markdown') renderRichText(box, text(cell.source));
+        if (cell.cell_type === 'markdown') renderRichText(box, text(cell.source), links);
         else box.append(el('pre', '', text(cell.source)));
         (cell.outputs || []).forEach(function (o) {
           var data = o.data || {};
@@ -7824,7 +7840,7 @@
         if (runId) sessionStorage.setItem('dingo.session', runId);
         else sessionStorage.removeItem('dingo.session');
       } catch (_) {}
-      document.title = runId && getRun(runId) ? runName(getRun(runId)) + ' · Dingo' : 'Dingo';
+      nameTab();
       var restoredFromCache = false;
       if (changed) {
         var cached = runId ? runEventsCache.get(runId) : null;
@@ -7986,6 +8002,7 @@
       var hdr = document.getElementById('run-header');
       var acts = document.getElementById('run-actions');
       var cur = getRun(state.selectedId);
+      nameTab();
       if (!cur) {
         hdr.textContent = '';
         hdr.__sig = null;
@@ -8002,7 +8019,6 @@
       hdr.__sig = headerSig;
       updateComposerPlaceholder();
       var titleText = sessionTitle(cur);
-      document.title = titleText.slice(0, 80) + ' · Dingo';
       hdr.textContent = '';
       var title = el('h1', 'run-title', titleText);
       title.title = titleText;
@@ -8252,7 +8268,7 @@
       var container = document.getElementById('timeline');
       var note = el('div', 'local-note' + (isError ? ' err' : ''));
       var text = el('div', 'msg-body');
-      renderRichText(text, body);
+      renderRichText(text, body, true);
       note.append(el('strong', '', title), text);
       /* Before the first message the start screen covers the timeline. */
       if (container.hidden) {
@@ -8513,12 +8529,12 @@
       var bold = /^\s*\*\*(.+?)\*\*/.exec(text);
       return (bold ? bold[1] : plainLine(text).split(/\n|(?<=[.!?])\s/)[0] || '').slice(0, 120);
     }
-    function fillThought(box, text) {
+    function fillThought(box, text, links) {
       box.className = 'think';
       box.replaceChildren();
       text.trim().split(/\n{2,}/).forEach(function (part) {
         var p = el('p');
-        appendInlineMarkdown(p, part.replace(/\n/g, ' '), { n: 0 });
+        appendInlineMarkdown(p, part.replace(/\n/g, ' '), { count: 0, links: links });
         box.append(p);
       });
     }
@@ -8533,7 +8549,7 @@
         return quiet;
       }
       return foldRow('thinking', keyPrefix + 't' + t.seq, { icon: 'spark', label: thoughtLabel(t), sub: thoughtTitle(t.text) },
-        function (box) { fillThought(box, t.text); }, false);
+        function (box) { fillThought(box, t.text, t.links); }, false);
     }
     function buildLiveThought(t, keyPrefix, old) {
       var node = old && old.classList.contains('live') ? old : null;
@@ -8548,6 +8564,7 @@
         node.full = '';
       }
       node.full = t.text;
+      node.links = t.links;
       drip(node);
       return node;
     }
@@ -8557,7 +8574,7 @@
       var target = node.querySelector('.think'), fold = node.querySelector('.fold');
       function show(n) {
         node.shown = n;
-        fillThought(target, node.full.slice(0, n));
+        fillThought(target, node.full.slice(0, n), node.links);
         fold.classList.toggle('long', target.scrollHeight > 104);
         fold.scrollTop = fold.scrollHeight;
       }
@@ -8579,7 +8596,7 @@
       var inner = el('div', 'think');
       fold.append(el('div'));
       fold.firstChild.append(inner);
-      fillThought(inner, t.text);
+      fillThought(inner, t.text, t.links);
       next.classList.add('closing');
       fold.style.height = oldFold.getBoundingClientRect().height + 'px';
       requestAnimationFrame(function () {
@@ -8841,7 +8858,7 @@
       return { text: text, soulLabel: soulLabel, planMode: planMode };
     }
 
-    function buildMessage(role, text, when, messageKey, undoTurn, isErr, body) {
+    function buildMessage(role, text, when, messageKey, undoTurn, isErr, body, links) {
       var isUser = role === 'user';
       var parsedUser = isUser ? stripUserPromptDirectives(text) : null;
       var displayText = parsedUser ? parsedUser.text : text;
@@ -8887,7 +8904,7 @@
       }
       if (!body) {
         body = el('div', 'msg-body');
-        renderRichText(body, displayText);
+        renderRichText(body, displayText, links);
       }
       if (!isUser) {
         if (isErr) wrap.appendChild(el('strong', '', role));
@@ -10047,12 +10064,13 @@
     function renderTimeline(container, events, filter) {
       var main = container.id === 'timeline';
       var cur = getRun(main ? state.selectedId : state.mapSelectedId) || (main && !state.selectedId && starting) || null;
+      var links = !!cur && mayKeep(cur.id);
       var childRuns = cur ? state.runs.filter(function (r) { return r.parent_run_id === cur.id; }) : [];
       var sent = cur ? sentMessages(cur, events) : [];
       var reasons = sent.map(function (item) { return waitReason(cur, item, item === queueFor(cur.id, false)[0]); });
       var sig = transcriptSignature(container, events, filter, cur, childRuns) + sent.map(function (item, i) {
         return '~' + [item.id, item.status, item.text.length, reasons[i], interrupting.has(cur.id)].join(':');
-      }).join('');
+      }).join('') + '~' + links;
       if (main && cur) sig += '~' + JSON.stringify(leaving[cur.id]) + (changes[cur.id] ? '~' + changes[cur.id].kind + changes[cur.id].seq : '');
       if (container.__sig === sig) return;
       if (container.runId !== (cur && cur.id)) { emptyChat(container); container.runId = cur && cur.id; }
@@ -10077,9 +10095,10 @@
         return main && cur && Number.isInteger(seq) ? { runId: cur.id, seq: seq } : null;
       }
       function userUnit(key, text, when, seq, target, notes, state) {
-        return { key: key, seq: seq, said: true, sig: [text.length, target ? 1 : 0, state || ''].join(':'), build: function (old) {
-          var node = buildMessage('user', text, when, cur.id + ':' + seq, target, false, old && old.said === text.trim() ? old.querySelector('.msg-body') : null);
+        return { key: key, seq: seq, said: true, sig: [text.length, target ? 1 : 0, state || '', links].join(':'), build: function (old) {
+          var node = buildMessage('user', text, when, cur.id + ':' + seq, target, false, old && old.said === text.trim() && old.links === links ? old.querySelector('.msg-body') : null, links);
           node.said = text.trim();
+          node.links = links;
           node.dataset.seq = seq;
           node.dataset.sent = key;
           node.classList.toggle('landing', landing.has(key));
@@ -10286,6 +10305,7 @@
         blocks = blocks.concat(lead, list.length ? [{ kind: 'activity', tools: list, role: list[0].role }] : [], trail);
       }
       items.forEach(function (it) {
+        it.links = links;
         if (it.kind === 'tool' || it.kind === 'thinking') {
           if (stretch.length && stretch[0].role !== it.role) closeStretch(false);
           stretch.push(it);
@@ -10337,7 +10357,7 @@
           var openByDefault = filter === 'errors' ? false : filter === 'tools';
           inTurn(b.role, key, {
             key: key,
-            sig: filter + tools.map(function (t) { return t.seq + (t.done ? 'd' : '') + (t.isError ? 'e' : ''); }).join(','),
+            sig: filter + links + tools.map(function (t) { return t.seq + (t.done ? 'd' : '') + (t.isError ? 'e' : ''); }).join(','),
             build: function () { return buildActivity({ tools: tools }, keyPrefix, openByDefault); }
           }, tools[0].startedAt);
           return;
@@ -10348,7 +10368,7 @@
           var isLive = b.kind === 'live';
           inTurn(item.role, 't' + item.seq, {
             key: 't' + item.seq,
-            sig: (isLive ? 'live' : 'done') + item.text.length,
+            sig: (isLive ? 'live' : 'done') + item.text.length + links,
             build: function (old) {
               if (isLive) return buildLiveThought(item, keyPrefix, old);
               return old && old.classList.contains('live') ? closeLiveThought(item, keyPrefix, old) : buildThought(item, keyPrefix);
@@ -10387,10 +10407,10 @@
         }
         if (b.kind === 'note') {
           if (filter !== 'all') return;
-          inTurn('system', 'n' + b.seq, { key: 'n' + b.seq, sig: b.label, build: function () {
+          inTurn('system', 'n' + b.seq, { key: 'n' + b.seq, sig: b.label + links, build: function () {
             var row = foldRow('note', keyPrefix + 'n' + b.seq, { icon: b.icon, label: b.label, sub: plainLine(b.text).split('\n')[0], err: b.bad }, function (box) {
               var body = el('div', 'msg-body');
-              renderRichText(body, b.text);
+              renderRichText(body, b.text, links);
               box.append(body);
             }, false);
             return row;
@@ -10417,8 +10437,8 @@
           units.push(userUnit(sentAs[cur.id + ':' + b.seq] || 'u' + b.seq, b.text, b.created_at_ms, b.seq, messageTarget(b.seq)));
           return;
         }
-        inTurn(b.role, 'x' + b.seq, { key: 'x' + b.seq, seq: b.seq, sig: b.text.length, build: function () {
-          var msg = buildMessage(b.role, b.text, b.created_at_ms, cur && cur.id + ':' + b.seq, null);
+        inTurn(b.role, 'x' + b.seq, { key: 'x' + b.seq, seq: b.seq, sig: b.text.length + ':' + links, build: function () {
+          var msg = buildMessage(b.role, b.text, b.created_at_ms, cur && cur.id + ':' + b.seq, null, false, null, links);
           msg.dataset.seq = b.seq;
           linkAgentNames(msg.querySelector('.msg-body'), family);
           return msg;
@@ -17971,7 +17991,7 @@
         lastRunsOkAt = Date.now();
         setPollOffline(false);
         var previousSignature = state.runs.map(function (r) {
-          return [r.id, r.updated_at_ms, r.status, r.name, JSON.stringify(r.routing)].join(':');
+          return [r.id, r.updated_at_ms, r.status, r.name, !!r.private, JSON.stringify(r.routing)].join(':');
         }).join('|');
         state.runs = (data.runs || []).filter(function (r) { return !deletingRuns[r.id]; });
         sortKeptWords();
@@ -17985,7 +18005,7 @@
           }
         });
         var nextSignature = state.runs.map(function (r) {
-          return [r.id, r.updated_at_ms, r.status, r.name, JSON.stringify(r.routing)].join(':');
+          return [r.id, r.updated_at_ms, r.status, r.name, !!r.private, JSON.stringify(r.routing)].join(':');
         }).join('|');
         if (state.search.trim() && nextSignature !== previousSignature) {
           // New or updated runs may add event text; drop the cached hits for the same query, but
@@ -24256,7 +24276,7 @@
           }
           if (parsed.extra) {
             var body = el('div', 'meetings-doc-body');
-            renderRichText(body, parsed.extra);
+            renderRichText(body, parsed.extra, true);
             inner.appendChild(body);
           }
           if (!parsed.rows.length && !parsed.extra) {
