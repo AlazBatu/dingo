@@ -30,6 +30,7 @@ use crate::conflicts::WriteConflictRegistry;
 use crate::hooks::{load_for_run, run_hooks_in_worktree, HookEvent, HooksConfig};
 use crate::mcp::{discover_runnable_mcp_servers_with, format_mcp_catalog};
 use crate::permissions::{ApprovalCallback, ApprovalRequest, EffectClass, PermissionPolicy};
+use crate::private_run::{check_switch, Place, Start};
 use crate::process::{run_command_capture, RunCommandOptions};
 use crate::quota::{collect_quota_snapshot, is_provider_exhausted, QuotaSnapshot};
 use crate::rewind::{TurnRecorder, Writes};
@@ -584,6 +585,7 @@ struct RunLifecycleGuard {
 
 impl RunLifecycleGuard {
     fn start(
+        _place: &Place,
         run_id: &str,
         agent_name: Option<&str>,
         project_root: &Path,
@@ -714,6 +716,8 @@ fn next_approved_route(
 type FallbackAdapterFactory<'a> = &'a dyn Fn(ProviderId, Option<&str>) -> Box<dyn CliAdapter>;
 
 struct RunContext<'a> {
+    /// Proves that somebody has looked whether the folders have to be closed.
+    place: &'a Place,
     store: &'a SqliteStore,
     config: &'a ProjectConfig,
     run_id: &'a str,
@@ -912,6 +916,16 @@ impl<'a> RunContext<'a> {
         }
     }
 
+    /// Tells the user, once per run, that a private session did not get their pictures.
+    fn warn_about_pictures(&mut self, prompt: &str) {
+        if self.place.is_private() && crate::private_run::without_pictures(prompt).1 {
+            let text = warning(crate::private_run::NO_PICTURES);
+            for text in unsaid_warnings(self.store, self.run_id, vec![text]) {
+                self.emit_system_notice(text);
+            }
+        }
+    }
+
     /// Tells the user, once per run, that a run which normally works on a copy does not.
     fn warn_about_missing_worktree(&mut self, reason: &NoRepo, has_watchdog: bool) {
         let lead = "no separate copy for this run: ";
@@ -1028,6 +1042,10 @@ impl<'a> RunContext<'a> {
         turn: &mut AgentPhaseResult,
         began_ms: i64,
     ) -> Result<(), EngineError> {
+        // Other sessions of the project read the list.
+        if self.place.is_private() {
+            return Ok(());
+        }
         let role = crate::role_id_for_name(params.primary_role);
         let is_watchdog = role == "watchdog";
         let is_lead = role == "alpha"
@@ -1149,7 +1167,11 @@ impl<'a> RunContext<'a> {
             run_id: self.run_id.to_owned(),
         };
 
-        let fallbacks = self.config.defaults.approved_fallbacks(role);
+        let mut fallbacks = self.config.defaults.approved_fallbacks(role);
+        if self.place.is_private() {
+            // Another agent could not take over, see `private_run::AGENT`.
+            fallbacks.clear();
+        }
         let mut tried_routes = HashSet::new();
         let starting_model = self
             .store
@@ -1434,8 +1456,9 @@ impl<'a> RunContext<'a> {
                                 .flatten()
                                 // Part of a refused command may have run.
                                 .filter(|_| {
-                                    git_status_porcelain(&active_request.working_dir)
-                                        .map_or(true, |changes| changes.trim().is_empty())
+                                    self.place.is_private()
+                                        || git_status_porcelain(&active_request.working_dir)
+                                            .map_or(true, |changes| changes.trim().is_empty())
                                 })
                         }),
                         limit_resets_at: None,
@@ -2056,15 +2079,20 @@ fn run_execution_loop_inner(
 
         // Refresh the dynamic turn context every attempt: time, roles, memory and docs state can
         // change while a long-running session stays open. The static system prompt stays frozen.
-        let mut turn_context = build_turn_context(
-            ctx.project_root,
-            ctx.actor.bot_id.is_none().then_some(ctx.store),
-            ctx.config,
-            params.run_started_ms,
-            Some(params.exec_dir),
-            Some(ctx.data_dir),
-        );
-        if let Some(id) = ctx.actor.bot_id.as_deref() {
+        let is_private = ctx.place.is_private();
+        let mut turn_context = if is_private {
+            time_and_folder(params.run_started_ms, Some(params.exec_dir))
+        } else {
+            build_turn_context(
+                ctx.project_root,
+                ctx.actor.bot_id.is_none().then_some(ctx.store),
+                ctx.config,
+                params.run_started_ms,
+                Some(params.exec_dir),
+                Some(ctx.data_dir),
+            )
+        };
+        if let Some(id) = ctx.actor.bot_id.as_deref().filter(|_| !is_private) {
             let rev = ctx.store.bot_snapshot(id, ctx.actor.bot_revision_id)?;
             turn_context.push_behind("Bot profile", &rev.context(ctx.project_root));
             if !matches!(ctx.actor.trigger.as_deref(), Some("room" | "room_chat")) {
@@ -2135,7 +2163,7 @@ fn run_execution_loop_inner(
             provider_prompt = alpha_lock_prompt(&provider_prompt);
         }
         // A CLI knows its command only when nothing stands before it.
-        let command = params.said.filter(|text| {
+        let command = params.said.filter(|_| !is_private).filter(|text| {
             let cli = provider_adapter.kind();
             crate::agent_commands::called(ctx.data_dir, ctx.project_root, cli, text).is_some()
         });
@@ -2356,6 +2384,16 @@ fn run_execution_loop_inner(
             });
         }
 
+        let watchdog_adapter = watchdog_adapter.filter(|watchdog| {
+            let is_left_out = is_private && watchdog.kind() != crate::private_run::AGENT;
+            if is_left_out {
+                ctx.emit_system_notice(warning(&format!(
+                    "nobody reviewed this work: the Watchdog uses {}, and only Claude Code may see a private session.",
+                    watchdog.kind()
+                )));
+            }
+            !is_left_out
+        });
         if let Some(watchdog) = watchdog_adapter {
             if ctx.is_cancelled() {
                 status = ctx.transition(
@@ -2382,7 +2420,9 @@ fn run_execution_loop_inner(
                 None => String::new(),
             };
 
-            let skip_empty_review = if params.worktree_handle.is_some() {
+            let skip_empty_review = if is_private {
+                false
+            } else if params.worktree_handle.is_some() {
                 diff_text.trim().is_empty()
             } else {
                 detect_git_repo(params.exec_dir).is_some()
@@ -2402,8 +2442,9 @@ fn run_execution_loop_inner(
                     None,
                 )?;
 
-                let about_decisions = decided::is_wanted(ctx.data_dir, ctx.project_root)
-                    .then(|| ctx.store.ask_the_watchdog(ctx.run_id));
+                let about_decisions = (!is_private
+                    && decided::is_wanted(ctx.data_dir, ctx.project_root))
+                .then(|| ctx.store.ask_the_watchdog(ctx.run_id));
                 let review_prompt = build_review_prompt(
                     params.raw_task_prompt,
                     &provider_res.output_text,
@@ -2414,10 +2455,14 @@ fn run_execution_loop_inner(
                 let review_req = AdapterRequest {
                     prompt: review_prompt,
                     working_dir: params.exec_dir.to_path_buf(),
-                    role_instructions: build_watchdog_instructions(
-                        ctx.project_root,
-                        params.watchdog_instructions,
-                    ),
+                    role_instructions: if is_private {
+                        Some(crate::private_run::instructions(
+                            params.exec_dir,
+                            "watchdog",
+                        ))
+                    } else {
+                        build_watchdog_instructions(ctx.project_root, params.watchdog_instructions)
+                    },
                 };
 
                 ctx.actor.reviews = true;
@@ -2859,6 +2904,18 @@ fn resolve_pack_role_backend(
 
 const MEMORY_INDEX: &str = "Project memory index";
 
+fn time_and_folder(run_started_ms: i64, exec_dir: Option<&Path>) -> TurnContext {
+    let mut context = TurnContext::new(crate::clock::format_turn_time_context(
+        crate::clock::now_ms(),
+        run_started_ms,
+    ));
+    if let Some(dir) = exec_dir {
+        let text = format!("Working directory: {}", dir.display());
+        context.push("Working directory", &text);
+    }
+    context
+}
+
 fn build_turn_context(
     project_root: &Path,
     store: Option<&SqliteStore>,
@@ -2867,15 +2924,7 @@ fn build_turn_context(
     exec_dir: Option<&Path>,
     data_dir: Option<&Path>,
 ) -> TurnContext {
-    let mut context = TurnContext::new(crate::clock::format_turn_time_context(
-        crate::clock::now_ms(),
-        run_started_ms,
-    ));
-
-    if let Some(dir) = exec_dir {
-        let text = format!("Working directory: {}", dir.display());
-        context.push("Working directory", &text);
-    }
+    let mut context = time_and_folder(run_started_ms, exec_dir);
 
     // Pack routing must be the first delegation guidance the model reads: it pins the user's
     // configured backend/model for agent / scout / Watchdog ahead of any custom role catalog
@@ -3207,6 +3256,8 @@ pub fn switch_run_backend(
     if run.provider == new_provider {
         return Ok(false);
     }
+    // Before the conversation is cut.
+    check_switch(store.data_dir(), &run.project_root, new_provider)?;
 
     let clipped = build_compaction_digest(store, &run, summarizer)?;
     store.switch_run_backend(&run.id, new_provider, &clipped)?;
@@ -3475,12 +3526,14 @@ fn has_active_writer(store: &SqliteStore, parent: Option<&str>) -> Result<bool, 
 }
 
 fn resolve_session_worktree(
+    place: &Place,
     store: &SqliteStore,
     options: &RunOptions,
     run_id: &str,
     is_direct_mode: bool,
 ) -> Result<ResolvedSessionWorktree, EngineError> {
-    if is_direct_mode {
+    // The copy of a private session is a plain folder, also inside of a repository.
+    if is_direct_mode || place.is_private() {
         return Ok((None, false, None));
     }
 
@@ -3594,11 +3647,12 @@ pub(crate) fn changes_a_subagent_misses(
 
 /// Why a run works on the project's own files although its role normally gets a worktree.
 fn missing_worktree(
+    place: &Place,
     project_root: &Path,
     worktree: Option<&WorktreeHandle>,
     is_direct_mode: bool,
 ) -> Option<NoRepo> {
-    if is_direct_mode || worktree.is_some() {
+    if is_direct_mode || worktree.is_some() || place.is_private() {
         return None;
     }
     find_git_repo(project_root).err()
@@ -3786,6 +3840,45 @@ pub fn execute_queued_run_with_routing(
     initial: RunRecord,
     on_progress: &mut dyn FnMut(RunProgress),
 ) -> Result<RunRecord, EngineError> {
+    // Lives longer than all that the run starts.
+    let place = Place::enter(&Start {
+        run_id: &initial.id,
+        data_dir: &options.data_dir,
+        project_root: &options.project_root,
+        provider: provider_adapter.kind(),
+        parent: options.parent_run_id.as_deref(),
+        trigger: options.actor.trigger.as_deref(),
+    });
+    match place {
+        Ok(place) => execute_queued_run_in(
+            &place,
+            store,
+            provider_adapter,
+            watchdog_adapter,
+            options,
+            initial,
+            on_progress,
+        ),
+        Err(reason) => Err(fail_run_before_loop(
+            store,
+            &options.data_dir,
+            &initial.id,
+            1,
+            reason,
+            on_progress,
+        )),
+    }
+}
+
+fn execute_queued_run_in(
+    place: &Place,
+    store: &SqliteStore,
+    provider_adapter: &dyn CliAdapter,
+    watchdog_adapter: Option<&dyn CliAdapter>,
+    options: &RunOptions,
+    initial: RunRecord,
+    on_progress: &mut dyn FnMut(RunProgress),
+) -> Result<RunRecord, EngineError> {
     let mut initial = initial;
     let mut policy = options.permission_policy.clone();
     if let Some(profile) = store.begin_bot_turn(&mut initial, true)? {
@@ -3845,7 +3938,7 @@ pub fn execute_queued_run_with_routing(
     }
 
     let (worktree_handle, owns_worktree, created_worktree) =
-        match resolve_session_worktree(store, options, &run_id, is_direct_mode) {
+        match resolve_session_worktree(place, store, options, &run_id, is_direct_mode) {
             Ok(resolved) => resolved,
             Err(err) => {
                 return Err(fail_run_before_loop(
@@ -3880,7 +3973,9 @@ pub fn execute_queued_run_with_routing(
             on_progress,
         ));
     }
-    if let Err(reason) = check_private_folders(&[&exec_dir]) {
+    let checked = check_private_folders(&[&exec_dir])
+        .and_then(|()| place.check_exec_dir(&options.data_dir, &exec_dir));
+    if let Err(reason) = checked {
         return Err(fail_run_before_loop(
             store,
             &options.data_dir,
@@ -3909,6 +4004,7 @@ pub fn execute_queued_run_with_routing(
     }
 
     let _lifecycle_guard = RunLifecycleGuard::start(
+        place,
         &run_id,
         Some(&run_name),
         &options.project_root,
@@ -3958,42 +4054,55 @@ pub fn execute_queued_run_with_routing(
     let first_message = notes.join("\n\n");
 
     let no_repo = missing_worktree(
+        place,
         &options.project_root,
         worktree_handle.as_ref(),
         is_direct_mode,
     );
     // Without a repository to make a worktree from, the project's own files are the right ones.
     let initial_project_porcelain =
-        if !is_direct_mode && worktree_handle.is_none() && no_repo.is_none() {
+        if !is_direct_mode && worktree_handle.is_none() && no_repo.is_none() && !place.is_private()
+        {
             git_status_porcelain(&options.project_root)
         } else {
             None
         };
 
-    let alpha_delegate_only = alpha_delegate_only_for(&options.role_name, &config);
+    // Nobody could do the work for it in a private session.
+    let alpha_delegate_only =
+        !place.is_private() && alpha_delegate_only_for(&options.role_name, &config);
     let merge_policy = merge_policy_after(options.merge_policy, &options.verify);
-    let recorder = if read_only {
+    // Without Git nobody can undo a turn.
+    let recorder = if read_only || place.is_private() {
         None
     } else {
         let writes = turn_writes(alpha_delegate_only, worktree_handle.as_ref());
         TurnRecorder::start(store, &exec_dir, &run_id, Some(1), writes)
     };
 
-    let frozen_system_instructions = build_effective_role_instructions_with_data_dir(
-        &options.project_root,
-        &exec_dir,
-        Some(&options.data_dir),
-        &options.role_name,
-        options.role_instructions.as_deref(),
-        &crate::session_tools::names_in_session(
-            provider_adapter.kind(),
-            options.approval_handler.is_some(),
-            options.permission_policy.mode == crate::permissions::PermissionMode::ReadOnly,
-            alpha_delegate_only,
-        ),
-    );
+    let frozen_system_instructions = if place.is_private() {
+        Some(crate::private_run::instructions(
+            &exec_dir,
+            &options.role_name,
+        ))
+    } else {
+        build_effective_role_instructions_with_data_dir(
+            &options.project_root,
+            &exec_dir,
+            Some(&options.data_dir),
+            &options.role_name,
+            options.role_instructions.as_deref(),
+            &crate::session_tools::names_in_session(
+                provider_adapter.kind(),
+                options.approval_handler.is_some(),
+                options.permission_policy.mode == crate::permissions::PermissionMode::ReadOnly,
+                alpha_delegate_only,
+            ),
+        )
+    };
 
     let mut ctx = RunContext {
+        place,
         store,
         config: &config,
         run_id: &run_id,
@@ -4032,6 +4141,7 @@ pub fn execute_queued_run_with_routing(
         ctx.warn_about_missing_worktree(reason, watchdog_adapter.is_some());
     }
     ctx.warn_about_skipped_files(&options.role_name);
+    ctx.warn_about_pictures(&options.prompt);
     for trouble in &setup_trouble {
         ctx.emit_system_notice(warning(trouble));
     }
@@ -4176,7 +4286,7 @@ fn finalize_run(
             )?;
         }
     }
-    if may_run_finish_hooks(ctx.role_name, ctx.permission_policy) {
+    if may_run_finish_hooks(ctx.role_name, ctx.permission_policy) && !ctx.place.is_private() {
         evaluate_run_docs_gate(ctx, config, ctx.role_name);
     }
     let _ = crate::memory::capture_run_handoff(ctx.store, ctx.run_id, "run_finished");
@@ -4424,6 +4534,14 @@ pub fn continue_run(
             to: RunStatus::Running,
         });
     }
+    let place = Place::enter(&Start {
+        run_id: &run.id,
+        data_dir: &options.data_dir,
+        project_root: &run.project_root,
+        provider: provider_adapter.kind(),
+        parent: run.parent_run_id.as_deref(),
+        trigger: run.trigger.as_deref(),
+    })?;
     store.note_turn(&run.id, options.approval_handler.is_some())?;
 
     let mut policy = options.permission_policy.clone();
@@ -4451,7 +4569,7 @@ pub fn continue_run(
     let read_only = is_read_only_role(&run.role_name)
         || policy.mode == crate::permissions::PermissionMode::ReadOnly;
     let is_direct_mode = read_only || is_direct_role(&run.role_name);
-    let worktree_handle = if is_direct_mode {
+    let worktree_handle = if is_direct_mode || place.is_private() {
         None
     } else {
         let own_handle = match (
@@ -4493,6 +4611,7 @@ pub fn continue_run(
         .or_else(|| run.worktree_path.clone().filter(|p| p.exists()))
         .unwrap_or_else(|| run.project_root.clone());
     check_private_folders(&[&run.project_root, &exec_dir])?;
+    place.check_exec_dir(&options.data_dir, &exec_dir)?;
     ensure_exec_dir_matches_session_worktree(
         store,
         &run.id,
@@ -4535,6 +4654,7 @@ pub fn continue_run(
     }
     let owns_worktree = !is_direct_mode && worktree_handle.is_some() && run.worktree_path.is_some();
     let _lifecycle_guard = RunLifecycleGuard::start(
+        &place,
         &run.id,
         run.name.as_deref(),
         &run.project_root,
@@ -4543,9 +4663,11 @@ pub fn continue_run(
     );
 
     let (include_prompt, existing_events) = active_transcript(store.list_events(&run.id)?);
-    let alpha_delegate_only = alpha_delegate_only_for(&run.role_name, &config);
+    let alpha_delegate_only =
+        !place.is_private() && alpha_delegate_only_for(&run.role_name, &config);
     let merge_policy = merge_policy_after(run.merge_policy, &options.verify);
-    let recorder = if read_only {
+    // Without Git nobody can undo a turn.
+    let recorder = if read_only || place.is_private() {
         None
     } else {
         // Notifications are not user turns. Missing checkpoints must not shift later turns.
@@ -4683,9 +4805,15 @@ pub fn continue_run(
         format!("{notice_text}\n\n{user_follow_up}")
     };
 
-    let no_repo = missing_worktree(&run.project_root, worktree_handle.as_ref(), is_direct_mode);
+    let no_repo = missing_worktree(
+        &place,
+        &run.project_root,
+        worktree_handle.as_ref(),
+        is_direct_mode,
+    );
     let initial_project_porcelain =
-        if !is_direct_mode && worktree_handle.is_none() && no_repo.is_none() {
+        if !is_direct_mode && worktree_handle.is_none() && no_repo.is_none() && !place.is_private()
+        {
             git_status_porcelain(&run.project_root)
         } else {
             None
@@ -4710,21 +4838,26 @@ pub fn continue_run(
             .or_else(|| run.worktree_path.clone().filter(|p| p.exists())),
     });
 
-    let frozen_system_instructions = build_effective_role_instructions_with_data_dir(
-        &run.project_root,
-        &exec_dir,
-        Some(&options.data_dir),
-        &run.role_name,
-        options.role_instructions.as_deref(),
-        &crate::session_tools::names_in_session(
-            provider_adapter.kind(),
-            options.approval_handler.is_some(),
-            policy.mode == crate::permissions::PermissionMode::ReadOnly,
-            alpha_delegate_only,
-        ),
-    );
+    let frozen_system_instructions = if place.is_private() {
+        Some(crate::private_run::instructions(&exec_dir, &run.role_name))
+    } else {
+        build_effective_role_instructions_with_data_dir(
+            &run.project_root,
+            &exec_dir,
+            Some(&options.data_dir),
+            &run.role_name,
+            options.role_instructions.as_deref(),
+            &crate::session_tools::names_in_session(
+                provider_adapter.kind(),
+                options.approval_handler.is_some(),
+                policy.mode == crate::permissions::PermissionMode::ReadOnly,
+                alpha_delegate_only,
+            ),
+        )
+    };
 
     let mut ctx = RunContext {
+        place: &place,
         store,
         config: &config,
         run_id: &run.id,
@@ -4759,6 +4892,7 @@ pub fn continue_run(
         ctx.warn_about_missing_worktree(reason, watchdog_adapter.is_some());
     }
     ctx.warn_about_skipped_files(&run.role_name);
+    ctx.warn_about_pictures(user_follow_up);
     let no_verify = VerifyConfig::default();
     let outcome = run_execution_loop(
         &mut ctx,
@@ -8344,6 +8478,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
         let mut progress_log = Vec::new();
         let mut on_prog = |p: RunProgress| progress_log.push(p);
         let mut ctx = RunContext {
+            place: &Place::undecided(),
             store: &store,
             config: &cfg,
             run_id: &run_id,
@@ -8460,6 +8595,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
         let mut progress_fb = Vec::new();
         let mut on_prog_fb = |p: RunProgress| progress_fb.push(p);
         let mut ctx_fb = RunContext {
+            place: &Place::undecided(),
             store: &store,
             config: &cfg,
             run_id: &run_id,
@@ -8536,6 +8672,7 @@ on_finish = ["printf '%s:%s' \"$DINGO_ROLE\" \"$DINGO_RUN_ID\" > finish_marker.t
         let session = "sess-old-provider";
         let mut ignore = |_: RunProgress| {};
         let mut ctx = RunContext {
+            place: &Place::undecided(),
             store: &store,
             config: &cfg,
             run_id: &run_id,
@@ -9509,6 +9646,7 @@ EOF
         let marker = project.0.join("session-hook-ran");
         let start_run = || {
             drop(RunLifecycleGuard::start(
+                &Place::undecided(),
                 "hook-trust-run",
                 None,
                 &project.0,

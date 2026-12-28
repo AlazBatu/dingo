@@ -24,10 +24,26 @@ use crate::build_dirs::BuildDirs;
 
 mod private;
 pub use private::PrivateFolders;
-pub(crate) use private::{confined, copy_file, read_file, read_text, write_file};
+pub(crate) use private::{confined, copy_file, read_file, read_own_file, read_text, write_file};
 
 /// Path to the macOS Seatbelt profile compiler/runner.
 const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
+
+fn sandbox_exec() -> &'static str {
+    #[cfg(test)]
+    if let Some(stand_in) = STAND_IN.with(std::cell::Cell::get) {
+        return stand_in;
+    }
+    SANDBOX_EXEC
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Starts programs in place of `sandbox-exec` on this thread. macOS starts no sandbox inside
+    /// another, so a test that has to see what a program gets cannot use the real one.
+    pub(crate) static STAND_IN: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
+}
 
 /// Directories that are always writable even in [`SandboxMode::ReadOnly`] so a shell can
 /// still create scratch/temporary files. These are fixed strings (never canonicalized) so
@@ -396,7 +412,7 @@ pub fn wrap_command_with_denied_exec(
     wrapped.push(profile);
     wrapped.push(program.to_owned());
     wrapped.extend_from_slice(args);
-    (SANDBOX_EXEC.to_owned(), wrapped)
+    (sandbox_exec().to_owned(), wrapped)
 }
 
 /// Wraps a tool shell (`bash` tool, verification commands) and denies `process-exec` of the
@@ -495,7 +511,7 @@ pub fn try_wrap_command_with_denied_exec(
         wrapped.push(profile);
         wrapped.push(program.to_owned());
         wrapped.extend_from_slice(args);
-        Ok((SANDBOX_EXEC.to_owned(), wrapped))
+        Ok((sandbox_exec().to_owned(), wrapped))
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -734,7 +750,7 @@ fn push_symlink_deny(out: &mut String, root: &Path) {
 }
 
 fn sandbox_exec_available() -> bool {
-    Path::new(SANDBOX_EXEC).exists()
+    Path::new(sandbox_exec()).exists()
 }
 
 /// Returns the deterministic list of writable paths enforced by Linux Landlock for `mode`.
