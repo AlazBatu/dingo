@@ -16,7 +16,7 @@ use crate::names::{Answer, Answered};
 use crate::number::Factor;
 use crate::pseudonym::{Found, Labels, Part, COMPANY, IBAN, PERSON, PHONE, TCKN};
 use crate::suspects::Harmless;
-use crate::{alias, files, fold, pseudonym, Error, Result};
+use crate::{alias, edit, files, fold, pseudonym, Error, Result};
 
 const MAGIC: &[u8] = b"dingo-mask vault 3\n";
 /// Before a value had several spellings, and before the vault had answers of the user. A program
@@ -708,6 +708,30 @@ impl Vault {
             Form::Text
         };
         Some((entry.spelled(part, found.spelling)?, form))
+    }
+
+    /// The values that a rule or the user named and that the search in free text leaves out, each
+    /// with its pseudonyms.
+    pub(crate) fn short_values(&self) -> HashMap<String, BTreeSet<String>> {
+        let mut found: HashMap<String, BTreeSet<String>> = HashMap::new();
+        for (entry, at) in self.contents.entries.iter().zip(0..) {
+            let is_named = entry.source().is_some_and(|source| source != Source::File);
+            if !is_named || self.joined.contains(&at) {
+                continue;
+            }
+            for part in [Part::Whole, Part::First, Part::Last, Part::Short] {
+                let spelled =
+                    (1..).map_while(|number| Some((number, entry.spelled(part, number)?)));
+                for (number, value) in spelled {
+                    if edit::is_short_secret(value, &entry.label, part) {
+                        let label = part.label(&entry.label);
+                        let name = pseudonym::name(&label, &entry.digits, number);
+                        found.entry(value.to_owned()).or_default().insert(name);
+                    }
+                }
+            }
+        }
+        found
     }
 
     pub(crate) fn labels(&self) -> &Labels {
