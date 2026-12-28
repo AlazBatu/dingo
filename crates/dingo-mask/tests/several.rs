@@ -154,6 +154,23 @@ fn joins() -> Vec<String> {
     joins
 }
 
+/// `part` with something at its start or at its end that is no part of the name. No list of the
+/// engine has the last words.
+fn with_an_edge(part: &str, at: usize) -> String {
+    let edges = [
+        "1.", "1)", "(1)", "2-", "II.", "7", "2024", "%60", "60%", "№ 3", "#4", "X", "B.", "eski",
+        "yerine", "c/o", "sonra", "adına", "artık", "xqz", "brüt", "kapandı", "p.p.", "'nin",
+    ];
+    let edge = edges[at / 2 % edges.len()];
+    if at.is_multiple_of(2) {
+        format!("{edge} {part}")
+    } else {
+        // An ending touches its word.
+        let space = if edge.starts_with('\'') { "" } else { " " };
+        format!("{part}{space}{edge}")
+    }
+}
+
 #[test]
 fn no_part_of_a_cell_is_passed_over_without_a_word() {
     let people = [
@@ -204,6 +221,47 @@ fn no_part_of_a_cell_is_passed_over_without_a_word() {
                 let all = vec![parts[one], parts[two]];
                 checks.push((column, all.join(join), all));
             }
+            // The same between parts with something at an edge, and between three.
+            for more in 0..4 {
+                if (at + more) % 16 >= 2 * common::cases(1) {
+                    continue;
+                }
+                let turn = at * 4 + more;
+                let first = turn % 5;
+                let second = (first + 1 + turn / 5 % 4) % 5;
+                let third = (second + 1 + turn / 20 % 8) % 10;
+                let is_three = more == 3 && third != first;
+                let all = [first, second, third].map(|at| parts[at]);
+                let all = all[..if is_three { 3 } else { 2 }].to_vec();
+                let edged = all.iter().zip([turn, turn / 48 + turn * 5, turn * 7]);
+                let edged: Vec<_> = edged
+                    .enumerate()
+                    // Some parts have nothing beside them.
+                    .map(|(place, (part, edge))| match (turn + place) % 4 {
+                        0 => (*part).to_owned(),
+                        _ => with_an_edge(part, edge),
+                    })
+                    .collect();
+                checks.push((column, edged.join(join), all));
+            }
+        }
+    }
+    // Every pair of parts with the usual signs, and three parts.
+    let signs = [
+        " / ", "/", "; ", " | ", ", ", " + ", " & ", " ve ", " - ", " – ", "\n", " VE ", " Ve ",
+        " ile ", " İLE ", " veya ", " and ",
+    ];
+    for (column, parts) in [("Yetkili", people), ("Müşteri", companies)] {
+        for (at, sign) in signs.iter().enumerate() {
+            for one in 0..parts.len() {
+                if (one + at) % 8 >= common::cases(1) {
+                    continue;
+                }
+                let two = (one + at % 8 + 1) % parts.len();
+                let three = (one + 2 * at + 5) % parts.len();
+                let all = vec![parts[one], parts[two], parts[three]];
+                checks.push((column, all.join(sign), all));
+            }
         }
     }
     for (column, cell, parts) in [
@@ -251,7 +309,8 @@ fn no_part_of_a_cell_is_passed_over_without_a_word() {
     ] {
         checks.push((column, cell.to_owned(), parts));
     }
-    let threads = 4;
+    // Most of the time goes by until the disk has the files.
+    let threads = 16;
     let wrong: Vec<String> = std::thread::scope(|scope| {
         let work = (0..threads).map(|first| {
             let checks = &checks;
@@ -271,6 +330,7 @@ fn no_part_of_a_cell_is_passed_over_without_a_word() {
             .flat_map(|one| one.join().unwrap())
             .collect()
     });
+    println!("{} cells", checks.len());
     assert!(
         wrong.is_empty(),
         "{} of {}: {wrong:#?}",
@@ -317,6 +377,87 @@ fn names_are_found_whatever_stands_at_their_edge() {
     );
 }
 
+/// What the review found at the edges of the parts: list numbers, years, and small words that say
+/// something about the name beside them.
+#[test]
+fn names_are_found_beside_what_belongs_to_no_name() {
+    for (column, cell, names) in [
+        (
+            "Müşteri",
+            "1. Deniz Lojistik A.Ş.\n2. Kaya Yapı Ltd. Şti.",
+            &[
+                "Deniz Lojistik A.Ş.",
+                "Deniz Lojistik",
+                "Kaya Yapı Ltd. Şti.",
+                "Kaya Yapı",
+            ][..],
+        ),
+        ("Müşteri", "1. Vestel\n2. Arçelik", &["Vestel", "Arçelik"]),
+        ("Müşteri", "1. Vestel / 2. Arçelik", &["Vestel", "Arçelik"]),
+        ("Müşteri", "I. Vestel / II. Arçelik", &["Vestel", "Arçelik"]),
+        ("Müşteri", "1-Vestel / 2-Arçelik", &["Vestel", "Arçelik"]),
+        ("Müşteri", "A. Vestel / B. Arçelik", &["Vestel", "Arçelik"]),
+        ("Müşteri", "Vestel1 / Arçelik2", &["Vestel", "Arçelik"]),
+        (
+            "Müşteri",
+            "Vestel 2024 / Arçelik 2025",
+            &["Vestel", "Arçelik"],
+        ),
+        (
+            "Müşteri",
+            "Vestel A.Ş. 2024 / %60 Arçelik",
+            &["Vestel A.Ş.", "Vestel", "Arçelik"],
+        ),
+        (
+            "Müşteri",
+            "2024 Vestel A.Ş. / X Arçelik Ltd. Şti.",
+            &["Vestel", "Arçelik"],
+        ),
+        ("Müşteri", "Vestel (eski Arçelik)", &["Vestel", "Arçelik"]),
+        ("Müşteri", "Vestel / eski Arçelik", &["Vestel", "Arçelik"]),
+        ("Müşteri", "Vestel, sonra Arçelik", &["Vestel", "Arçelik"]),
+        ("Müşteri", "Vestel yerine / Arçelik", &["Vestel", "Arçelik"]),
+        ("Müşteri", "Vestel c/o Arçelik", &["Vestel", "Arçelik"]),
+        ("Müşteri", "Vestel'in / Arçelik", &["Vestel", "Arçelik"]),
+        // The number or the letter can belong to the name, so both are searched for.
+        ("Müşteri", "Grup 7 / A 101", &["Grup 7", "A 101"]),
+        ("Yetkili", "Can Öz c/o Ece Su", &["Can Öz", "Ece Su"]),
+        ("Yetkili", "Can Öz yerine / Ece Su", &["Can Öz", "Ece Su"]),
+        ("Yetkili", "Can Öz X / eski Ece Su", &["Can Öz", "Ece Su"]),
+    ] {
+        let desk = Desk::in_process(RULES);
+        desk.write("real/a.csv", format!("{column}\n\"{cell}\"\n"));
+        for (at, name) in names.iter().enumerate() {
+            desk.write(&format!("real/{at}.txt"), format!("Bugün {name} geldi."));
+        }
+        desk.there_and_back();
+        for (at, name) in names.iter().enumerate() {
+            let text = desk.text(&format!("masked/{at}.txt"));
+            let is_hidden = ["Bugün Kişi", "Bugün Firma"].iter().any(|start| {
+                let rest = text.strip_prefix(start);
+                rest.is_some_and(|rest| rest.ends_with(" geldi.") && !rest.contains(name))
+            });
+            assert!(is_hidden, "{name} of {cell:?}: {text}");
+        }
+    }
+}
+
+/// In capitals nothing tells a word beside the name from a word of it, so such a cell is counted.
+#[test]
+fn a_word_in_capitals_beside_a_name_is_counted() {
+    for (cell, name) in [
+        ("VESTEL / ESKİ ARÇELİK", "ARÇELİK"),
+        ("Vestel / Arçelik Ocak 2024", "Arçelik"),
+        ("Vestel / İptal Deniz Lojistik A.Ş.", "Deniz Lojistik"),
+        ("eski Arçelik", "Arçelik"),
+        ("1. Vestel", "Vestel"),
+    ] {
+        let (open, is_counted) = passed_over("Müşteri", cell, &[name]);
+        assert!(is_counted, "{cell}: {open:?}");
+    }
+    assert!(!passed_over("Müşteri", "Vestel / Deniz Lojistik A.Ş.", &[]).1);
+}
+
 /// A sign without a space also stands inside a name, so the cell is counted as well.
 #[test]
 fn two_full_names_around_a_glued_sign_are_found() {
@@ -350,6 +491,15 @@ fn one_name_is_not_counted() {
         "ayse.yilmaz",
         "Conan O'Brien",
         "Ayşe Yılmaz Hanım",
+        "E. Kaya",
+        "KAYA, E.",
+        "Ayşe yılmaz",
+        "Ayşe Yılmaz hanım",
+        "Dr. E. Kaya",
+        "Ayşe N. Kaya",
+        "Ali Şen",
+        "Ece Su",
+        "Can Öz",
     ];
     let companies = [
         "Örnek Gıda San. ve Tic. A.Ş.",
@@ -364,6 +514,15 @@ fn one_name_is_not_counted() {
         "Hayat A.Ş.",
         "Örnek Gıda A.Ş",
         "Yeni Hayat Tekstil",
+        "3M",
+        "Grup 7",
+        "A 101",
+        "A101",
+        "n11",
+        "Vestel 2024",
+        "X Yapı",
+        "7-Eleven",
+        "McDonald's",
     ];
     let rows = people.iter().zip(companies);
     let rows: String = rows
