@@ -258,8 +258,12 @@ pub fn confirm(
 /// about all, and of two about the same the last one counts.
 ///
 /// The agent sees the heading of every column with an answer, also of a hidden one. So an answer
-/// about a name that only stands in tables that are not confirmed is wrong.
+/// about a name that only stands in tables that are not confirmed is wrong. The confirmation has to
+/// be in `rules` themselves, because masking has nothing else: `columns` can be older or newer.
 pub fn answer(columns: &Columns, answers: &[Answer], rules: &mut Rules) -> Result<()> {
+    let is_confirmed = |table: &&Table| rules.at(&table.place).is_confirmed(&table.headings);
+    let tables: Vec<_> = columns.tables.iter().filter(is_confirmed).collect();
+    let confirmed: HashSet<_> = tables.iter().map(|table| &table.place).collect();
     let listed = columns.columns.iter();
     let listed: HashMap<_, _> = listed.map(|one| (header_key(&one.name), one)).collect();
     let mut last = BTreeMap::new();
@@ -267,12 +271,14 @@ pub fn answer(columns: &Columns, answers: &[Answer], rules: &mut Rules) -> Resul
         let column = listed.get(&header_key(&answer.column));
         let column = column.ok_or_else(|| wrong(number, "is about a column that is not there"))?;
         let is_confirmed = match &answer.place {
-            None => column.can_be_answered(),
-            Some(place) => {
-                let one = column.places.iter().find(|one| one.place == *place);
-                let why = "is about a table without this column";
-                one.ok_or_else(|| wrong(number, why))?.confirmed
+            None => {
+                let mut places = column.places.iter();
+                places.any(|one| confirmed.contains(&one.place))
             }
+            Some(place) if column.places.iter().any(|one| one.place == *place) => {
+                confirmed.contains(place)
+            }
+            Some(_) => return Err(wrong(number, "is about a table without this column")),
         };
         if !is_confirmed {
             let why = "is about a table whose header row is not confirmed";
@@ -292,7 +298,7 @@ pub fn answer(columns: &Columns, answers: &[Answer], rules: &mut Rules) -> Resul
             Some(place) => changes.here.push((place, name, holds)),
         }
     }
-    for table in columns.tables.iter().filter(|table| table.confirmed) {
+    for table in tables {
         if table.decimal_comma && rules.at(&table.place).style() != Style::Comma {
             changes.with_comma.push(&table.place);
         }
