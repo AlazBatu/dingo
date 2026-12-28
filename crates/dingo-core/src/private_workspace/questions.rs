@@ -8,7 +8,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use dingo_mask::columns::{self, Column, Columns, Header, Place, Table};
+use dingo_mask::columns::{self, Column, Columns, Place, Table};
 use dingo_mask::names::{self, Answered, List};
 use dingo_mask::Rules;
 use serde::{Deserialize, Serialize};
@@ -32,11 +32,11 @@ struct Settings {
 }
 
 impl Questions {
-    /// Tables whose header row nobody has confirmed. A guess is no confirmation: the row can have
-    /// data in it, and the agent sees the headings.
+    /// Tables whose header row nobody has confirmed. The row can have data in it, and the agent sees
+    /// the headings.
     pub fn unconfirmed(&self) -> impl Iterator<Item = &Table> {
         let tables = self.columns.tables.iter();
-        tables.filter(|table| table.header != Header::Given && !self.hidden.contains(&table.place))
+        tables.filter(|table| !table.confirmed && !self.hidden.contains(&table.place))
     }
 
     pub fn open_columns(&self) -> impl Iterator<Item = &Column> {
@@ -78,18 +78,32 @@ impl PrivateWorkspaces {
         })
     }
 
-    /// Keeps in which row of each table the names of its columns are, counted from 1: all of them
-    /// or none. The agent sees the names in these rows that the user answers. Prepare again before
-    /// the columns are answered.
-    pub fn confirm_headers(&self, prepared: &Prepared, rows: &[(Place, u32)]) -> Result<()> {
-        for (place, _) in rows {
+    /// Keeps that the user has seen the [`headings`](Table::headings) of these `tables` and that they
+    /// are headings: all of them or none. The agent sees those that the user answers. `folder` is the
+    /// real folder, and when one of the rows is not the same there any more, that is an error. Prepare
+    /// again before the columns are answered.
+    pub fn confirm_headers(
+        &self,
+        prepared: &Prepared,
+        folder: &Path,
+        tables: &[Place],
+    ) -> Result<()> {
+        for place in tables {
             prepared.questions.check_table(place)?;
         }
         self.change_rules(&prepared.vault, |rules| {
-            for (place, row) in rows {
-                rules.set_header_row(place, *row)?;
-            }
+            columns::confirm(folder, &prepared.questions.columns, tables, rules)?;
             Ok(())
+        })
+    }
+
+    /// Keeps that the names of the columns stand in another row of a table, counted from 1. That
+    /// confirms nothing: prepare again, show the row, and call
+    /// [`confirm_headers`](Self::confirm_headers).
+    pub fn choose_header_row(&self, prepared: &Prepared, table: &Place, row: u32) -> Result<()> {
+        prepared.questions.check_table(table)?;
+        self.change_rules(&prepared.vault, |rules| {
+            Ok(rules.set_header_row(table, row)?)
         })
     }
 

@@ -114,11 +114,11 @@ mod on_macos {
         /// no word is a name.
         fn answer(&self, prepared: &Prepared) {
             let tables = prepared.unconfirmed_tables();
-            let rows: Vec<_> = tables
-                .map(|table| (table.place.clone(), table.header_row))
-                .collect();
-            if !rows.is_empty() {
-                return self.all().confirm_headers(prepared, &rows).unwrap();
+            let tables: Vec<_> = tables.map(|table| table.place.clone()).collect();
+            if !tables.is_empty() {
+                let folder = self.path("Gizem");
+                let done = self.all().confirm_headers(prepared, &folder, &tables);
+                return done.unwrap();
             }
             let answers = prepared.open_columns().map(|column| columns::Answer {
                 column: column.name.clone(),
@@ -843,19 +843,61 @@ mod on_macos {
             assert!(!copy.contains(name), "{copy}");
         }
 
-        // When the first row is a header after all, the user names it.
+        // A name that looks like no heading is one when the user says so.
         desk.write("Gizem/bölge.csv", "Zorlu,Adet\nMerkez,3\n");
         let prepared = desk.prepare("s1").unwrap();
         assert_eq!(unconfirmed(&prepared), ["bölge.csv"]);
-        let rows = [(place("bölge.csv"), 1)];
-        all.confirm_headers(&prepared, &rows).unwrap();
-        let wrong = [(place("bölge.csv"), 2), (place("yok.csv"), 1)];
-        let wrong = all.confirm_headers(&prepared, &wrong);
+        let folder = desk.path("Gizem");
+        let wrong = [place("bölge.csv"), place("yok.csv")];
+        let wrong = all.confirm_headers(&prepared, &folder, &wrong);
         assert!(matches!(wrong, Err(Error::NoTable)));
+        assert_eq!(unconfirmed(&desk.prepare("s1").unwrap()), ["bölge.csv"]);
+        all.confirm_headers(&prepared, &folder, &[place("bölge.csv")])
+            .unwrap();
         desk.ready("s1");
         assert!(desk
             .text(&desk.work("bölge.csv"))
             .starts_with("Zorlu,Adet\n"));
+    }
+
+    #[test]
+    fn a_header_row_counts_only_as_the_user_saw_it() {
+        let desk = Desk::new();
+        desk.ready("s1");
+        let table = Place {
+            file: "ek.csv".to_owned(),
+            sheet: None,
+        };
+        let folder = desk.path("Gizem");
+        desk.write("Gizem/ek.csv", "Rapor,Ocak\nBölge,Adet\nMerkez,3\n");
+        let prepared = desk.prepare("s1").unwrap();
+        assert_eq!(unconfirmed(&prepared), ["ek.csv"]);
+
+        // Another row is asked about again.
+        let all = desk.all();
+        all.choose_header_row(&prepared, &table, 2).unwrap();
+        let prepared = desk.prepare("s1").unwrap();
+        assert!(!prepared.ready);
+        let shown: Vec<_> = prepared.unconfirmed_tables().collect();
+        assert_eq!(shown[0].headings(), ["Bölge", "Adet"]);
+
+        // The file has changed since the user saw it.
+        desk.write("Gizem/ek.csv", "Rapor,Ocak\nToni Kalan,3\nMerkez,3\n");
+        let late = all.confirm_headers(&prepared, &folder, std::slice::from_ref(&table));
+        let said = late.unwrap_err().to_string();
+        assert!(!said.contains("Toni"), "{said}");
+        let prepared = desk.prepare("s1").unwrap();
+        assert_eq!(unconfirmed(&prepared), ["ek.csv"]);
+        assert!(!desk.text(&desk.work("ek.csv")).contains("Toni"));
+
+        // A confirmed table that loses its header is not confirmed any more.
+        desk.write("Gizem/ek.csv", "Rapor,Ocak\nBölge,Adet\nMerkez,3\n");
+        desk.ready("s1");
+        desk.write("Gizem/ek.csv", "Rapor,Ocak\nToni Kalan,3\nMerkez,3\n");
+        let prepared = desk.prepare("s1").unwrap();
+        assert!(!prepared.ready);
+        assert_eq!(unconfirmed(&prepared), ["ek.csv"]);
+        assert!(!desk.text(&desk.work("ek.csv")).contains("Toni"));
     }
 
     #[test]
