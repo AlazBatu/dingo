@@ -1,0 +1,227 @@
+//! Files and folders of private sessions. Nothing here follows a link.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{self, ErrorKind};
+use std::path::{Path, PathBuf};
+
+use super::{Error, Result};
+use crate::trust::sha256_hex;
+
+/// Files by their path inside a folder, with `/` between its parts, and the SHA-256 of each.
+pub(super) type Hashes = BTreeMap<String, String>;
+
+/// Something in a folder that is no folder to look into.
+pub(super) struct Entry {
+    /// The path inside the folder, with `/` between its parts.
+    pub name: String,
+    pub path: PathBuf,
+    /// Whether it is a file. Links, hidden folders and names that are no text are not.
+    pub is_file: bool,
+}
+
+/// Everything below `folder` but `without`, in the order of the names. A hidden folder is one entry.
+pub(super) fn walk(folder: &Path, without: Option<&Path>) -> io::Result<Vec<Entry>> {
+    let mut found = Vec::new();
+    add(folder, "", without, &mut found)?;
+    Ok(found)
+}
+
+fn add(
+    folder: &Path,
+    before: &str,
+    without: Option<&Path>,
+    found: &mut Vec<Entry>,
+) -> io::Result<()> {
+    let mut entries = fs::read_dir(folder)?.collect::<io::Result<Vec<_>>>()?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let path = entry.path();
+        if without.is_some_and(|without| is_same(&path, without)) {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let is_text = file_name.to_str().is_some();
+        let name = format!("{before}{}", file_name.to_string_lossy());
+        let kind = entry.file_type()?;
+        let is_hidden = file_name.to_string_lossy().starts_with(['.', '~']);
+        if kind.is_dir() && is_text && !is_hidden {
+            add(&path, &format!("{name}/"), None, found)?;
+        } else {
+            found.push(Entry {
+                name,
+                path,
+                is_file: kind.is_file() && is_text,
+            });
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn hash(file: &Path) -> io::Result<String> {
+    Ok(sha256_hex(&fs::read(file)?))
+}
+
+/// The number that the volume has for a folder. It stays when the folder is renamed, and another
+/// folder in its place has another one.
+#[cfg(unix)]
+pub(super) fn number_of(meta: &fs::Metadata) -> u64 {
+    std::os::unix::fs::MetadataExt::ino(meta)
+}
+
+// No private session starts there.
+#[cfg(not(unix))]
+pub(super) fn number_of(_meta: &fs::Metadata) -> u64 {
+    0
+}
+
+/// Whether both paths are the same file or folder, however they are written.
+#[cfg(unix)]
+fn is_same(one: &Path, other: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let id = |path| fs::symlink_metadata(path).map(|meta| (meta.dev(), meta.ino()));
+    matches!((id(one), id(other)), (Ok(one), Ok(other)) if one == other)
+}
+
+#[cfg(not(unix))]
+fn is_same(one: &Path, other: &Path) -> bool {
+    one == other
+}
+
+/// The path of `path` inside `folder`, empty for the folder itself. Both without links.
+pub(super) fn inside(path: &Path, folder: &Path) -> Option<PathBuf> {
+    let around = path
+        .ancestors()
+        .find(|around| *around == folder || is_same(around, folder))?;
+    path.strip_prefix(around).ok().map(Path::to_owned)
+}
+
+/// The path without links, also when its last parts do not exist. An error when nobody can say
+/// where it leads.
+pub(super) fn resolve(path: &Path) -> io::Result<PathBuf> {
+    let path = std::path::absolute(path)?;
+    let mut missing = Vec::new();
+    for there in path.ancestors() {
+        match fs::canonicalize(there) {
+            Ok(mut real) => {
+                real.extend(missing.iter().rev());
+                return Ok(real);
+            }
+            Err(err) if err.kind() != ErrorKind::NotFound => return Err(err),
+            // A link to something that is not there.
+            Err(err) if there.is_symlink() => return Err(err),
+            Err(err) => missing.push(there.file_name().ok_or(err)?),
+        }
+    }
+    Ok(path)
+}
+
+/// Whether `path` itself is a folder, and no link to one.
+pub(super) fn is_folder(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
+}
+
+pub(super) fn is_there(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok()
+}
+
+/// Makes `folder`, readable for this user only, also when it was there with other rights. Refuses
+/// a link in its place.
+pub(super) fn private_folder(folder: &Path) -> Result<()> {
+    if is_there(folder) && !is_folder(folder) {
+        return Err(Error::Place);
+    }
+    fs::create_dir_all(folder)?;
+    #[cfg(unix)]
+    fs::set_permissions(folder, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+    Ok(())
+}
+
+/// Copies a file for this user only. Neither the lock of the Finder nor the rights come along, so
+/// that the copy can be deleted.
+pub(super) fn copy(from: &Path, to: &Path) -> io::Result<()> {
+    if let Some(folder) = to.parent() {
+        fs::create_dir_all(folder)?;
+    }
+    // On the same volume of a Mac this takes no space.
+    fs::copy(from, to)?;
+    unlock(to, 0o600)
+}
+
+/// Writes `to` in one step, as the user's other files are written. `new` is a free place beside.
+pub(super) fn publish(from: &Path, new: &Path, to: &Path) -> io::Result<()> {
+    match fs::remove_file(new) {
+        Err(err) if err.kind() != ErrorKind::NotFound => return Err(err),
+        _ => {}
+    }
+    let mut file = fs::File::create_new(new)?;
+    io::copy(&mut fs::File::open(from)?, &mut file)?;
+    file.sync_all()?;
+    fs::rename(new, to)
+}
+
+/// Puts a link that leads nowhere at `to`. Masking names links as left out and never reads them.
+#[cfg(unix)]
+pub(super) fn stand_in(to: &Path) -> io::Result<()> {
+    if let Some(folder) = to.parent() {
+        fs::create_dir_all(folder)?;
+    }
+    std::os::unix::fs::symlink(".", to)
+}
+
+#[cfg(not(unix))]
+pub(super) fn stand_in(_to: &Path) -> io::Result<()> {
+    Err(ErrorKind::Unsupported.into())
+}
+
+/// Deletes `path` and everything below it, also what an agent has write-protected. A link is
+/// deleted itself, never what it leads to.
+pub(super) fn remove(path: &Path) -> io::Result<()> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    if !meta.is_dir() {
+        return fs::remove_file(path);
+    }
+    if fs::remove_dir_all(path).is_ok() {
+        return Ok(());
+    }
+    unlock_all(path)?;
+    fs::remove_dir_all(path)
+}
+
+fn unlock_all(folder: &Path) -> io::Result<()> {
+    unlock(folder, 0o700)?;
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            unlock_all(&entry.path())?;
+        } else if kind.is_file() {
+            unlock(&entry.path(), 0o600)?;
+        }
+    }
+    Ok(())
+}
+
+/// Takes the lock of the Finder away and sets the rights. `path` is no link.
+#[cfg(unix)]
+fn unlock(path: &Path, mode: u32) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+        // SAFETY: `name` ends with a zero and lives through the call.
+        if unsafe { libc::chflags(name.as_ptr(), 0) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(mode))
+}
+
+#[cfg(not(unix))]
+fn unlock(_path: &Path, _mode: u32) -> io::Result<()> {
+    Ok(())
+}
