@@ -1,8 +1,9 @@
 //! The browser that agents test pages with: installs it, turns it on, shows it live, stops it.
 //!
 //! `agent-browser` offers a WebSocket on a loopback port. It refuses the page of another port, so
-//! this relays it. Only the picture and the address go to the page. Nothing goes the other way:
-//! the stream would also accept clicks and keys.
+//! this relays it. From an agent's browser only the picture and the address go to the page, and
+//! nothing goes the other way: the user watches. A page that the user runs also takes clicks and
+//! keys, see [`super::page_run`].
 
 use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
@@ -237,7 +238,7 @@ pub(super) fn watch(stream: &mut TcpStream, data_dir: &Path, run_id: &str) {
     let _ = stream.write_all(format!("{}\n", json!({ "state": state })).as_bytes());
 }
 
-fn connect(port: u16) -> std::io::Result<BufReader<TcpStream>> {
+pub(super) fn connect(port: u16) -> std::io::Result<BufReader<TcpStream>> {
     let mut socket = TcpStream::connect((Ipv4Addr::LOCALHOST, port))?;
     socket.set_read_timeout(Some(HEARTBEAT))?;
     // The key only has to be 16 bytes. It protects caches between two parties, not this.
@@ -260,8 +261,29 @@ fn connect(port: u16) -> std::io::Result<BufReader<TcpStream>> {
     Ok(reader)
 }
 
+/// Sends one text frame. A client has to mask it, and a mask of zeros leaves the text as it is: it
+/// protects caches between two parties, not this.
+pub(super) fn send_message(stream: &mut impl Write, message: &Value) -> std::io::Result<()> {
+    let text = message.to_string();
+    let mut frame = vec![0x81];
+    match u16::try_from(text.len()) {
+        Ok(length @ 0..=125) => frame.push(0x80 | length.to_be_bytes()[1]),
+        Ok(length) => {
+            frame.push(0x80 | 126);
+            frame.extend(length.to_be_bytes());
+        }
+        Err(_) => {
+            frame.push(0x80 | 127);
+            frame.extend((text.len() as u64).to_be_bytes());
+        }
+    }
+    frame.extend([0; 4]);
+    frame.extend(text.as_bytes());
+    stream.write_all(&frame)
+}
+
 /// Reads one frame of a server, which is never masked. `None` is a frame without text.
-fn read_message(source: &mut impl Read) -> std::io::Result<Option<Vec<u8>>> {
+pub(super) fn read_message(source: &mut impl Read) -> std::io::Result<Option<Vec<u8>>> {
     let mut head = [0u8; 2];
     source.read_exact(&mut head)?;
     let length = match head[1] & 0x7f {
@@ -290,7 +312,7 @@ fn read_message(source: &mut impl Read) -> std::io::Result<Option<Vec<u8>>> {
 }
 
 /// What the page needs from a message of the stream, or nothing.
-fn page_line(message: &[u8]) -> Option<String> {
+pub(super) fn page_line(message: &[u8]) -> Option<String> {
     let message: Value = serde_json::from_slice(message).ok()?;
     match message["type"].as_str()? {
         "frame" => {
@@ -300,6 +322,7 @@ fn page_line(message: &[u8]) -> Option<String> {
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='));
             safe.then(|| json!({ "image": image }).to_string())
         }
+        "url" => Some(json!({ "url": message["url"].as_str()? }).to_string()),
         "tabs" => {
             let tab = message["tabs"]
                 .as_array()?
@@ -369,6 +392,8 @@ mod tests {
         let tabs =
             br#"{"type":"tabs","tabs":[{"active":false,"url":"a"},{"active":true,"url":"b"}]}"#;
         assert_eq!(page_line(tabs).unwrap(), r#"{"url":"b"}"#);
+        let gone_on = br#"{"type":"url","url":"c","timestamp":1}"#;
+        assert_eq!(page_line(gone_on).unwrap(), r#"{"url":"c"}"#);
         assert!(page_line(br#"{"type":"console","text":"secret"}"#).is_none());
     }
 }

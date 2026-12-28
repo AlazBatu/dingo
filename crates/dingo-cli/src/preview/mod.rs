@@ -87,12 +87,17 @@ impl Kind {
 }
 
 /// Folders a session works in, the most specific first.
-fn roots(run: &RunRecord) -> Vec<PathBuf> {
+pub fn roots(run: &RunRecord) -> Vec<PathBuf> {
     run.worktree_path
         .iter()
         .chain([&run.project_root])
         .filter_map(|p| p.canonicalize().ok())
         .collect()
+}
+
+/// Whether the file is a page that a browser runs.
+pub fn is_page(path: &Path) -> bool {
+    Kind::of(path) == Some(Kind::Text("html"))
 }
 
 /// Finds the file `named` by an agent, which may be relative to either folder.

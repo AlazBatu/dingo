@@ -11,6 +11,7 @@ mod dictation;
 mod dictation_live;
 mod handover;
 mod meetings;
+mod page_run;
 mod rooms;
 mod sound;
 mod tts;
@@ -324,6 +325,8 @@ fn serve_with_stop(
         .map(|a| a.port())
         .unwrap_or(DEFAULT_PORT);
     access::running_binary();
+    let left_over = dingo_core::browser::preview::left_over(data_dir);
+    thread::spawn(|| left_over.end());
     let active = Arc::new(AtomicUsize::new(0));
     let reload = Arc::new(AtomicBool::new(false));
     for incoming in listener.incoming() {
@@ -655,6 +658,25 @@ fn handle_connection(
                 &mut stream,
                 shown.map(|()| serde_json::json!({ "ok": true })),
             );
+        }
+        ("POST", Route::RunFileOpen(id)) => {
+            let opened = run_page(data_dir, &id, &request.query)
+                .and_then(|(run, path)| open_page(data_dir, &run, &path));
+            respond_result(
+                &mut stream,
+                opened.map(|()| serde_json::json!({ "ok": true })),
+            );
+        }
+        ("POST", Route::RunFileRun(id)) => match run_page(data_dir, &id, &request.query) {
+            Ok((run, path)) => {
+                let folders = crate::preview::roots(&run);
+                page_run::run(&mut stream, data_dir, &run, &path, &folders, &request.query);
+            }
+            Err(err) => respond_json(&mut stream, 400, &json_error(&err)),
+        },
+        ("POST", Route::RunPage(id, page)) => {
+            let (status, body) = page_run::input(&id, &page, &request.body);
+            respond_json(&mut stream, status, &body);
         }
         ("GET" | "POST", Route::Themes) => {
             let home = dingo_core::config::user_home_dir().unwrap_or_default();
@@ -1411,6 +1433,12 @@ enum Route {
     RunFile(String),
     RunFileRaw(String),
     RunFileReveal(String),
+    /// Opens a page in the user's own browser.
+    RunFileOpen(String),
+    /// Runs a page and shows it.
+    RunFileRun(String),
+    /// What the user does in a page that runs: the session, then the page.
+    RunPage(String, String),
     Features,
     Looking,
     Load,
@@ -1637,6 +1665,15 @@ static ROUTES: &[(&str, RouteBuilder)] = &[
     }),
     ("/api/runs/:id/file/reveal", |p| {
         Some(Route::RunFileReveal(p[0].to_owned()))
+    }),
+    ("/api/runs/:id/file/open", |p| {
+        Some(Route::RunFileOpen(p[0].to_owned()))
+    }),
+    ("/api/runs/:id/file/run", |p| {
+        Some(Route::RunFileRun(p[0].to_owned()))
+    }),
+    ("/api/runs/:id/page/:page", |p| {
+        Some(Route::RunPage(p[0].to_owned(), p[1].to_owned()))
     }),
     ("/api/runs/:id/inbox", |p| {
         Some(Route::Inbox(p[0].to_owned()))
@@ -4796,6 +4833,28 @@ fn run_file(data_dir: &Path, id: &str, query: &str) -> Result<(RunRecord, PathBu
     Ok((run, path))
 }
 
+/// Like [`run_file`], for a page that a browser runs.
+fn run_page(data_dir: &Path, id: &str, query: &str) -> Result<(RunRecord, PathBuf), String> {
+    let (run, path) = run_file(data_dir, id, query)?;
+    if !crate::preview::is_page(&path) {
+        return Err("Only an HTML file can run.".into());
+    }
+    Ok((run, path))
+}
+
+/// Opens a page in the user's own browser, with their logins and the internet. Not for a private
+/// session, whose files stay closed.
+fn open_page(data_dir: &Path, run: &RunRecord, path: &Path) -> Result<(), String> {
+    use dingo_core::{browser::preview::PRIVATE, private_workspace::is_apart};
+    let folders = crate::preview::roots(run);
+    let mut all = folders.iter().map(PathBuf::as_path).chain([path]);
+    if !all.all(|path| is_apart(data_dir, path)) {
+        return Err(PRIVATE.into());
+    }
+    access::open_page(&meetings::plain_path(path.to_owned()))
+        .map_err(|e| format!("Cannot open your browser: {e}"))
+}
+
 fn api_run_file(
     data_dir: &Path,
     id: &str,
@@ -7890,7 +7949,7 @@ mod tests {
         }
         let argv = std::fs::read_to_string(argv).expect("the opener ran");
         assert!(!argv.contains(key), "the key is in argv: {argv}");
-        let page = PathBuf::from(argv.trim_end_matches('\n'));
+        let page = PathBuf::from(argv.lines().last().expect("a page"));
         let mode = std::fs::metadata(&page).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600, "other accounts can read {argv}");
         let text = std::fs::read_to_string(&page).unwrap();
