@@ -9,12 +9,12 @@ use super::{
     dictation::{helper_command, helper_path},
     json_error, query_param, voice_packs, Command, Stdio,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::Child;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -22,21 +22,27 @@ const MAX_LIVE_ENTRIES: usize = 500;
 const MAX_READ_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB transcript preview guard
 const ECHO_WINDOW_SECS: f64 = 12.0;
 const SHORT_ECHO_WINDOW_SECS: f64 = 3.5;
+/// The label of a line that the user typed.
+const NOTE: &str = "Note";
 
 #[derive(Clone, Debug)]
 struct MeetingEntry {
     is_mic: bool,
-    channel: String,
+    /// Who the recorder heard, such as `Others` or `Speaker 1`. See `ActiveSession::name_of`.
+    label: String,
     start_secs: f64,
     timestamp: String,
     text: String,
 }
 
+/// The meeting that is being recorded. Nothing else writes to its file.
 struct ActiveSession {
     id: String,
     title: String,
     lang: String,
-    header: String,
+    recorded_on: String,
+    /// The names that the user gave to labels.
+    names: HashMap<String, String>,
     file_path: PathBuf,
     started_at: Instant,
     last_speech_at: Instant,
@@ -173,70 +179,114 @@ fn is_partial_mic_echo(
 }
 
 impl ActiveSession {
-    /// Whether the file now holds `entries`. If not, it is as it was before.
-    fn rewrite_transcript_file(&mut self) -> bool {
-        let mut body = self.header.clone();
-        for e in &self.entries {
-            body.push_str(&format!(
-                "- **[{}] {}:** {}\n",
-                e.timestamp, e.channel, e.text
-            ));
-        }
-        let tmp = self.file_path.with_extension("md.tmp");
+    fn name_of<'a>(&'a self, label: &'a str) -> &'a str {
+        self.names.get(label).map_or(label, String::as_str)
+    }
+
+    fn line(&self, entry: &MeetingEntry) -> String {
+        let name = self.name_of(&entry.label);
+        format!("- **[{}] {name}:** {}\n", entry.timestamp, entry.text)
+    }
+
+    fn text(&self) -> String {
+        let lines: String = self.entries.iter().map(|entry| self.line(entry)).collect();
+        header(&self.title, &self.recorded_on) + &lines
+    }
+
+    /// Writes the whole meeting to `path`, which replaces the file so far. If that fails, the file
+    /// is as it was before.
+    fn save_as(&mut self, path: PathBuf) -> std::io::Result<()> {
         // Windows does not replace a file on every disk while it is open.
         self.output_file = None;
-        let replaced = fs::write(&tmp, &body).is_ok() && fs::rename(&tmp, &self.file_path).is_ok();
-        if !replaced {
-            let _ = fs::remove_file(&tmp);
+        let saved = replace_file(&path, &self.text());
+        if saved.is_ok() && path != self.file_path {
+            let _ = fs::remove_file(&self.file_path);
+            self.file_path = path;
         }
         self.output_file = OpenOptions::new().append(true).open(&self.file_path).ok();
-        replaced
+        saved
+    }
+
+    /// Adds the last entry to the file.
+    fn append_last(&mut self) {
+        let Some(line) = self.entries.last().map(|entry| self.line(entry)) else {
+            return;
+        };
+        let added = self
+            .output_file
+            .as_mut()
+            .is_some_and(|file| file.write_all(line.as_bytes()).is_ok());
+        if !added {
+            let _ = self.save_as(self.file_path.clone());
+        }
+    }
+
+    /// Everybody who is called `from` is called `to` from now on, in the lines so far and in
+    /// those that follow.
+    fn rename_speaker(&mut self, from: &str, to: &str) -> std::io::Result<()> {
+        let before = self.names.clone();
+        let mut labels: Vec<String> = self.entries.iter().map(|e| e.label.clone()).collect();
+        labels.extend(before.keys().cloned());
+        labels.push(from.to_owned());
+        labels.retain(|label| self.name_of(label) == from);
+        self.names
+            .extend(labels.into_iter().map(|label| (label, to.to_owned())));
+        self.save_as(self.file_path.clone())
+            .inspect_err(|_| self.names = before)
+    }
+
+    fn rename(&mut self, title: &str, path: PathBuf) -> std::io::Result<()> {
+        let before = std::mem::replace(&mut self.title, title.to_owned());
+        self.save_as(path).inspect_err(|_| self.title = before)
+    }
+
+    fn add_note(&mut self, text: String) {
+        let secs = self.started_at.elapsed().as_secs_f64();
+        self.push(true, NOTE, secs, text);
+        self.append_last();
+    }
+
+    fn push(&mut self, is_mic: bool, label: &str, start_secs: f64, text: String) {
+        self.entries.push(MeetingEntry {
+            is_mic,
+            label: label.to_owned(),
+            start_secs,
+            timestamp: format_mm_ss(start_secs),
+            text,
+        });
     }
 
     fn record_commit(&mut self, is_mic: bool, label: &str, start_secs: f64, text: &str) {
-        let ts = format_mm_ss(start_secs);
-        if is_mic {
-            if is_mic_echo(start_secs, text, &self.entries) {
+        if is_mic && is_mic_echo(start_secs, text, &self.entries) {
+            return;
+        }
+        self.push(is_mic, label, start_secs, text.to_owned());
+        if !is_mic {
+            // The other side is heard cleanly here, so what the microphone heard of it goes.
+            let snapshot = self.entries.clone();
+            self.entries.retain(|e| {
+                !(e.is_mic
+                    && (e.start_secs - start_secs).abs() <= ECHO_WINDOW_SECS
+                    && is_mic_echo(e.start_secs, &e.text, &snapshot))
+            });
+            if self.entries.len() < snapshot.len() && self.save_as(self.file_path.clone()).is_ok() {
                 return;
             }
-            if let Some(file) = self.output_file.as_mut() {
-                let _ = writeln!(file, "- **[{ts}] {label}:** {text}");
-                let _ = file.flush();
-            }
-            self.entries.push(MeetingEntry {
-                is_mic: true,
-                channel: label.to_owned(),
-                start_secs,
-                timestamp: ts,
-                text: text.to_owned(),
-            });
-            return;
         }
-
-        // Remote/System channel (labeled `Speaker 1`/`Speaker 2` when speaker ID is installed,
-        // or `System` otherwise): add clean loopback transcript, then prune any earlier Mic echo.
-        self.entries.push(MeetingEntry {
-            is_mic: false,
-            channel: label.to_owned(),
-            start_secs,
-            timestamp: ts.clone(),
-            text: text.to_owned(),
-        });
-        let snapshot = self.entries.clone();
-        let before = self.entries.len();
-        self.entries.retain(|e| {
-            !(e.is_mic
-                && (e.start_secs - start_secs).abs() <= ECHO_WINDOW_SECS
-                && is_mic_echo(e.start_secs, &e.text, &snapshot))
-        });
-        if self.entries.len() < before && self.rewrite_transcript_file() {
-            return;
-        }
-        if let Some(file) = self.output_file.as_mut() {
-            let _ = writeln!(file, "- **[{ts}] {label}:** {text}");
-            let _ = file.flush();
-        }
+        self.append_last();
     }
+}
+
+fn header(title: &str, recorded_on: &str) -> String {
+    format!("# {title}\n\n*{recorded_on}*\n\n")
+}
+
+/// Writes `text` to `path` in one step, so that nobody finds half a file.
+fn replace_file(path: &Path, text: &str) -> std::io::Result<()> {
+    let tmp = path.with_extension("md.tmp");
+    fs::write(&tmp, text)
+        .and_then(|()| fs::rename(&tmp, path))
+        .inspect_err(|_| drop(fs::remove_file(&tmp)))
 }
 
 #[derive(Default)]
@@ -259,7 +309,7 @@ fn state() -> &'static Arc<Mutex<MeetingState>> {
 }
 
 pub(super) fn recording() -> bool {
-    let guard = state().lock().unwrap_or_else(|e| e.into_inner());
+    let guard = lock();
     guard.active.is_some()
 }
 
@@ -376,12 +426,12 @@ fn extract_heading(path: &Path) -> Option<String> {
     let mut line = String::new();
     let mut reader = BufReader::new(file);
     reader.read_line(&mut line).ok()?;
-    let heading = line.trim().strip_prefix("# ")?.trim();
-    if heading.is_empty() {
-        None
-    } else {
-        Some(heading.to_owned())
-    }
+    heading(&line).map(str::to_owned)
+}
+
+fn heading(line: &str) -> Option<&str> {
+    let title = line.trim().strip_prefix("# ")?.trim();
+    (!title.is_empty()).then_some(title)
 }
 
 fn find_body_snippet(path: &Path, needle_lower: &str) -> Option<String> {
@@ -783,7 +833,7 @@ pub(super) fn status(data_dir: &Path, query: &str) -> String {
         .map(|(code, label)| serde_json::json!({"code": code, "label": label}))
         .collect();
 
-    let mut guard = state().lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = lock();
     // Surface permission-denied or runtime exit on BOTH mic and system capture channels.
     if let Some(active) = guard.active.as_mut() {
         if let Some(child) = active.mic_capture.as_mut() {
@@ -814,7 +864,7 @@ pub(super) fn status(data_dir: &Path, query: &str) -> String {
             .iter()
             .map(|e| {
                 serde_json::json!({
-                    "channel": e.channel,
+                    "channel": a.name_of(&e.label),
                     "timestamp": e.timestamp,
                     "text": e.text,
                 })
@@ -902,13 +952,17 @@ fn resolve_meeting_file(
     Ok((plain_path(base), plain_path(resolved)))
 }
 
-/// Whether the meeting in `resolved`, from `resolve_meeting_file`, is being recorded right now.
-fn is_recording(resolved: &Path) -> bool {
-    let guard = state().lock().unwrap_or_else(|e| e.into_inner());
-    guard
-        .active
-        .as_ref()
-        .is_some_and(|active| is_same_file(&active.file_path, resolved))
+impl MeetingState {
+    /// The recording that writes to `resolved`, from `resolve_meeting_file`.
+    fn recording_to(&mut self, resolved: &Path) -> Option<&mut ActiveSession> {
+        self.active
+            .as_mut()
+            .filter(|active| is_same_file(&active.file_path, resolved))
+    }
+}
+
+fn lock() -> MutexGuard<'static, MeetingState> {
+    state().lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn is_same_file(path: &Path, resolved: &Path) -> bool {
@@ -933,18 +987,7 @@ pub(super) fn read_file(data_dir: &Path, query: &str) -> (u16, String) {
     let Ok(content) = fs::read_to_string(&resolved) else {
         return (500, json_error("Cannot read transcript file"));
     };
-    let title =
-        extract_heading(&resolved).unwrap_or_else(|| name.trim_end_matches(".md").to_owned());
-    (
-        200,
-        serde_json::json!({
-            "name": name,
-            "title": title,
-            "path": resolved.display().to_string(),
-            "content": content,
-        })
-        .to_string(),
-    )
+    (200, meeting_json(&resolved, &content))
 }
 
 /// Windows PowerShell comes with every Windows and can show the folder dialog. The invisible owner
@@ -1131,67 +1174,60 @@ pub(super) fn rename_meeting(data_dir: &Path, body: &str) -> (u16, String) {
         Ok(pair) => pair,
         Err(err) => return err,
     };
-    if is_recording(&resolved) {
-        return (
-            409,
-            json_error("Stop recording before renaming this meeting"),
-        );
-    }
-    let Ok(content) = fs::read_to_string(&resolved) else {
-        return (500, json_error("Cannot read transcript file"));
-    };
-    let updated = if let Some(pos) = content.find('\n') {
-        if content[..pos].trim_start().starts_with("# ") {
-            format!("# {new_title}{}", &content[pos..])
-        } else {
-            format!("# {new_title}\n\n{content}")
-        }
-    } else if content.trim_start().starts_with("# ") {
-        format!("# {new_title}\n")
-    } else {
-        format!("# {new_title}\n\n{content}")
-    };
-
     // Preserve timestamp prefix (`YYYY-MM-DD_HH-MM-SS_` or `meeting-..._`) when updating slug.
     let prefix = name.rfind('_').map(|i| &name[..=i]).unwrap_or("");
-    let candidate_name = format!("{prefix}{}.md", slugify(new_title));
-    let mut final_name = name.to_owned();
-    let mut final_path = resolved.clone();
-    if candidate_name != name {
-        let candidate_path = base.join(&candidate_name);
-        if !candidate_path.exists() {
-            final_name = candidate_name;
-            final_path = candidate_path;
+    let candidate = base.join(format!("{prefix}{}.md", slugify(new_title)));
+    let path = if candidate.exists() {
+        resolved.clone()
+    } else {
+        candidate
+    };
+
+    // The lock is held to the end, so that no recording starts or stops in between.
+    let mut meetings = lock();
+    let (saved, content) = if let Some(active) = meetings.recording_to(&resolved) {
+        (active.rename(new_title, path.clone()), active.text())
+    } else {
+        let Ok(content) = fs::read_to_string(&resolved) else {
+            return (500, json_error("Cannot read transcript file"));
+        };
+        let content = with_title(&content, new_title);
+        let saved = replace_file(&path, &content);
+        if saved.is_ok() && path != resolved {
+            let _ = fs::remove_file(&resolved);
         }
-    }
-    let tmp = final_path.with_extension("md.tmp");
-    if let Err(e) = fs::write(&tmp, &updated) {
-        return (
-            500,
-            json_error(&format!("Cannot write renamed meeting: {e}")),
-        );
-    }
-    if let Err(e) = fs::rename(&tmp, &final_path) {
-        let _ = fs::remove_file(&tmp);
-        return (
+        (saved, content)
+    };
+    match saved {
+        Ok(()) => (200, meeting_json(&path, &content)),
+        Err(e) => (
             500,
             json_error(&format!("Cannot save renamed meeting: {e}")),
-        );
+        ),
     }
-    if final_path != resolved {
-        let _ = fs::remove_file(&resolved);
+}
+
+fn with_title(content: &str, title: &str) -> String {
+    let (first, rest) = content.split_once('\n').unwrap_or((content, ""));
+    if first.trim_start().starts_with("# ") {
+        format!("# {title}\n{rest}")
+    } else {
+        format!("# {title}\n\n{content}")
     }
-    (
-        200,
-        serde_json::json!({
-            "ok": true,
-            "name": final_name,
-            "title": new_title,
-            "path": final_path.display().to_string(),
-            "content": updated,
-        })
-        .to_string(),
-    )
+}
+
+/// A meeting as the page reads it.
+fn meeting_json(path: &Path, content: &str) -> String {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let title = heading(content.lines().next().unwrap_or_default());
+    serde_json::json!({
+        "ok": true,
+        "name": name,
+        "title": title.unwrap_or_else(|| name.trim_end_matches(".md")),
+        "path": path.display().to_string(),
+        "content": content,
+    })
+    .to_string()
 }
 
 pub(super) fn delete_meeting(data_dir: &Path, body: &str) -> (u16, String) {
@@ -1206,7 +1242,7 @@ pub(super) fn delete_meeting(data_dir: &Path, body: &str) -> (u16, String) {
         Ok(pair) => pair,
         Err(err) => return err,
     };
-    if is_recording(&resolved) {
+    if lock().recording_to(&resolved).is_some() {
         return (
             409,
             json_error("Stop recording before deleting this meeting"),
@@ -1239,40 +1275,32 @@ pub(super) fn rename_speaker(data_dir: &Path, body: &str) -> (u16, String) {
         Ok(pair) => pair,
         Err(err) => return err,
     };
-    let Ok(content) = fs::read_to_string(&resolved) else {
-        return (500, json_error("Cannot read transcript file"));
+    let mut meetings = lock();
+    let (saved, content) = if let Some(active) = meetings.recording_to(&resolved) {
+        (active.rename_speaker(from, to), active.text())
+    } else {
+        let Ok(content) = fs::read_to_string(&resolved) else {
+            return (500, json_error("Cannot read transcript file"));
+        };
+        let content = with_speaker(&content, from, to);
+        (replace_file(&resolved, &content), content)
     };
-    let needle = format!("] {from}:**");
-    let replacement = format!("] {to}:**");
-    let mut updated = String::with_capacity(content.len());
-    for line in content.split_inclusive('\n') {
-        if line.starts_with("- **[") && line.contains(&needle) {
-            updated.push_str(&line.replacen(&needle, &replacement, 1));
+    match saved {
+        Ok(()) => (200, meeting_json(&resolved, &content)),
+        Err(e) => (500, json_error(&format!("Cannot save transcript: {e}"))),
+    }
+}
+
+fn with_speaker(content: &str, from: &str, to: &str) -> String {
+    let (old, new) = (format!("] {from}:**"), format!("] {to}:**"));
+    let rename = |line: &str| {
+        if line.starts_with("- **[") {
+            line.replacen(&old, &new, 1)
         } else {
-            updated.push_str(line);
+            line.to_owned()
         }
-    }
-    let tmp = resolved.with_extension("md.tmp");
-    if let Err(e) = fs::write(&tmp, &updated) {
-        return (500, json_error(&format!("Cannot write transcript: {e}")));
-    }
-    if let Err(e) = fs::rename(&tmp, &resolved) {
-        let _ = fs::remove_file(&tmp);
-        return (500, json_error(&format!("Cannot save transcript: {e}")));
-    }
-    let title =
-        extract_heading(&resolved).unwrap_or_else(|| name.trim_end_matches(".md").to_owned());
-    (
-        200,
-        serde_json::json!({
-            "ok": true,
-            "name": name,
-            "title": title,
-            "path": resolved.display().to_string(),
-            "content": updated,
-        })
-        .to_string(),
-    )
+    };
+    content.split_inclusive('\n').map(rename).collect()
 }
 
 pub(super) fn add_bookmark(data_dir: &Path, body: &str) -> (u16, String) {
@@ -1284,24 +1312,9 @@ pub(super) fn add_bookmark(data_dir: &Path, body: &str) -> (u16, String) {
         return (400, json_error("Enter a note (1–500 characters)"));
     }
     let single_line = text.replace(['\n', '\r'], " ");
-    {
-        let mut guard = state().lock().unwrap_or_else(|e| e.into_inner());
-        let Some(active) = guard.active.as_mut() else {
-            return (409, json_error("No active recording"));
-        };
-        let secs = active.started_at.elapsed().as_secs_f64();
-        let ts = format_mm_ss(secs);
-        if let Some(file) = active.output_file.as_mut() {
-            let _ = writeln!(file, "- **[{ts}] Note:** {single_line}");
-            let _ = file.flush();
-        }
-        active.entries.push(MeetingEntry {
-            is_mic: true,
-            channel: "Note".to_owned(),
-            start_secs: secs,
-            timestamp: ts,
-            text: single_line,
-        });
+    match lock().active.as_mut() {
+        Some(active) => active.add_note(single_line),
+        None => return (409, json_error("No active recording")),
     }
     (200, status(data_dir, ""))
 }
@@ -1381,7 +1394,7 @@ pub(super) fn start(data_dir: &Path, body: &str) -> (u16, String) {
         .unwrap_or_else(|| format!("Meeting · {short_stamp}"));
 
     {
-        let guard = state().lock().unwrap_or_else(|e| e.into_inner());
+        let guard = lock();
         if guard.active.is_some() {
             return (409, json_error("A meeting recording is already active"));
         }
@@ -1409,8 +1422,7 @@ pub(super) fn start(data_dir: &Path, body: &str) -> (u16, String) {
             );
         }
     };
-    let header = format!("# {title}\n\n*{human_date}*\n\n");
-    let _ = output_file.write_all(header.as_bytes());
+    let _ = output_file.write_all(header(&title, &human_date).as_bytes());
     let _ = output_file.flush();
 
     let extra_keywords = parsed["keywords"]
@@ -1455,13 +1467,14 @@ pub(super) fn start(data_dir: &Path, body: &str) -> (u16, String) {
 
     let now = Instant::now();
     {
-        let mut guard = state().lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = lock();
         guard.last_error = None;
         guard.active = Some(ActiveSession {
             id,
             title,
             lang: cfg.lang,
-            header,
+            recorded_on: human_date,
+            names: HashMap::new(),
             file_path,
             started_at: now,
             last_speech_at: now,
@@ -1510,7 +1523,7 @@ pub(super) fn stop(data_dir: &Path) -> (u16, String) {
     // Take capture children + reader handles FIRST while keeping `active` alive in state,
     // so final `commit` events flushed by `dictation-tinyasr --stream` on EOF still write to the file!
     let (mut mic, mut sys, handles) = {
-        let mut guard = state().lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = lock();
         let Some(active) = guard.active.as_mut() else {
             return (200, status(data_dir, ""));
         };
@@ -1530,7 +1543,7 @@ pub(super) fn stop(data_dir: &Path) -> (u16, String) {
         let _ = handle.join();
     }
     {
-        let mut guard = state().lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = lock();
         if let Some(mut finished) = guard.active.take() {
             if let Some(file) = finished.output_file.as_mut() {
                 let _ = file.flush();
@@ -1544,6 +1557,209 @@ pub(super) fn stop(data_dir: &Path) -> (u16, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A meeting that is being recorded to `path`, without a recorder.
+    fn session_in(path: &Path, title: &str) -> ActiveSession {
+        let recorded_on = "28 Dec 2026 · 10:00".to_owned();
+        fs::write(path, header(title, &recorded_on)).unwrap();
+        ActiveSession {
+            id: uuid::Uuid::new_v4().to_string(),
+            title: title.into(),
+            lang: "tr".into(),
+            recorded_on,
+            names: HashMap::new(),
+            file_path: path.to_owned(),
+            started_at: Instant::now(),
+            last_speech_at: Instant::now(),
+            mic_level: 0,
+            mic_heard: false,
+            sys_heard: false,
+            sys_level: 0,
+            mic_capture: None,
+            sys_capture: None,
+            reader_handles: Vec::new(),
+            warning: None,
+            partial_mic: String::new(),
+            partial_system: String::new(),
+            entries: Vec::new(),
+            output_file: OpenOptions::new().append(true).open(path).ok(),
+        }
+    }
+
+    /// The recording of this process while a test runs. There is only one.
+    struct Recording {
+        data_dir: PathBuf,
+        _alone: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Recording {
+        fn of(title: &str) -> Self {
+            static ALONE: Mutex<()> = Mutex::new(());
+            let alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+            let id = uuid::Uuid::new_v4();
+            let data_dir = std::env::temp_dir().join(format!("dingo-meetings-live-{id}"));
+            let output_dir = data_dir.join("out");
+            fs::create_dir_all(&output_dir).unwrap();
+            let lang = "tr".to_owned();
+            let cfg = MeetingConfig {
+                output_dir: output_dir.clone(),
+                lang,
+                bot_id: None,
+            };
+            save_config(&data_dir, &cfg).unwrap();
+            let path = output_dir.join(format!("2026-12-28_10-00-00_{}.md", slugify(title)));
+            lock().active = Some(session_in(&path, title));
+            Self {
+                data_dir,
+                _alone: alone,
+            }
+        }
+
+        fn says(&self, is_mic: bool, label: &str, secs: f64, text: &str) {
+            let mut guard = lock();
+            let active = guard.active.as_mut().unwrap();
+            active.record_commit(is_mic, label, secs, text);
+        }
+
+        fn status(&self) -> serde_json::Value {
+            serde_json::from_str(&status(&self.data_dir, "")).unwrap()
+        }
+
+        /// Sends `body` with the name of the file that is being recorded.
+        fn ask(
+            &self,
+            what: fn(&Path, &str) -> (u16, String),
+            mut body: serde_json::Value,
+        ) -> serde_json::Value {
+            body["name"] = self.status()["active"]["file_name"].clone();
+            let (code, answer) = what(&self.data_dir, &body.to_string());
+            assert_eq!(code, 200, "{answer}");
+            serde_json::from_str(&answer).unwrap()
+        }
+
+        /// Ends the recording and returns the only file it left.
+        fn stop(&self) -> String {
+            assert_eq!(stop(&self.data_dir).0, 200);
+            let files: Vec<_> = fs::read_dir(self.data_dir.join("out"))
+                .unwrap()
+                .map(|file| file.unwrap().path())
+                .collect();
+            assert_eq!(files.len(), 1, "{files:?}");
+            fs::read_to_string(&files[0]).unwrap()
+        }
+    }
+
+    impl Drop for Recording {
+        fn drop(&mut self) {
+            state().lock().unwrap_or_else(|e| e.into_inner()).active = None;
+            let _ = fs::remove_dir_all(&self.data_dir);
+        }
+    }
+
+    #[test]
+    fn a_name_given_during_the_recording_is_for_old_and_new_lines() {
+        for label in ["Others", "Speaker 1"] {
+            let recording = Recording::of("Sync");
+            recording.says(false, label, 1.0, "Bütçeyi konuşalım.");
+            recording.says(false, "Speaker 2", 3.0, "Olur.");
+            let doc = recording.ask(
+                rename_speaker,
+                serde_json::json!({"from": label, "to": "Ayşe"}),
+            );
+            assert!(doc["content"]
+                .as_str()
+                .unwrap()
+                .contains("] Ayşe:** Bütçeyi"));
+            recording.says(false, label, 6.0, "Cuma günü sunum var.");
+            // The microphone hears the speakers. Taking that line out writes the file again.
+            recording.says(true, "You", 9.0, "Raporu yarın sabah gönderiyorum size.");
+            recording.says(false, label, 9.4, "Raporu yarın sabah gönderiyorum size.");
+            // A second thought is about all the lines too.
+            recording.ask(
+                rename_speaker,
+                serde_json::json!({"from": "Ayşe", "to": "Ayşe K."}),
+            );
+            recording.says(false, label, 14.0, "Görüşürüz.");
+            let live = recording.status()["active"]["entries"].to_string();
+            let text = recording.stop();
+            for line in ["Bütçeyi", "Cuma", "Raporu", "Görüşürüz"] {
+                assert!(text.contains(&format!("] Ayşe K.:** {line}")), "{text}");
+                assert!(live.contains(line), "{live}");
+            }
+            assert_eq!(live.matches("Ayşe K.").count(), 4, "{live}");
+            assert!(text.contains("] Speaker 2:** Olur."), "{text}");
+            assert_eq!(text.lines().filter(|l| l.starts_with("- **")).count(), 5);
+        }
+    }
+
+    #[test]
+    fn a_name_can_be_shared_and_changed_for_everybody_who_has_it() {
+        let recording = Recording::of("Sync");
+        recording.says(false, "Speaker 1", 1.0, "Merhaba.");
+        for (from, to) in [("Speaker 1", "Speaker 2"), ("Speaker 2", "Ali")] {
+            recording.ask(rename_speaker, serde_json::json!({"from": from, "to": to}));
+        }
+        recording.says(false, "Speaker 1", 5.0, "Birinci.");
+        recording.says(false, "Speaker 2", 9.0, "İkinci.");
+        let text = recording.stop();
+        assert_eq!(text.matches("] Ali:**").count(), 3, "{text}");
+    }
+
+    #[test]
+    fn a_title_and_a_note_during_the_recording_lose_no_line() {
+        let recording = Recording::of("Sync");
+        recording.says(false, "Others", 1.0, "Önce bu.");
+        let doc = recording.ask(
+            rename_meeting,
+            serde_json::json!({"title": "Bütçe toplantısı"}),
+        );
+        assert_eq!(doc["title"], "Bütçe toplantısı");
+        let live = recording.status()["active"].clone();
+        assert_eq!(live["title"], "Bütçe toplantısı");
+        assert_eq!(live["file_name"], doc["name"]);
+        recording.says(false, "Others", 5.0, "Sonra bu.");
+        let (code, _) = add_bookmark(&recording.data_dir, r#"{"text":"Buraya dön"}"#);
+        assert_eq!(code, 200);
+        recording.ask(
+            rename_speaker,
+            serde_json::json!({"from": "Others", "to": "Can"}),
+        );
+        recording.says(false, "Others", 9.0, "En son bu.");
+        let text = recording.stop();
+        assert!(
+            text.starts_with("# Bütçe toplantısı\n\n*28 Dec 2026"),
+            "{text}"
+        );
+        for line in [
+            "] Can:** Önce",
+            "] Can:** Sonra",
+            "] Note:** Buraya",
+            "] Can:** En son",
+        ] {
+            assert!(text.contains(line), "{line} is missing: {text}");
+        }
+    }
+
+    #[test]
+    fn a_name_that_cannot_be_saved_is_not_shown_either() {
+        let recording = Recording::of("Sync");
+        recording.says(false, "Others", 1.0, "Merhaba.");
+        let file = PathBuf::from(recording.status()["active"]["file_path"].as_str().unwrap());
+        fs::create_dir(file.with_extension("md.tmp")).unwrap();
+        let name = file.file_name().unwrap().to_str().unwrap();
+        let body = serde_json::json!({"name": name, "from": "Others", "to": "Can"});
+        assert_eq!(
+            rename_speaker(&recording.data_dir, &body.to_string()).0,
+            500
+        );
+        assert_eq!(
+            recording.status()["active"]["entries"][0]["channel"],
+            "Others"
+        );
+        recording.says(false, "Others", 5.0, "Devam.");
+        let text = fs::read_to_string(&file).unwrap();
+        assert_eq!(text.matches("] Others:**").count(), 2, "{text}");
+    }
 
     #[test]
     fn slugifies_titles_and_formats_timestamps() {
@@ -1597,7 +1813,6 @@ mod tests {
         // The folder in the settings is rarely the path that the system answers.
         let output_dir = tmp.join("sub").join("..");
         let (_, resolved) = resolve_meeting_file(&output_dir, "now.md").unwrap();
-        assert!(!is_recording(&resolved));
         assert!(is_same_file(&output_dir.join("now.md"), &resolved));
         assert!(!is_same_file(&output_dir.join("other.md"), &resolved));
         fs::remove_dir_all(&tmp).unwrap();
@@ -1746,31 +1961,7 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
         let path = tmp.join("echo.md");
-        let header = "# Echo Test\n\n## Transcript\n\n".to_owned();
-        let mut f = fs::File::create(&path).unwrap();
-        f.write_all(header.as_bytes()).unwrap();
-
-        let mut session = ActiveSession {
-            id: "test".into(),
-            title: "Echo Test".into(),
-            lang: "tr".into(),
-            header,
-            file_path: path.clone(),
-            started_at: Instant::now(),
-            last_speech_at: Instant::now(),
-            mic_level: 0,
-            mic_heard: false,
-            sys_heard: false,
-            sys_level: 0,
-            mic_capture: None,
-            sys_capture: None,
-            reader_handles: Vec::new(),
-            warning: None,
-            partial_mic: String::new(),
-            partial_system: String::new(),
-            entries: Vec::new(),
-            output_file: Some(f),
-        };
+        let mut session = session_in(&path, "Echo Test");
 
         // 1. Mic arrives BEFORE System (labeled Speaker 1 when diarization is active): retroactively pruned.
         session.record_commit(
@@ -1786,7 +1977,7 @@ mod tests {
             "Planlamayı burada takip ederken üç ana başlıkta takip ediyoruz.",
         );
         assert_eq!(session.entries.len(), 1);
-        assert_eq!(session.entries[0].channel, "Speaker 1");
+        assert_eq!(session.entries[0].label, "Speaker 1");
 
         // 2. Split System segments followed by 1 merged Mic bleed: dropped immediately.
         session.record_commit(false, "Speaker 2", 8.0, "Alpha var.");
@@ -1813,8 +2004,8 @@ mod tests {
         );
         session.record_commit(true, "Mic", 20.0, "Tamam.");
         assert_eq!(session.entries.len(), 5);
-        assert_eq!(session.entries[3].channel, "Mic");
-        assert_eq!(session.entries[4].channel, "Mic");
+        assert_eq!(session.entries[3].label, "Mic");
+        assert_eq!(session.entries[4].label, "Mic");
 
         // Verify disk Markdown was rewritten cleanly with Speaker 1 / Speaker 2 labels and zero echoed Mic lines.
         let disk = fs::read_to_string(&path).unwrap();
