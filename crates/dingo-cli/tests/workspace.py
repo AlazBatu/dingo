@@ -10,6 +10,7 @@ Every request is intercepted. No real sessions, messages or Git operations.
 
 import re
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -7847,16 +7848,22 @@ def main(words):
     """Runs the tests in the named engines, or in both, one after the other."""
     global engine
     asked = [word for word in words if word not in ENGINES]
+    engines = [name for name in ENGINES if name in words] or ENGINES
+    if len(engines) > 1:
+        # Each engine needs fresh sessions and settings after test_workspace.
+        for name in engines:
+            subprocess.run([sys.executable, __file__, name, *asked], check=True)
+        return
+    engine = engines[0]
     tests = [run for name, run in globals().items() if name.startswith("test_")
              and (not asked or any(word in name for word in asked))]
     # It leaves its sessions and settings behind, so it comes last.
     tests.sort(key=lambda run: run is test_workspace)
     assert tests, f"no test has one of these words: {asked}"
-    for engine in [name for name in ENGINES if name in words] or ENGINES:
-        for run in tests:
-            began = time.monotonic()
-            run()
-            print(f"{engine}: {run.__name__} passed in {time.monotonic() - began:.0f} s", flush=True)
+    for run in tests:
+        began = time.monotonic()
+        run()
+        print(f"{engine}: {run.__name__} passed in {time.monotonic() - began:.0f} s", flush=True)
 
 
 if __name__ == "__main__":
