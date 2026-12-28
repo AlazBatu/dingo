@@ -538,6 +538,21 @@ impl PrivateWorkspaces {
         Ok(record.map(|record| record.stage))
     }
 
+    /// Whether parts of `session` remain after its record is gone: its copy, its staging folder,
+    /// its turns or the marks of a turn or a start. An interrupted delete can be finished from
+    /// these.
+    pub fn has_leftovers(&self, session: &str) -> Result<bool> {
+        let path = self.record_path(session)?;
+        let parts = [
+            self.data.join(COPIES).join(session),
+            self.staging(session),
+            self.turns_path(session)?,
+            path.with_extension(TURN),
+            self.started_path(session)?,
+        ];
+        Ok(parts.iter().any(|part| files::is_there(part)))
+    }
+
     /// Deletes the copy and the record of `session`. The results, the vault and the answers stay.
     /// After an error or a crash the session is locked, and this can be called again.
     pub fn delete(&self, session: &str) -> Result<()> {
@@ -546,8 +561,31 @@ impl PrivateWorkspaces {
         if Starting::is_held(&path) {
             return Err(Error::Busy);
         }
+        self.delete_while_busy(session, &path)
+    }
+
+    /// Deletes a prepared session that has no chat yet. Also finishes a delete whose record was
+    /// removed before its copy. Refuses while a chat or a start protects the copy, and when
+    /// neither a record nor a leftover exists.
+    pub fn delete_prepared(&self, session: &str) -> Result<()> {
+        let path = self.record_path(session)?;
+        let _busy = Busy::with(&path)?;
+        if Starting::is_held(&path) {
+            return Err(Error::Busy);
+        }
+        let known = Record::find(&path, session)?.is_some();
+        if !known && !self.has_leftovers(session)? {
+            return Err(Error::NoRecord);
+        }
+        if self.has_chat(session)? {
+            return Err(Error::Started);
+        }
+        self.delete_while_busy(session, &path)
+    }
+
+    fn delete_while_busy(&self, session: &str, path: &Path) -> Result<()> {
         // First, so that nothing starts in the rest of a copy.
-        files::remove(&path)?;
+        files::remove(path)?;
         step();
         files::remove(&self.turns_path(session)?)?;
         files::remove(&path.with_extension(TURN))?;
@@ -713,10 +751,18 @@ pub struct StartLock {
 }
 
 impl StartLock {
-    /// Records that the first chat of this session was accepted, so the copy stays from now on.
+    /// Keeps the copy from now on, before the start is sent. A lost answer, a timeout or a crash
+    /// then leaves the copy protected instead of free for another start or a delete.
     pub fn mark_started(&self) -> Result<()> {
         Record::read(&self.record, &self.session)?;
         Ok(crate::trust::write_atomic(&self.started, &[])?)
+    }
+
+    /// Takes the protection of [`mark_started`](Self::mark_started) back, only when the start
+    /// was definitely refused or never left Dingo. A run on record keeps the session protected.
+    pub fn clear_started(&self) -> Result<()> {
+        Record::read(&self.record, &self.session)?;
+        Ok(files::remove(&self.started)?)
     }
 }
 
