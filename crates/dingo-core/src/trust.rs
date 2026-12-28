@@ -434,7 +434,7 @@ pub fn load_trust_entries(data_dir: &Path) -> io::Result<Vec<TrustEntry>> {
 /// knows. Those must not hide the others, or get lost when the store is written.
 fn read_store(data_dir: &Path) -> io::Result<(Vec<TrustEntry>, Vec<serde_json::Value>)> {
     let path = trust_path(data_dir);
-    let bytes = match crate::sandbox::read_file(&path) {
+    let bytes = match crate::sandbox::read_own_file(&path) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Default::default()),
         Err(err) => return Err(err),

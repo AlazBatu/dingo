@@ -98,7 +98,7 @@ pub(super) fn inside(path: &Path, folder: &Path) -> Option<PathBuf> {
 
 /// The path without links, also when its last parts do not exist. An error when nobody can say
 /// where it leads.
-pub(super) fn resolve(path: &Path) -> io::Result<PathBuf> {
+pub(crate) fn resolve(path: &Path) -> io::Result<PathBuf> {
     let path = std::path::absolute(path)?;
     let mut missing = Vec::new();
     for there in path.ancestors() {
