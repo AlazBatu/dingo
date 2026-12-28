@@ -86,6 +86,7 @@ Weights are 400, 500 and 600. Headings tighten slightly (`-.012em` to `-.024em`)
 | Expandable detail | Native `details` | A custom triangle |
 | Words that are not final yet, in a text box | `.live-words` in `--muted` after the typed text, through `liveWords()`. They are not part of the value, and screen readers do not hear them | A value that changes by itself |
 | A sent message that has to wait | Its own bubble in the chat, with what it waits for under it. It stands there from the first frame, and it is the only copy | A list or a counter in another place |
+| A sent message that Dingo refused | Its words back in the empty message box, and the reason in a `toast()`. When the box has other words by then, its bubble stays with "Not sent" under it | "Not confirmed", which is for a lost answer |
 | A chat that is read from its newest line | A `.from-end` box with `keepEnd()`: position 0 is the newest line, and the browser holds it | Code that scrolls to the end after a redraw, or that guesses from the position whether somebody has scrolled |
 | A list that can hold a whole day | `fillChat()`: the page has what is in view and 1000 px around it, the rest are gaps of the same height. Reach a message with `showMessage()`, search with "Find message" (⌘F) | Every row on the page, or a "Load more" button |
 | News that can wait, at a page in the sidebar | `.status-dot` in its plain gray, before the count, with its words for the pointer and for screen readers. It goes when the news was on the screen | A number: that counts only what waits for an answer |

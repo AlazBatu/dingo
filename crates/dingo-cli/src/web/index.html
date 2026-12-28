@@ -2105,7 +2105,7 @@
             <div id="composer-soul-bar" class="composer-soul-bar" aria-live="polite" hidden></div>
             <div id="composer-quotes" class="composer-quotes" aria-label="Quoted text" hidden></div>
             <div id="composer-attachments" class="composer-attachments" aria-label="Attached images" hidden></div>
-            <textarea id="main-input" class="composer-input" rows="1" aria-label="Message" aria-autocomplete="list" aria-controls="slash-popup" aria-expanded="false" placeholder="Message or @mention an agent"></textarea>
+            <textarea id="main-input" class="composer-input" rows="1" autocomplete="off" aria-label="Message" aria-autocomplete="list" aria-controls="slash-popup" aria-expanded="false" placeholder="Message or @mention an agent"></textarea>
             <div class="composer-bar">
               <button id="composer-add-btn" type="button" class="icon-btn" aria-label="Add" title="Add an image, a persona or plan mode" aria-haspopup="dialog" aria-expanded="false"><i data-icon="plus"></i></button>
               <span class="bar-sep" aria-hidden="true"></span>
@@ -2156,7 +2156,7 @@
           </div></div>
           <div class="composer">
             <div class="composer-card">
-              <textarea id="subagent-input" class="composer-input" rows="1" aria-label="Message subagent" placeholder="Message selected subagent..."></textarea>
+              <textarea id="subagent-input" class="composer-input" rows="1" autocomplete="off" aria-label="Message subagent" placeholder="Message selected subagent..."></textarea>
               <div class="composer-bar">
                 <span class="grow"></span>
                 <button id="subagent-stop-btn" class="stop-btn" type="button" hidden></button>
@@ -3480,11 +3480,50 @@
     /* What Dingo has taken and the agent has not read yet. It leaves when its event arrives. */
     var takenStore = storedMessages(TAKEN_STORAGE_KEY);
 
+    /* The words for a private session have real names in them, and its agent could read what the
+       browser keeps on the disk. So words go there only for a session that Dingo has named and that
+       is not private. All others stay in this page. */
+    function mayKeep(dest) {
+      var run = getRun(dest);
+      return !!run && !run.private;
+    }
+    /* The messages that are on the disk. Those of a session that is not in the list stay there. */
+    var onDisk = new WeakSet();
+    [queueStore, takenStore].forEach(function (store) {
+      Object.values(store).forEach(function (items) { (items || []).forEach(function (item) { if (item) onDisk.add(item); }); });
+    });
+    function forDisk(store) {
+      var kept = {};
+      Object.keys(store).forEach(function (dest) {
+        var known = !!getRun(dest);
+        var items = (store[dest] || []).filter(function (item) {
+          if (known && !mayKeep(dest)) onDisk.delete(item);
+          else if (known) onDisk.add(item);
+          return onDisk.has(item);
+        });
+        if (items.length) kept[dest] = items;
+      });
+      return JSON.stringify(kept);
+    }
     function persistQueue() {
       try {
-        window.localStorage.setItem(QUEUE_STORAGE_KEY, JSON.stringify(queueStore));
-        window.localStorage.setItem(TAKEN_STORAGE_KEY, JSON.stringify(takenStore));
+        window.localStorage.setItem(QUEUE_STORAGE_KEY, forDisk(queueStore));
+        window.localStorage.setItem(TAKEN_STORAGE_KEY, forDisk(takenStore));
       } catch (e) { /* storage may be unavailable; keep the in-memory copy */ }
+    }
+    /* The list of sessions has come, and it says of more words whether they may be on the disk. */
+    function sortKeptWords() {
+      var isWrong = [queueStore, takenStore].some(function (store) {
+        return Object.keys(store).some(function (dest) {
+          return getRun(dest) && (store[dest] || []).some(function (item) { return onDisk.has(item) !== mayKeep(dest); });
+        });
+      });
+      if (isWrong) persistQueue();
+      heldPrompts = heldPrompts.filter(function (held) {
+        if (!mayKeep(held.run)) return true;
+        keepPrompt(held.text);
+        return false;
+      });
     }
 
     function queueFor(dest, create) {
@@ -3522,7 +3561,7 @@
     /* These programs read a new message at their next step, as they do in a terminal. */
     function takesMessagesWhileItWorks(id) {
       var run = getRun(id);
-      return !!run && run.status === 'running' && queueFor(id, false).every(function (item) { return item.steer; });
+      return !!run && run.status === 'running' && queueFor(id, false).every(function (item) { return item.steer || item.status === 'refused'; });
     }
     function addWhileItWorks(dest, item) {
       item.steer = true;
@@ -3547,12 +3586,31 @@
       if (item.done) {
         dropSent(dest, item);
         flushQueues();
+      } else if (e.data && e.data.not_sent) {
+        giveBack(dest, item, e.message);
       } else {
         item.status = 'unverified';
         persistQueue();
         toast('Your message may not have arrived. ' + e.message, 'error');
       }
       drawSent();
+    }
+    /* Dingo refused the words, so they did not arrive. They go back to the empty box where they were
+       written. When that is gone or has other words by now, the message stays in the chat. */
+    function giveBack(dest, item, why) {
+      var inp = boxFor(dest), isOpen = dest === state.selectedId || dest === state.mapSelectedId && inp.offsetParent;
+      if (isOpen && !inp.value) {
+        removeQueueItem(dest, item.id);
+        inp.value = item.text;
+        growInput(inp);
+      } else {
+        item.status = 'refused';
+        item.why = why;
+        persistQueue();
+      }
+      toast(why, 'error');
+      flushQueues();
+      setComposerMode();
     }
     /* Whether the agent still has to read a message. Dingo keeps it until then, also after a stop. */
     function unreadBy(dest) {
@@ -3592,8 +3650,9 @@
       return !!state.selectedId && runIsBusy(state.selectedId);
     }
 
+    function boxFor(dest) { return document.getElementById(dest === state.selectedId ? 'main-input' : 'subagent-input'); }
     function editQueueItem(dest, item) {
-      var inp = document.getElementById(dest === state.selectedId ? 'main-input' : 'subagent-input');
+      var inp = boxFor(dest);
       if (inp.value) { toast('Send or clear the text in the message box first', 'error'); return; }
       removeQueueItem(dest, item.id);
       inp.value = item.text;
@@ -3622,12 +3681,13 @@
     }
 
     var interrupting = new Set();
+    function isOnItsWay(item) { return item.status !== 'queued' && item.status !== 'refused'; }
 
     async function sendNow(dest, item) {
       var run = getRun(dest);
       var queue = queueFor(dest, false);
       if (!run || interrupting.has(dest) || !queue.includes(item) ||
-          queue.some(function (entry) { return entry.status !== 'queued'; })) return;
+          queue.some(isOnItsWay)) return;
       if (runIsBusy(dest)) {
         interrupting.add(dest);
         drawSent();
@@ -3654,6 +3714,7 @@
     /* What a sent message waits for, in words for a person. Nothing when it is on its way. */
     function waitReason(run, item, first) {
       if (item.status === 'unverified') return 'Not confirmed';
+      if (item.status === 'refused') return 'Not sent';
       if (item.status !== 'queued' && !item.steer) return '';
       if (run.status === 'verifying') return 'Waits until the checks are done';
       if (run.status === 'reviewing') return 'Waits until the review is done';
@@ -3665,11 +3726,11 @@
       return first ? 'Waits until ' + agentName(run) + ' is done' : 'Waits for the message above';
     }
     function waitNote(run, item, reason) {
-      var bad = item.status === 'unverified', queue = queueFor(run.id, false);
+      var refused = item.status === 'refused', bad = refused || item.status === 'unverified', queue = queueFor(run.id, false);
       var note = el('span', 'msg-wait' + (bad ? ' bad' : ''));
       note.setAttribute('role', 'status');
       note.append(icon(bad ? 'info' : 'routine'), reason);
-      if (bad) note.title = 'Dingo got no answer, so the message may have arrived. It never arrives twice.';
+      if (bad) note.title = refused ? item.why : 'Dingo got no answer, so the message may have arrived. It never arrives twice.';
       var out = [note];
       function act(label, fn, off) {
         var b = plainButton('queue-action', label, fn);
@@ -3678,9 +3739,9 @@
       }
       if (bad) act('Try again', function () { retryQueueItem(run.id, item); });
       if (item.status === 'queued') {
-        act('Send now', function () { sendNow(run.id, item); }, interrupting.has(run.id) || queue.some(function (entry) { return entry.status !== 'queued'; }));
-        act('Edit', function () { editQueueItem(run.id, item); });
+        act('Send now', function () { sendNow(run.id, item); }, interrupting.has(run.id) || queue.some(isOnItsWay));
       }
+      if (!isOnItsWay(item)) act('Edit', function () { editQueueItem(run.id, item); });
       if (bad || item.status === 'queued') act('Remove', function () { removeQueueItem(run.id, item.id); drawSent(); setComposerMode(); });
       return out;
     }
@@ -4010,7 +4071,7 @@
       var taken = takenStore[run.id] || [];
       return taken.concat(queueStore[run.id] || []).filter(function (item) {
         if (item.done) return false;
-        if (item.status === 'queued') return true;
+        if (item.status === 'queued' || item.status === 'refused') return true;
         function fits(ev) {
           return ev.role === 'user' && (ev.event || {}).type === 'text_delta' && !sentAs[run.id + ':' + ev.seq] &&
             (item.after !== undefined ? ev.seq > item.after : ev.created_at_ms >= item.sent_at - 2000);
@@ -4214,8 +4275,10 @@
         var q = queueFor(dest, false);
         if (!q.length) { delete queueStore[dest]; return; }
         if (undoPending.has(dest) || interrupting.has(dest) || !getRun(dest) || runIsBusy(dest)) return;
-        /* Head-of-line: an unverified message must be resolved before the rest run. */
-        if (q[0].status === 'queued') sendQueuedItem(dest, q[0]);
+        /* Head-of-line: an unverified message must be resolved before the rest run. A refused one
+           did not arrive, so it holds nothing up. */
+        var next = q.find(function (item) { return item.status !== 'refused'; });
+        if (next && next.status === 'queued') sendQueuedItem(dest, next);
       });
     }
 
@@ -5779,15 +5842,18 @@
         file.edit.disabled = true;
         var text = file.editor.value;
         return apiPost(fileUrl(file.path), { text: text, version: file.data.version }).then(function (saved) {
-          file.data.text = text;
+          /* A private session tells what the text looks like after its names were masked again. */
+          file.data.text = saved.text === undefined ? text : saved.text;
           file.data.version = saved.version;
-          toast('Saved', 'success');
+          toast(saved.note || 'Saved', 'success');
           paintFile(file);
         }).catch(function (e) { toast(e.message, 'error'); }).finally(function () { file.edit.disabled = false; });
       }
       var box = file.editor = el('textarea');
       box.value = file.data.text;
       box.spellcheck = false;
+      /* The browser keeps the text of other fields on the disk, to bring it back after a restart. */
+      box.autocomplete = 'off';
       box.setAttribute('aria-label', 'Text of ' + folderName(file.path));
       box.addEventListener('input', function () { file.edit.textContent = box.value === file.data.text ? 'Done' : 'Save'; });
       file.edit.textContent = 'Done';
@@ -10418,10 +10484,10 @@
       return diffDesks[runId] = saved && Array.isArray(saved.notes) ? saved : { notes: [], target: null, draft: '' };
     }
     function keepDiffDesk(runId) {
-      var desk = diffDesks[runId];
+      var desk = diffDesks[runId], isEmpty = !desk.notes.length && !desk.target && !desk.draft;
       try {
-        if (desk.notes.length || desk.target || desk.draft) localStorage.setItem(DIFF_NOTES_KEY + runId, JSON.stringify(desk));
-        else localStorage.removeItem(DIFF_NOTES_KEY + runId);
+        if (!isEmpty && mayKeep(runId)) localStorage.setItem(DIFF_NOTES_KEY + runId, JSON.stringify(desk));
+        else if (isEmpty || getRun(runId)) localStorage.removeItem(DIFF_NOTES_KEY + runId);
       } catch (_) { /* storage may be unavailable; keep the in-memory copy */ }
     }
     function dropDiffDesk(runId) {
@@ -15142,29 +15208,36 @@
     var promptHistory = [];
     var promptHistoryIdx = -1;
     var promptHistoryDraft = '';
-    function loadPromptHistory() {
+    /* What was written for a private session, or for one that Dingo has not named yet. */
+    var heldPrompts = [];
+    function keptPrompts() {
       try {
-        var raw = localStorage.getItem(PROMPT_HISTORY_KEY);
-        var parsed = raw ? JSON.parse(raw) : [];
-        promptHistory = Array.isArray(parsed)
-          ? parsed.filter(function (item) { return typeof item === 'string' && item.trim(); }).slice(-PROMPT_HISTORY_LIMIT)
-          : [];
+        var parsed = JSON.parse(localStorage.getItem(PROMPT_HISTORY_KEY) || '[]');
+        return Array.isArray(parsed) ? parsed.filter(function (item) { return typeof item === 'string' && item.trim(); }) : [];
       } catch (e) {
-        promptHistory = [];
+        return [];
       }
-      return promptHistory;
     }
-    function rememberSentPrompt(text) {
-      var trimmed = String(text || '').trim();
-      if (!trimmed) return;
-      loadPromptHistory();
-      if (!promptHistory.length || promptHistory[promptHistory.length - 1] !== trimmed) {
-        promptHistory.push(trimmed);
-      }
-      if (promptHistory.length > PROMPT_HISTORY_LIMIT) promptHistory = promptHistory.slice(-PROMPT_HISTORY_LIMIT);
-      try { localStorage.setItem(PROMPT_HISTORY_KEY, JSON.stringify(promptHistory)); } catch (e) {}
+    function keepPrompt(text) {
+      var kept = keptPrompts();
+      if (kept[kept.length - 1] !== text) kept.push(text);
+      try { localStorage.setItem(PROMPT_HISTORY_KEY, JSON.stringify(kept.slice(-PROMPT_HISTORY_LIMIT))); } catch (e) {}
+    }
+    /* Words that are held come back only in their own session, so no other agent gets the names. */
+    function loadPromptHistory() {
+      var run = state.selectedId || null;
+      var held = heldPrompts.filter(function (one) { return one.run === run; }).map(function (one) { return one.text; });
+      promptHistory = keptPrompts().concat(held).slice(-PROMPT_HISTORY_LIMIT);
+    }
+    /* Gives what is held, so that a new session can be named in it. */
+    function rememberSentPrompt(text, dest) {
       promptHistoryIdx = -1;
       promptHistoryDraft = '';
+      var held = { run: dest || null, text: String(text || '').trim() };
+      if (!held.text) return held;
+      if (mayKeep(dest)) keepPrompt(held.text);
+      else heldPrompts = heldPrompts.concat(held).slice(-PROMPT_HISTORY_LIMIT);
+      return held;
     }
     function applyPromptHistoryValue(inp, value) {
       inp.value = value;
@@ -15419,7 +15492,7 @@
         text = '[PLAN MODE: read-only exploration — inspect files and propose a concrete step-by-step plan without modifying files]\n\n' + text;
       }
 
-      rememberSentPrompt(rawText);
+      var prompt = rememberSentPrompt(rawText, destination);
       var from = boxOf(inp);
       inp.value = '';
       growInput(inp);
@@ -15472,6 +15545,7 @@
         setComposerMode();
         apiPost('/api/runs', startPayload).then(function (r) {
           if (starting) starting.runId = r.run_id;
+          prompt.run = r.run_id;
           if (directBot) state.directBotDraftId = null;
           if (meetingDraft) {
             if (r.run_id && meetingDraft.fileName) rememberMeetingChat(meetingDraft.fileName, r.run_id);
@@ -17607,6 +17681,7 @@
           return [r.id, r.updated_at_ms, r.status, r.name, JSON.stringify(r.routing)].join(':');
         }).join('|');
         state.runs = (data.runs || []).filter(function (r) { return !deletingRuns[r.id]; });
+        sortKeptWords();
         state.runs.forEach(function (r) {
           var guard = optimisticBusy[r.id];
           if (!guard) return;
