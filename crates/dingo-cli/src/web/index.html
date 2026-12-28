@@ -23603,7 +23603,7 @@
       selectedFile: null,
       doc: null,
       docError: null,
-      editingTitle: false,
+      live: null,
       query: '',
       searchTimer: null,
       timer: null,
@@ -23725,7 +23725,6 @@
 
     function openMeetingFile(name) {
       meetingState.selectedFile = name;
-      meetingState.editingTitle = false;
       meetingState.doc = null;
       meetingState.docError = null;
       renderMeetingsView();
@@ -23858,24 +23857,44 @@
       });
     }
 
+    /* During a recording this runs every second, so it only touches what has changed. */
     function renderMeetingsView() {
       var data = meetingState.data;
       if (!data) return;
       syncMeetingControls(data);
+      drawMeetingList(data);
+      drawMeetingReader(data);
+      askAgainWhileRecording();
+    }
 
+    function askAgainWhileRecording() {
+      clearTimeout(meetingState.timer);
+      if (!meetingState.data || !meetingState.data.active) return;
+      meetingState.timer = setTimeout(function () { loadMeetings(true); }, state.activeTab === 'meetings' ? 1000 : 2500);
+    }
+
+    function drawMeetingList(data) {
       var listEl = document.getElementById('meetings-list');
-      var readerEl = document.getElementById('meetings-reader');
-      if (!listEl || !readerEl) return;
+      var active = data.active, q = (meetingState.query || '').trim();
+      // The one that is being recorded stands above.
+      var recent = (data.recent_files || []).filter(function (f) { return !active || f.name !== active.file_name; });
+      var sig = JSON.stringify([active && active.title, meetingState.selectedFile, q, recent]);
+      if (listEl.__sig !== sig) {
+        listEl.__sig = sig;
+        fillMeetingList(listEl, active, recent, q);
+      }
+      if (active) listEl.querySelector('.meetings-item-sub').textContent = 'Recording · ' + formatDurationClock(active.elapsed_secs);
+    }
 
+    function fillMeetingList(listEl, active, recent, q) {
       listEl.replaceChildren();
-      var active = data.active;
       if (active) {
         var liveWrap = el('div', 'meetings-item-wrap' + (!meetingState.selectedFile ? ' is-active' : ''));
         var liveBtn = el('button', 'meetings-item');
         liveBtn.type = 'button';
         if (!meetingState.selectedFile) liveBtn.setAttribute('aria-current', 'true');
         liveBtn.appendChild(el('span', 'meetings-item-title', '● ' + (active.title || 'Live meeting')));
-        liveBtn.appendChild(el('span', 'meetings-item-sub', 'Recording · ' + formatDurationClock(active.elapsed_secs)));
+        liveBtn.appendChild(el('span', 'meetings-item-sub'));
         liveBtn.addEventListener('click', function () {
           meetingState.selectedFile = null;
           renderMeetingsView();
@@ -23884,9 +23903,6 @@
         listEl.appendChild(liveWrap);
       }
 
-      var q = (meetingState.query || '').trim();
-      // The one that is being recorded stands above.
-      var recent = (data.recent_files || []).filter(function (f) { return !active || f.name !== active.file_name; });
       if (!recent.length && !active) {
         listEl.appendChild(el('p', 'settings-row-desc', q ? 'No matching meetings.' : 'No saved meetings yet.'));
       } else {
@@ -23938,12 +23954,174 @@
           listEl.appendChild(wrap);
         });
       }
+    }
 
-      var prevScrollTop = readerEl.scrollTop;
-      var wasAtBottom = readerEl.scrollHeight - readerEl.scrollTop - readerEl.clientHeight < 60;
-      readerEl.replaceChildren();
+    function drawMeetingReader(data) {
+      var readerEl = document.getElementById('meetings-reader');
+      var active = data.active, live = meetingState.live;
+      if (active && !meetingState.selectedFile) {
+        // Kept while another meeting is open, with the note that somebody has begun.
+        if (!live || live.id !== active.id) live = meetingState.live = liveMeeting(active);
+        var opened = live.node.parentNode !== readerEl;
+        var atEnd = opened || readerEl.scrollHeight - readerEl.scrollTop - readerEl.clientHeight < 60;
+        if (opened) readerEl.replaceChildren(live.node);
+        live.draw(active);
+        if (atEnd) readerEl.scrollTop = readerEl.scrollHeight;
+        readerEl.__sig = null;
+        return;
+      }
+      if (!active) meetingState.live = null;
+      var doc = meetingState.doc, linked = doc && getMeetingChatMap()[doc.name];
+      var sig = JSON.stringify([meetingState.selectedFile, doc && doc.title, doc && doc.content, meetingState.docError, data.available, data.blocked_by,
+        activeBots().map(function (b) { return [b.bot_id, b.profile.name]; }), !!(linked && getRun(linked))]);
+      if (readerEl.__sig === sig) return;
+      readerEl.__sig = sig;
+      readerEl.replaceChildren(savedMeeting(data));
+    }
+
+    /* The title of a meeting, which turns into a text box. `renamed` gets the meeting under its new name. */
+    function meetingTitle(doc, renamed) {
+      var box = el('span'), editing = false;
+      function show() {
+        editing = false;
+        var button = el('button', 'meetings-title-btn');
+        button.type = 'button';
+        button.title = 'Click to rename meeting';
+        button.append(doc.title || doc.name, el('span', 'meetings-title-hint', 'Rename'));
+        button.addEventListener('click', edit);
+        box.replaceChildren(button);
+      }
+      function edit() {
+        editing = true;
+        var input = el('input', 'meetings-title-edit');
+        input.type = 'text';
+        input.value = doc.title || '';
+        input.setAttribute('aria-label', 'Edit meeting title');
+        function save() {
+          if (!editing) return;
+          var title = input.value.trim(), before = doc.title;
+          if (title) doc.title = title;
+          show();
+          if (!title || title === before) return;
+          meetingsPost('rename', { name: doc.name, title: title }).then(function (res) {
+            state.meetingFilesLoaded = false;
+            renamed(res);
+            loadMeetings(true);
+            toast('Meeting renamed');
+          }).catch(function (err) {
+            doc.title = before;
+            if (!editing) show();
+            toast(err.message || 'Could not rename meeting', 'error');
+          });
+        }
+        input.addEventListener('keydown', function (e) {
+          if (e.key === 'Enter') { e.preventDefault(); save(); }
+          if (e.key === 'Escape') show();
+        });
+        input.addEventListener('blur', save);
+        box.replaceChildren(input);
+        input.focus();
+        input.select();
+      }
+      show();
+      return {
+        node: box,
+        set: function (title) {
+          if (editing || doc.title === title) return;
+          doc.title = title;
+          show();
+        }
+      };
+    }
+
+    /* Makes `rows` show `entries`, and leaves the rows alone that stay. */
+    function syncTranscript(list, rows, entries, doc) {
+      entries.forEach(function (entry, i) {
+        var key = JSON.stringify([entry.timestamp, entry.channel, entry.text]);
+        if (rows[i] && rows[i].key === key) return;
+        var at = rows.findIndex(function (row, n) { return n > i && row.key === key; });
+        if (at > 0) {
+          rows.splice(i, at - i).forEach(function (row) { row.node.remove(); });
+          return;
+        }
+        var node = buildTranscriptRow(entry.timestamp, entry.channel, entry.text, doc);
+        list.insertBefore(node, rows[i] ? rows[i].node : null);
+        rows.splice(i, 0, { key: key, node: node });
+      });
+      rows.splice(entries.length).forEach(function (row) { row.node.remove(); });
+    }
+
+    /* The meeting that is being recorded. It is built once, `draw` brings what is new. */
+    function liveMeeting(active) {
+      var doc = { name: active.file_name, title: active.title || 'Live meeting' }, rows = [];
       var inner = el('div', 'meetings-reader-inner');
+      var head = el('div', 'meetings-doc-head'), info = el('div', 'meetings-title-wrap');
+      var title = meetingTitle(doc, function (res) { doc.name = res.name; });
+      info.append(title.node, el('p', 'meetings-doc-meta', 'Recording privately on this computer · Speech never triggers bots'));
+      function meter(label) {
+        var box = el('div', 'meetings-meter', label), bar = el('div', 'meetings-meter-bar'), fill = el('div', 'meetings-meter-fill');
+        bar.appendChild(fill);
+        box.appendChild(bar);
+        return { node: box, set: function (level) { fill.style.width = Math.max(4, Math.min(100, level || 0)) + '%'; } };
+      }
+      var mic = meter('Mic'), system = meter('System'), meters = el('div', 'meetings-meters');
+      meters.append(mic.node, system.node);
+      head.append(info, meters);
 
+      var warning = el('p', 'rewind-error');
+      var silence = el('div', 'meetings-silence-banner'), answers = el('div', 'voice-actions');
+      answers.append(plainButton('btn-secondary', 'Keep recording', function () {
+        meetingState.silenceDismissedFor = active.id;
+        renderMeetingsView();
+      }), plainButton('btn-primary', 'Stop now', function () { document.getElementById('meeting-toggle-btn').click(); }));
+      silence.append(el('span', '', 'No speech detected for 10+ minutes. Still in the meeting?'), answers);
+
+      var empty = el('p', 'meetings-empty', 'Listening… Spoken lines appear here live.');
+      var list = el('div', 'mt-list'), partials = el('div');
+
+      // Quick live bookmark/note bar
+      var form = el('form', 'meetings-bookmark-bar'), note = el('input'), sending = false;
+      note.type = 'text';
+      note.placeholder = 'Drop a quick note at this moment… (Enter)';
+      note.setAttribute('aria-label', 'Add a timestamped meeting note');
+      var add = el('button', 'btn-secondary', 'Add note');
+      add.type = 'submit';
+      form.addEventListener('submit', function (e) {
+        e.preventDefault();
+        var text = note.value.trim(), typed = note.value;
+        if (!text || sending) return;
+        sending = true;
+        meetingsPost('bookmark', { text: text }).then(function (updated) {
+          meetingState.data = updated;
+          if (note.value === typed) note.value = '';
+          renderMeetingsView();
+        }).catch(function (err) { toast(err.message || 'Could not add note', 'error'); })
+          .finally(function () { sending = false; });
+      });
+      form.append(note, add);
+      inner.append(head, warning, silence, empty, list, partials, form);
+      return {
+        id: active.id,
+        node: inner,
+        draw: function (now) {
+          doc.name = now.file_name;
+          title.set(now.title || 'Live meeting');
+          mic.set(now.mic_level);
+          system.set(now.sys_level);
+          warning.hidden = !now.warning;
+          warning.textContent = now.warning || '';
+          silence.hidden = (now.silent_secs || 0) < 600 || meetingState.silenceDismissedFor === now.id;
+          syncTranscript(list, rows, now.entries || [], doc);
+          empty.hidden = rows.length > 0 || !!now.partial_mic || !!now.partial_system;
+          partials.replaceChildren();
+          if (now.partial_mic) partials.appendChild(el('p', 'meetings-live-partial', 'You: ' + now.partial_mic));
+          if (now.partial_system) partials.appendChild(el('p', 'meetings-live-partial', now.partial_system));
+        }
+      };
+    }
+
+    function savedMeeting(data) {
+      var inner = el('div', 'meetings-reader-inner');
       if (!data.available) {
         var warnBox = el('div', 'settings-card');
         var warnRow = el('div', 'settings-row');
@@ -23971,93 +24149,7 @@
         inner.appendChild(warnBox);
       }
 
-      if (active && !meetingState.selectedFile) {
-        var liveHead = el('div', 'meetings-doc-head');
-        var liveInfo = el('div', 'meetings-title-wrap');
-        liveInfo.appendChild(el('h3', '', active.title || 'Live meeting'));
-        liveInfo.appendChild(el('p', 'meetings-doc-meta', 'Recording privately on this computer · Speech never triggers bots'));
-        liveHead.appendChild(liveInfo);
-
-        var meters = el('div', 'meetings-meters');
-        function makeMeter(lbl, pct) {
-          var m = el('div', 'meetings-meter');
-          m.appendChild(document.createTextNode(lbl));
-          var bar = el('div', 'meetings-meter-bar');
-          var fill = el('div', 'meetings-meter-fill');
-          fill.style.width = Math.max(4, Math.min(100, pct || 0)) + '%';
-          bar.appendChild(fill);
-          m.appendChild(bar);
-          return m;
-        }
-        meters.append(makeMeter('Mic', active.mic_level), makeMeter('System', active.sys_level));
-        liveHead.appendChild(meters);
-        inner.appendChild(liveHead);
-
-        if (active.warning) {
-          inner.appendChild(el('p', 'rewind-error', active.warning));
-        }
-
-        if ((active.silent_secs || 0) >= 600 && meetingState.silenceDismissedFor !== active.id) {
-          var sBan = el('div', 'meetings-silence-banner');
-          sBan.appendChild(el('span', '', 'No speech detected for 10+ minutes. Still in the meeting?'));
-          var sBtns = el('div', 'voice-actions');
-          var keepBtn = el('button', 'btn-secondary', 'Keep recording');
-          keepBtn.type = 'button';
-          keepBtn.addEventListener('click', function () {
-            meetingState.silenceDismissedFor = active.id;
-            renderMeetingsView();
-          });
-          var stopNow = el('button', 'btn-primary', 'Stop now');
-          stopNow.type = 'button';
-          stopNow.addEventListener('click', function () {
-            var tb = document.getElementById('meeting-toggle-btn');
-            if (tb) tb.click();
-          });
-          sBtns.append(keepBtn, stopNow);
-          sBan.appendChild(sBtns);
-          inner.appendChild(sBan);
-        }
-
-        var entries = active.entries || [];
-        if (!entries.length && !active.partial_mic && !active.partial_system) {
-          inner.appendChild(el('p', 'meetings-empty', 'Listening… Spoken lines appear here live.'));
-        } else {
-          var liveList = el('div', 'mt-list');
-          entries.forEach(function (entry) {
-            liveList.appendChild(buildTranscriptRow(entry.timestamp, entry.channel, entry.text, { name: active.file_name }));
-          });
-          inner.appendChild(liveList);
-        }
-        if (active.partial_mic) {
-          inner.appendChild(el('p', 'meetings-live-partial', 'You: ' + active.partial_mic));
-        }
-        if (active.partial_system) {
-          inner.appendChild(el('p', 'meetings-live-partial', active.partial_system));
-        }
-
-        // Quick live bookmark/note bar
-        var bmBar = el('form', 'meetings-bookmark-bar');
-        var bmInp = el('input');
-        bmInp.type = 'text';
-        bmInp.placeholder = 'Drop a quick note at this moment… (Enter)';
-        bmInp.setAttribute('aria-label', 'Add a timestamped meeting note');
-        var bmBtn = el('button', 'btn-secondary', 'Add note');
-        bmBtn.type = 'submit';
-        bmBar.addEventListener('submit', function (e) {
-          e.preventDefault();
-          var v = bmInp.value.trim();
-          if (!v) return;
-          bmInp.disabled = true;
-          meetingsPost('bookmark', { text: v }).then(function (updated) {
-            meetingState.data = updated;
-            bmInp.value = '';
-            renderMeetingsView();
-          }).catch(function (err) { toast(err.message || 'Could not add note', 'error'); })
-            .finally(function () { bmInp.disabled = false; });
-        });
-        bmBar.append(bmInp, bmBtn);
-        inner.appendChild(bmBar);
-      } else if (meetingState.selectedFile) {
+      if (meetingState.selectedFile) {
         if (meetingState.docError) {
           inner.appendChild(el('p', 'rewind-error', meetingState.docError));
         } else if (!meetingState.doc) {
@@ -24067,49 +24159,11 @@
           var parsed = parseMeetingDocument(doc.content || '');
           var docHead = el('div', 'meetings-doc-head');
           var titleWrap = el('div', 'meetings-title-wrap');
-
-          if (meetingState.editingTitle) {
-            var editInp = el('input', 'meetings-title-edit');
-            editInp.type = 'text';
-            editInp.value = doc.title || '';
-            editInp.setAttribute('aria-label', 'Edit meeting title');
-            function saveRename() {
-              var nextTitle = editInp.value.trim();
-              meetingState.editingTitle = false;
-              if (!nextTitle || nextTitle === doc.title) {
-                renderMeetingsView();
-                return;
-              }
-              meetingsPost('rename', { name: doc.name, title: nextTitle }).then(function (res) {
-                meetingState.selectedFile = res.name;
-                meetingState.doc = res;
-                state.meetingFilesLoaded = false;
-                loadMeetings(true);
-                toast('Meeting renamed');
-              }).catch(function (err) {
-                toast(err.message || 'Could not rename meeting', 'error');
-                renderMeetingsView();
-              });
-            }
-            editInp.addEventListener('keydown', function (e) {
-              if (e.key === 'Enter') { e.preventDefault(); saveRename(); }
-              if (e.key === 'Escape') { meetingState.editingTitle = false; renderMeetingsView(); }
-            });
-            editInp.addEventListener('blur', saveRename);
-            titleWrap.appendChild(editInp);
-            setTimeout(function () { editInp.focus(); editInp.select(); }, 0);
-          } else {
-            var titleBtn = el('button', 'meetings-title-btn');
-            titleBtn.type = 'button';
-            titleBtn.title = 'Click to rename meeting';
-            titleBtn.appendChild(document.createTextNode(doc.title || doc.name));
-            titleBtn.appendChild(el('span', 'meetings-title-hint', 'Rename'));
-            titleBtn.addEventListener('click', function () {
-              meetingState.editingTitle = true;
-              renderMeetingsView();
-            });
-            titleWrap.appendChild(titleBtn);
-          }
+          titleWrap.appendChild(meetingTitle(doc, function (res) {
+            if (meetingState.selectedFile !== doc.name) return;
+            meetingState.selectedFile = res.name;
+            meetingState.doc = res;
+          }).node);
           if (parsed.recorded) {
             titleWrap.appendChild(el('p', 'meetings-doc-meta', parsed.recorded));
           }
@@ -24192,16 +24246,7 @@
             ? 'Pick a meeting on the left to read it, rename speakers, or summarize it in a dedicated chat.'
             : 'Start a local recording above, or pick a meeting on the left to read, rename speakers, or summarize in a dedicated chat.'));
       }
-
-      readerEl.appendChild(inner);
-      if (active && !meetingState.selectedFile) {
-        readerEl.scrollTop = wasAtBottom ? readerEl.scrollHeight : prevScrollTop;
-      }
-
-      clearTimeout(meetingState.timer);
-      if (active) {
-        meetingState.timer = setTimeout(function () { loadMeetings(true); }, state.activeTab === 'meetings' ? 1000 : 2500);
-      }
+      return inner;
     }
 
     function loadMeetings(silent) {
@@ -24220,7 +24265,12 @@
         }
         renderMeetingsView();
       }).catch(function (err) {
-        if (!silent && readerEl) readerEl.replaceChildren(el('p', 'rewind-error', err.message || 'Could not load meetings.'));
+        if (!silent && readerEl) {
+          readerEl.__sig = null;
+          readerEl.replaceChildren(el('p', 'rewind-error', err.message || 'Could not load meetings.'));
+        }
+        // One lost answer is not the end of the recording.
+        askAgainWhileRecording();
       });
     }
 
