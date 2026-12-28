@@ -116,6 +116,37 @@ pub(crate) fn resolve(path: &Path) -> io::Result<PathBuf> {
     Ok(path)
 }
 
+/// Whether `path` lies in `folder` or a link on its way leads there, for a path that
+/// [`resolve`] cannot follow to its end.
+pub(super) fn leads_into(path: &Path, folder: &Path) -> bool {
+    // As many links as the system follows. More are a circle, and that has no end anywhere.
+    const LINKS: usize = 32;
+    let real = resolve(folder).unwrap_or_else(|_| folder.to_owned());
+    let mut next = std::path::absolute(path).ok();
+    for _ in 0..LINKS {
+        let Some(path) = next.take() else {
+            return false;
+        };
+        if path.starts_with(folder) {
+            return true;
+        }
+        for there in path.ancestors() {
+            if let Ok(end) = fs::canonicalize(there) {
+                if inside(&end, &real).is_some() {
+                    return true;
+                }
+                break;
+            }
+            if let (Ok(to), Some(beside)) = (fs::read_link(there), there.parent()) {
+                let rest = path.strip_prefix(there).unwrap_or(Path::new(""));
+                next = Some(beside.join(to).join(rest));
+                break;
+            }
+        }
+    }
+    false
+}
+
 /// Whether `path` itself is a folder, and no link to one.
 pub(super) fn is_folder(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())

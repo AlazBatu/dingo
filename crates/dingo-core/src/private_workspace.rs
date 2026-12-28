@@ -43,6 +43,7 @@ use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use dingo_mask::chat::{self, Masked};
 use dingo_mask::columns::{Column, Columns, Table};
@@ -55,6 +56,7 @@ pub use results::Results;
 pub use turns::{Brought, Turn};
 
 use crate::config::{resolve_data_dir, user_home_dir};
+use crate::process::{lock_file_shared, try_lock_file_exclusive};
 use crate::sandbox::PrivateFolders;
 pub(crate) use files::resolve;
 use files::{private_folder, Hashes};
@@ -63,6 +65,8 @@ use record::Record;
 
 pub(crate) const COPIES: &str = "private";
 const SECRETS: &str = "private-vault";
+/// At the end of the name of the file that a turn holds, see [`PrivateWorkspaces::begin_turn`].
+const TURN: &str = "turn.lock";
 /// The folder for the results, inside the real folder.
 pub const RESULTS: &str = "Dingo sonuçları";
 
@@ -372,9 +376,13 @@ impl PrivateWorkspaces {
     }
 
     /// The session that `work_dir` lies in, also when it can no longer be used. The path alone says
-    /// it, so this is no leave to start anything there.
+    /// it, so this is no leave to start anything there. An error means that it leads to the copies
+    /// and nobody can say to which. A broken path elsewhere belongs to no session.
     pub fn session_at(&self, work_dir: &Path) -> Result<Option<String>> {
-        let below = self.below(COPIES, work_dir)?;
+        let below = match self.below(COPIES, work_dir) {
+            Err(_) if !files::leads_into(work_dir, &self.data.join(COPIES)) => return Ok(None),
+            below => below?,
+        };
         let first = |path: &PathBuf| Some(path.components().next()?.as_os_str().to_owned());
         let session = below.real.as_ref().and_then(first);
         // As in `locked`: the data folder itself can be reached through a link.
@@ -445,7 +453,44 @@ impl PrivateWorkspaces {
         files::remove(&path)?;
         step();
         files::remove(&self.turns_path(session)?)?;
+        files::remove(&path.with_extension(TURN))?;
         self.clear(session)
+    }
+
+    /// While the file is open, a turn works in the copy of `session`, for every process. Several can,
+    /// since a fork has the same copy. Waits while somebody reads the results.
+    pub(crate) fn begin_turn(&self, session: &str) -> Result<fs::File> {
+        let file = self.turn_file(session)?;
+        lock_file_shared(&file)?;
+        Ok(file)
+    }
+
+    /// While the file is open, no turn begins in the copy of `session`. An error when one works
+    /// there.
+    pub(crate) fn stop_turns(&self, session: &str) -> Result<fs::File> {
+        let file = self.turn_file(session)?;
+        // A turn says that it is over a moment before it lets go.
+        for _ in 0..20 {
+            if try_lock_file_exclusive(&file)? {
+                return Ok(file);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Err(Error::Working)
+    }
+
+    fn turn_file(&self, session: &str) -> Result<fs::File> {
+        let record = self.record_path(session)?;
+        if !files::is_there(&record) {
+            return Err(Error::NoRecord);
+        }
+        let path = record.with_extension(TURN);
+        let mut options = fs::OpenOptions::new();
+        Ok(options
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path)?)
     }
 
     /// Deletes the copy and what a call was working on.

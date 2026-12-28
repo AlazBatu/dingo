@@ -28,10 +28,11 @@ pub(crate) const AGENT: ProviderId = ProviderId::CLAUDE;
 pub(crate) const NO_PICTURES: &str = "a private session gets no pictures or attached files, since nothing can hide the names in them. The agent only got your text.";
 
 /// Where a run works. While this lives, the real files of a private session are closed for all that
-/// this thread starts.
+/// this thread starts, and no other process reads results from the copy.
 pub(crate) struct Place {
     session: Option<String>,
     _closed: Option<SandboxGuard>,
+    _turn: Option<std::fs::File>,
 }
 
 /// What wants to start.
@@ -52,13 +53,17 @@ impl Place {
             return Ok(Self {
                 session: None,
                 _closed: None,
+                _turn: None,
             });
         };
         start.check()?;
+        let turn = PrivateWorkspaces::new(&found.data).begin_turn(&found.session);
+        let turn = turn.map_err(refused)?;
         let closed = close(&found, start).map_err(|_| refused(Error::CannotClose))?;
         Ok(Self {
             session: Some(found.session),
             _closed: Some(enter_private_folders(closed)),
+            _turn: Some(turn),
         })
     }
 
@@ -68,6 +73,7 @@ impl Place {
         Self {
             session: None,
             _closed: None,
+            _turn: None,
         }
     }
 
@@ -176,6 +182,10 @@ fn records(found: &Found, run_id: &str) -> (Vec<PathBuf>, Vec<PathBuf>) {
             "debug",
         ];
         closed.extend(OF_ALL_PROJECTS.map(|name| claude.join(name)));
+    }
+    // The app keeps its page there, and an older one kept in it what the user had typed.
+    if let Some(home) = crate::config::user_home_dir() {
+        closed.push(home.join("Library/WebKit"));
     }
     // Output of commands that ran in the real folder. Claude makes the folder around it anew, so
     // only this part can be closed.

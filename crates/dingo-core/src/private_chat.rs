@@ -207,6 +207,8 @@ pub fn bring_results_again(
     if runs_in_copy(store, &all, &session)?.iter().any(is_at_work) {
         return Err(Error::Working.to_string());
     }
+    // The daemon is another process, and could begin the next turn while the files are read.
+    let _no_turn = all.stop_turns(&session).map_err(|err| err.to_string())?;
     let events = store.list_events(run_id).map_err(|err| err.to_string())?;
     // Dingo itself says something after the end of a turn.
     let of_turn = events.iter().rfind(|event| event.role != "system");

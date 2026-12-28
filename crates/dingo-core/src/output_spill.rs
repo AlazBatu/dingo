@@ -159,6 +159,22 @@ pub(crate) fn truncate_between_words(content: &str, max_bytes: usize) -> String 
     format!("{head}\n[wire truncated: showing {kept} of {all} bytes]\n{tail}")
 }
 
+/// `text` up to `end`, but no part of a number: `Kişi_01` of `Kişi_014` can be somebody else. Unlike
+/// [`without_half_a_word`] it leaves the rest of a long word, so it also fits an ordinary session.
+pub(crate) fn without_half_a_number(text: &str, end: usize) -> &str {
+    let (head, rest) = text.split_at(end);
+    match rest.starts_with(|c: char| c.is_ascii_digit()) {
+        true => head.trim_end_matches(|c: char| c.is_ascii_digit()),
+        false => head,
+    }
+}
+
+/// The same for the first `max` characters.
+pub(crate) fn first_chars(text: &str, max: usize) -> &str {
+    let end = text.char_indices().nth(max).map(|(at, _)| at);
+    without_half_a_number(text, end.unwrap_or(text.len()))
+}
+
 pub(crate) fn without_half_a_word(cut: &str) -> &str {
     cut.trim_end_matches(is_of_a_word)
 }

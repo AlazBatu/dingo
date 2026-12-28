@@ -1721,7 +1721,8 @@ impl WorkSeen {
         if refused {
             self.refused += 1;
             if self.first_refusal.is_empty() {
-                self.first_refusal = output.trim().chars().take(200).collect();
+                self.first_refusal =
+                    crate::output_spill::first_chars(output.trim(), 200).to_owned();
             }
         } else if !is_talk(tool) {
             // A command that ran and failed, such as a red test, is work too.
