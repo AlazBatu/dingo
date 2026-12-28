@@ -9,6 +9,8 @@ use super::{
     dictation::{helper_command, helper_path},
     json_error, query_param, voice_packs, Command, Stdio,
 };
+mod attach;
+
 use dingo_core::notify::{self, NotificationEvent};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
@@ -1024,6 +1026,8 @@ fn is_same_file(path: &Path, resolved: &Path) -> bool {
     fs::canonicalize(path).is_ok_and(|path| plain_path(path) == resolved)
 }
 
+/// The meeting `name`. With `for`, the session it goes to or `draft`, the answer is what its agent
+/// gets, see `attach`.
 pub(super) fn read_file(data_dir: &Path, query: &str) -> (u16, String) {
     let Some(name) = query_param(query, "name") else {
         return (400, json_error("Missing transcript file name"));
@@ -1033,6 +1037,10 @@ pub(super) fn read_file(data_dir: &Path, query: &str) -> (u16, String) {
         Ok(pair) => pair,
         Err(err) => return err,
     };
+    if let Some(chat) = query_param(query, "for") {
+        let used = query_param(query, "used").and_then(|bytes| bytes.parse().ok());
+        return for_agent(data_dir, &resolved, &chat, used.unwrap_or(0));
+    }
     let Ok(meta) = fs::metadata(&resolved) else {
         return (404, json_error("Transcript file not found"));
     };
@@ -1043,6 +1051,29 @@ pub(super) fn read_file(data_dir: &Path, query: &str) -> (u16, String) {
         return (500, json_error("Cannot read transcript file"));
     };
     (200, meeting_json(&resolved, &content))
+}
+
+fn for_agent(data_dir: &Path, path: &Path, chat: &str, used: usize) -> (u16, String) {
+    let Ok(content) = fs::read_to_string(path) else {
+        return (500, json_error("Cannot read transcript file"));
+    };
+    match attach::meeting(data_dir, chat, &content, used) {
+        Ok(made) => {
+            let title = heading(content.lines().next().unwrap_or_default());
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let body = serde_json::json!({
+                "name": name,
+                "title": title.unwrap_or(&name),
+                "content": made.text,
+                "parts": made.parts,
+            });
+            (200, body.to_string())
+        }
+        Err(e) => (
+            500,
+            json_error(&format!("Cannot prepare the meeting for the agent: {e}")),
+        ),
+    }
 }
 
 /// Windows PowerShell comes with every Windows and can show the folder dialog. The invisible owner
@@ -2082,6 +2113,18 @@ mod tests {
         assert_eq!(code, 200);
         assert!(body.contains("Demo Sync"));
         assert!(body.contains("Hello"));
+
+        // An agent gets all of it, also of a meeting that is too long for the page.
+        let long = "# Long\n\n- **[00:01] Mic:** Hello\n".to_owned()
+            + &"- **[00:02] Mic:** And so on.\n".repeat(90_000);
+        fs::write(out.join("long.md"), &long).unwrap();
+        assert_eq!(read_file(&tmp, "name=long.md").0, 413);
+        for (name, parts) in [("demo", false), ("long", true)] {
+            let (code, body) = read_file(&tmp, &format!("name={name}.md&for=draft&used=0"));
+            let made: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!((code, made["parts"] != 0), (200, parts), "{name}");
+        }
+        assert_eq!(read_file(&tmp, "name=../secret.md&for=draft").0, 400);
         let _ = fs::remove_dir_all(&tmp);
     }
 

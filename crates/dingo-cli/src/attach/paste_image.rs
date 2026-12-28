@@ -285,26 +285,37 @@ pub(crate) fn save_image_bytes(
     bytes: &[u8],
 ) -> Result<SavedImage, PasteImageError> {
     let format = validate_image(bytes)?;
-    let dir = data_dir.join("attachments").join(sanitize_run_id(run_id));
-    fs::create_dir_all(&dir)
-        .map_err(|e| PasteImageError::Save(format!("cannot create {}: {e}", dir.display())))?;
-    set_dir_permissions(&dir)?;
-
-    let stem = sha256_hex(bytes);
-    let path = dir.join(format!("{}.{}", &stem[..16], format.extension()));
-    if !path.exists() {
-        fs::write(&path, bytes)
-            .map_err(|e| PasteImageError::Save(format!("cannot write {}: {e}", path.display())))?;
-        set_file_permissions(&path)?;
-    }
-
-    let path = absolute_path(&path);
+    let path = save_attachment(data_dir, run_id, bytes, format.extension())?;
     let reference = format!("[image: {}] ", path.display());
     Ok(SavedImage {
         path,
         reference,
         format,
     })
+}
+
+/// Keeps `bytes` where the agent of `run_id` can read them, and only this user. The name comes
+/// from the content, so the same bytes are kept once. Returns the absolute path.
+pub(crate) fn save_attachment(
+    data_dir: &Path,
+    run_id: &str,
+    bytes: &[u8],
+    extension: &str,
+) -> Result<PathBuf, PasteImageError> {
+    let dir = data_dir.join("attachments").join(sanitize_run_id(run_id));
+    fs::create_dir_all(&dir)
+        .map_err(|e| PasteImageError::Save(format!("cannot create {}: {e}", dir.display())))?;
+    set_dir_permissions(&dir)?;
+
+    let stem = sha256_hex(bytes);
+    let path = dir.join(format!("{}.{extension}", &stem[..16]));
+    if !path.exists() {
+        fs::write(&path, bytes)
+            .map_err(|e| PasteImageError::Save(format!("cannot write {}: {e}", path.display())))?;
+        set_file_permissions(&path)?;
+    }
+
+    Ok(absolute_path(&path))
 }
 
 /// Promotes a relative path to an absolute one without resolving symlinks.

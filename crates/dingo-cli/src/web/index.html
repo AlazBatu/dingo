@@ -3065,11 +3065,12 @@
       renderComposerQuotes();
     }
 
-    function addQuote(text, note) {
+    /* `chat` is the session it belongs to, when that may no longer be the open one. */
+    function addQuote(text, note, chat) {
       var value = String(text || '').trim();
       if (!value) return;
       var noteValue = String(note || '').trim();
-      var key = quoteOwnerKey(state.selectedId);
+      var key = quoteOwnerKey(chat === undefined ? state.selectedId : chat);
       var list = (pendingQuotes.get(key) || []).slice();
       list.push({ text: value, note: noteValue, expanded: false });
       pendingQuotes.set(key, list);
@@ -3111,7 +3112,7 @@
         var body = el('div', 'composer-quote-body');
         var preview = el('span', 'composer-quote-preview', quotePreviewText(quote.text));
         var full = el('span', 'composer-quote-full', quote.text);
-        preview.title = quote.text;
+        preview.title = quote.text.slice(0, 2000);
         body.append(preview, full);
         if (quote.note) {
           var noteEl = el('span', 'composer-quote-note', '↳ ' + quote.note);
@@ -7394,6 +7395,8 @@
         list.append(optionButton(el('span', '', 'Attach an image'), '', false, function () { closePopover(false); file.click(); }));
         list.firstChild.id = 'attach-btn';
         var mtgRow = optionButton(el('span', '', 'Attach a meeting note'), '@', false, function () {
+          // The same button would only close its open menu.
+          closePopover(false);
           openAttachMeetingMenu(anchor);
         });
         mtgRow.id = 'attach-meeting-btn';
@@ -15470,6 +15473,7 @@
     function sendMainMessage() {
       if (dictation) { toast('Finish dictation or press Esc to cancel'); return; }
       if (starting) { toast('The session is starting. Send this in a moment.'); return; }
+      if (state.meetingDraft && state.meetingDraft.loading) { toast('The meeting is being attached. Send this in a moment.'); return; }
       var inp = document.getElementById('main-input');
       var destination = state.selectedId;
       if (!destination && inp.value.trim() && inp.value.trim()[0] !== '/' && !state.directBotDraftId && !state.meetingDraft && needsFolder()) {
@@ -23537,14 +23541,23 @@
       return parts.length ? parts[parts.length - 1] : 'Meetings';
     }
 
+    /* The whole meeting as text, or what tells the agent to read all of its parts. Several share the room of one message. */
+    function meetingForAgent(fileName, chat) {
+      var used = (pendingQuotes.get(quoteOwnerKey(chat)) || []).reduce(function (sum, quote) { return sum + new Blob([quote.text]).size; }, 0);
+      return apiGet('/api/meetings/file?name=' + encodeURIComponent(fileName) + '&for=' + encodeURIComponent(chat || 'draft') + '&used=' + used);
+    }
+    function quoteMeeting(doc, chat) {
+      addQuote(doc.content, 'Meeting: ' + (doc.title || doc.name) + (doc.parts ? ' · in ' + doc.parts + ' parts' : ''), chat);
+    }
+    function longMeetingNote(doc) {
+      return doc.parts ? '. It is too long for one message, so the agent reads it in ' + doc.parts + ' parts.' : '';
+    }
+
     function attachMeetingToComposer(fileName) {
-      return apiGet('/api/meetings/file?name=' + encodeURIComponent(fileName)).then(function (doc) {
-        var excerpt = (doc.content || '').trim();
-        if (excerpt.length > 14000) {
-          excerpt = excerpt.slice(0, 14000) + '\n\n[Truncated — full file at ' + doc.path + ']';
-        }
-        addQuote(excerpt, 'Meeting: ' + (doc.title || doc.name));
-        toast('Attached "' + (doc.title || doc.name) + '"');
+      var chat = state.selectedId;
+      return meetingForAgent(fileName, chat).then(function (doc) {
+        quoteMeeting(doc, chat);
+        toast('Attached "' + (doc.title || doc.name) + '"' + longMeetingNote(doc));
         return doc;
       }).catch(function (err) {
         toast(err.message || 'Could not attach meeting note', 'error');
@@ -23695,10 +23708,6 @@
         toast('Create or enable a bot first', 'error');
         return;
       }
-      var excerpt = (doc.content || '').trim();
-      if (excerpt.length > 14000) {
-        excerpt = excerpt.slice(0, 14000) + '\n\n[Truncated — full file at ' + doc.path + ']';
-      }
       var prompts = {
         summary: 'Summarize this meeting with key takeaways and decisions.',
         tasks: 'Extract concrete action items from this meeting as an Owner / Task / Deadline table.',
@@ -23712,17 +23721,24 @@
       state.directBotDraftId = null;
       setSidebarView('sessions');
       beginSession(outputDir);
-      state.meetingDraft = { botId: botId, projectRoot: outputDir, fileName: doc.name };
+      state.meetingDraft = { botId: botId, projectRoot: outputDir, fileName: doc.name, loading: true };
       clearActiveQuotes();
-      addQuote(excerpt, 'Meeting: ' + (doc.title || doc.name));
-      var input = document.getElementById('main-input');
+      var draft = state.meetingDraft, input = document.getElementById('main-input');
       if (input) {
         input.value = instruction;
         input.dispatchEvent(new Event('input', { bubbles: true }));
         input.focus();
       }
-      var b = botForId(botId);
-      toast('New Meetings session with ' + (b ? (b.profile.name || botId) : botId));
+      meetingForAgent(doc.name, null).then(function (whole) {
+        if (state.meetingDraft !== draft) return;
+        draft.loading = false;
+        quoteMeeting(whole, null);
+        var b = botForId(botId);
+        toast('New Meetings session with ' + (b ? (b.profile.name || botId) : botId) + longMeetingNote(whole));
+      }).catch(function (err) {
+        draft.loading = false;
+        toast((err.message || 'Could not attach the meeting') + '. The message has no meeting yet.', 'error');
+      });
     }
 
     function openMeetingFile(name) {
