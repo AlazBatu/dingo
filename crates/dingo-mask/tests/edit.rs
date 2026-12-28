@@ -175,35 +175,26 @@ fn a_value_without_a_name_of_its_own_stays_hidden_too() {
 }
 
 #[test]
-fn a_number_that_is_also_open_is_read_from_its_line_or_refused() {
+fn a_number_that_is_also_open_is_refused() {
     let work = Work::new();
     let s42 = &work.s42;
     let copy = format!("bir\nSicil: {s42}\nara\nSayfa: 42\nson\n");
-    // A hidden one is known by its line wherever that is, and by the start of it.
-    let text = "Sicil: 42\nbir\nSicil: 42 tamam\nara\nSayfa: 42\nson\n";
-    let wanted = format!("Sicil: {s42}\nbir\nSicil: {s42} tamam\nara\nSayfa: 42\nson\n");
-    assert_eq!(work.edit(&copy, text), wanted);
-    // The open one stays when only other lines change, also on both sides, or go.
-    for (text, wanted) in [
-        (
-            "Sicil: 42\nara\nSayfa: 42\nson\n",
-            "Sicil: @\nara\nSayfa: 42\nson\n",
-        ),
-        (
-            "bir\nSicil: 42\nara, yeni\nSayfa: 42\nson, yeni\n",
-            "bir\nSicil: @\nara, yeni\nSayfa: 42\nson, yeni\n",
-        ),
-        ("bir\nara\nSayfa: 42\nson\n", "bir\nara\nSayfa: 42\nson\n"),
+    // The text as it was stays the copy as it was.
+    let unchanged = work.shown(&copy);
+    assert_eq!(unchanged, "bir\nSicil: 42\nara\nSayfa: 42\nson\n");
+    assert_eq!(work.edit(&copy, &unchanged), copy);
+    // The file has 42 hidden and open, so its text alone cannot say which one is meant.
+    for text in [
+        "Sicil: 42\nbir\nSicil: 42 tamam\nara\nSayfa: 42\nson\n",
+        "bir\nSicil: 42\nara, yeni\nSayfa: 42\nson, yeni\n",
+        "bir\nara\nSayfa: 42\nson\n",
+        "bir\nSicil no: 42\nara\nSayfa yok\nson\n",
+        "Sayfa: 42\nbir\nSicil: 42\nara\nson\n",
     ] {
-        assert_eq!(work.edit(&copy, text), wanted.replace('@', s42));
-    }
-    // Where its own line changes or moves, it can be the hidden one.
-    for (text, line) in [
-        ("bir\nSicil: 42\nara\nSayfa: 42 / 50\nson\n", 4),
-        ("Sayfa: 42\nbir\nSicil: 42\nara\nson\n", 1),
-        ("bir\nSicil no: 42\nara\nSayfa yok\nson\n", 2),
-    ] {
-        assert_eq!(work.lines_unclear(&copy, text), [line], "{text}");
+        assert!(
+            matches!(work.try_edit(&copy, text), Err(Error::Unclear(_))),
+            "{text}"
+        );
     }
     assert_eq!(work.lines_unclear(&copy, "42\n\n42 adet\n"), [1, 3]);
 
@@ -251,25 +242,49 @@ fn what_is_left_of_a_line_is_never_taken_for_the_open_number() {
     }
 }
 
+/// The open line can be gone and the hidden one joined to the lines after it.
 #[test]
-fn a_name_with_two_pseudonyms_is_read_from_its_line_or_refused() {
+fn deleting_line_ends_or_several_lines_never_opens_a_hidden_number() {
     let work = Work::new();
-    let (firm, person) = (&work.firm, &work.person);
-    let copy = format!("Firma: {firm}\nYetkili: {person}\n");
-    let text = "Yetkili: Öz\nnot\nFirma: Öz\nFirma: Öz, yeni\n";
-    let wanted = format!("Yetkili: {person}\nnot\nFirma: {firm}\nFirma: {firm}, yeni\n");
-    assert_eq!(work.edit(&copy, text), wanted);
-    assert_eq!(work.lines_unclear(&copy, "Firma: Öz\nÖz aradı\n"), [2]);
+    let s42 = &work.s42;
+    let copy = format!("Not 42.Son\nNot x {s42}\n.Son\n");
+    assert_eq!(work.shown(&copy), "Not 42.Son\nNot x 42\n.Son\n");
+    assert_eq!(work.lines_unclear(&copy, "Not 42.Son\n"), [1]);
+    // More than one line between them goes too.
+    let copy = format!("Not 42.Son\nNot x {s42}\nara\nbitti\n.Son\n");
+    assert_eq!(work.lines_unclear(&copy, "Not 42.Son\n"), [1]);
+    // Only the line end between the hidden line and the next one is deleted.
+    let copy = format!("Not 42.Son\nNot x {s42}\n.Son\n");
+    assert_eq!(work.lines_unclear(&copy, "Not x 42.Son\n"), [1]);
+    // A hidden value with one pseudonym stays hidden on its own.
+    let copy = format!("Not x {s42}\n.Son\n");
+    assert_eq!(work.shown(&copy), "Not x 42\n.Son\n");
+    assert_eq!(work.edit(&copy, "Not 42.Son\n"), format!("Not {s42}.Son\n"));
 }
 
 #[test]
-fn equal_lines_are_told_apart_by_those_around_them() {
+fn a_name_with_two_pseudonyms_is_refused() {
+    let work = Work::new();
+    let (firm, person) = (&work.firm, &work.person);
+    let copy = format!("Firma: {firm}\nYetkili: {person}\n");
+    for text in [
+        "Yetkili: Öz\nnot\nFirma: Öz\nFirma: Öz, yeni\n",
+        "Firma: Öz\nÖz aradı\n",
+    ] {
+        assert!(
+            matches!(work.try_edit(&copy, text), Err(Error::Unclear(_))),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn equal_lines_with_a_number_hidden_and_open_are_refused() {
     let work = Work::new();
     let s42 = &work.s42;
     let copy = format!("Sicil\n{s42}\nSayfa\n42\nson\n");
     let text = "Not\nSicil\n42\nSayfa\n42\nson\n";
-    let wanted = format!("Not\nSicil\n{s42}\nSayfa\n42\nson\n");
-    assert_eq!(work.edit(&copy, text), wanted);
+    assert_eq!(work.lines_unclear(&copy, text), [3, 5]);
     // Each of the two can be what is left of the first line.
     let copy = format!("Sicil: {s42}\n\n42\nson\n");
     let text = "Sicil: yok\n42\n\n42\nson\n";
@@ -285,7 +300,7 @@ fn a_name_that_is_also_open_keeps_its_one_pseudonym() {
     let lg = &work.lg;
     let copy = format!("LG geldi\n{lg} aranacak\n");
     let text = "LG geldi\nLG yarın aranacak\nson\n";
-    let wanted = format!("LG geldi\n{lg} yarın aranacak\nson\n");
+    let wanted = format!("{lg} geldi\n{lg} yarın aranacak\nson\n");
     assert_eq!(work.edit(&copy, text), wanted);
 }
 
@@ -446,8 +461,15 @@ fn no_deletion_shows_a_hidden_number() {
             }
             Err(other) => panic!("{other}"),
         };
-        let wanted = lines.iter().flatten();
-        for (word, now) in wanted.zip(done.split([' ', '\n'])) {
+        let wanted: Vec<_> = lines.iter().flatten().copied().collect();
+        let got: Vec<_> = done.split([' ', '\n']).collect();
+        assert_eq!(got.len(), wanted.len(), "{copy}\n\n{text}\n\n{done}");
+        assert_eq!(
+            chat::unmask(&done, &vault).text,
+            text,
+            "{copy}\n\n{text}\n\n{done}"
+        );
+        for (word, now) in wanted.iter().zip(got) {
             assert!(*word != "@" || now != "42", "{copy}\n\n{text}\n\n{done}");
             open_kept += usize::from(*word == "#" && now == "42");
         }

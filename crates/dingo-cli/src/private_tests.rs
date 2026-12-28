@@ -325,7 +325,7 @@ fn an_edit_with_an_unclear_value_writes_nothing() {
     let text = "Sicil: 42\nSayfa: 42\nToplam 42\n";
     let refused = desk.save("plan.md", text, &got["version"]).unwrap_err();
     assert!(
-        refused.starts_with("The file was not changed. Line 3 has a word or number"),
+        refused.starts_with("The file was not changed. Lines 1, 2, 3 have a word or number"),
         "{refused}"
     );
     assert!(
@@ -334,16 +334,27 @@ fn an_edit_with_an_unclear_value_writes_nothing() {
     );
     assert_eq!(fs::read_to_string(&file).unwrap(), before);
     // The file is as the page knows it, so the user can go on with their text.
-    let text = "Sicil: 42\nSayfa: 42\nToplam yok\n";
+    let text = "Sicil: yok\nSayfa: 7\nToplam yok\n";
     desk.save("plan.md", text, &got["version"]).unwrap();
-    let masked = format!("Sicil: {sicil}\nSayfa: 42\nToplam yok\n");
-    assert_eq!(fs::read_to_string(&file).unwrap(), masked);
+    assert_eq!(fs::read_to_string(&file).unwrap(), text);
 
     // The open number goes, and what is left looks like the start of the line.
     for (before, text) in [
         (format!("| Not | 42 | {sicil} |\n"), "| Not | 42 |\n"),
         (format!("Not 42\nNot x {sicil}\n"), "Not 42\nNot 42\n"),
         (format!("Not 42\nNot x {sicil}\n"), "Not 42\n"),
+        // The open line goes, and the other two are joined across their line end.
+        (format!("Not 42.Son\nNot x {sicil}\n.Son\n"), "Not 42.Son\n"),
+        // More than one line between the hidden number and the rest goes too.
+        (
+            format!("Not 42.Son\nNot x {sicil}\nara\nbitti\n.Son\n"),
+            "Not 42.Son\n",
+        ),
+        // Only the line end after the hidden number is deleted.
+        (
+            format!("Not 42.Son\nNot x {sicil}\n.Son\n"),
+            "Not x 42.Son\n",
+        ),
     ] {
         fs::write(&file, &before).unwrap();
         let version = desk.get(&file_path("plan.md"))["version"].clone();

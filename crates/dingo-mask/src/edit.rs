@@ -5,9 +5,9 @@
 //! the user, who sees `LG`, does not know that. So the file as it was says what each value is.
 //!
 //! A text that stands for one pseudonym in the file keeps it wherever it is now. One that is hidden
-//! at one place and open at another, or has two pseudonyms, is read from its line. It only stays
-//! open in a line that nobody has touched: what is left of a line can look like an open one. When
-//! no line tells it, the edit is [`Fate::Unclear`], and nothing of it may be written.
+//! at one place and open at another, or has two pseudonyms, cannot be told apart by its text alone.
+//! A name with one pseudonym still keeps it; anything else is [`Fate::Unclear`], and nothing of it
+//! may be written.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -34,15 +34,6 @@ pub enum Fate {
 pub struct Place {
     pub range: Range<usize>,
     pub fate: Fate,
-}
-
-/// A text of the file that is hidden somewhere in it.
-#[derive(Default)]
-struct Known<'a> {
-    /// What the copy has for it.
-    forms: BTreeSet<&'a str>,
-    /// Where it starts in what the user saw, with what the copy has there.
-    at: BTreeSet<(usize, &'a str)>,
 }
 
 /// The file before the edit.
@@ -116,7 +107,7 @@ impl<'a> Before<'a> {
     /// Everything in `text` that is a hidden value of this file, or a short one of the vault that
     /// this file does not have. In order and without overlap.
     pub fn places(&self, text: &str, vault: &Vault) -> Vec<Place> {
-        let mut hidden: HashMap<&str, Known<'_>> = HashMap::new();
+        let mut hidden: HashMap<&str, BTreeSet<&str>> = HashMap::new();
         for at in 0..self.pieces.len() {
             // Also where the value touches a word, which the search does not take for one.
             for range in [self.pieces[at].0.clone(), self.word(at)] {
@@ -143,7 +134,6 @@ impl<'a> Before<'a> {
         found.extend(Keys::new(keys.chain(short.keys().map(String::as_str))).find(text));
         found.sort_by_key(|range| (range.start, Reverse(range.end)));
 
-        let lines = Pair::of(&self.shown, text);
         let mut places: Vec<Place> = Vec::new();
         let mut end = 0;
         for range in found {
@@ -151,11 +141,10 @@ impl<'a> Before<'a> {
                 continue;
             }
             let value = &text[range.clone()];
-            let fate = if let Some(known) = hidden.get(value) {
-                let form = match known.forms.len() {
-                    1 => known.forms.first().copied(),
-                    _ => (self.read_line(&lines, range.clone(), known))
-                        .or_else(|| only_name(value, &known.forms)),
+            let fate = if let Some(forms) = hidden.get(value) {
+                let form = match forms.len() {
+                    1 => forms.first().copied(),
+                    _ => only_name(value, forms),
                 };
                 form.map_or(Fate::Unclear, |form| Fate::Copy(form.to_owned()))
             } else if let Some(names) = short.get(value) {
@@ -185,77 +174,10 @@ impl<'a> Before<'a> {
     }
 
     /// Notes what the copy has for a part of `shown`.
-    fn keep<'s>(&'s self, hidden: &mut HashMap<&'s str, Known<'a>>, range: Range<usize>) {
+    fn keep<'s>(&'s self, hidden: &mut HashMap<&'s str, BTreeSet<&'a str>>, range: Range<usize>) {
         if let Some(form) = self.form(range.clone()) {
-            let known = hidden.entry(&self.shown[range.clone()]).or_default();
-            known.forms.insert(form);
-            known.at.insert((range.start, form));
+            hidden.entry(&self.shown[range]).or_default().insert(form);
         }
-    }
-
-    /// What the copy has for the value at `range` of the new text, as far as its line tells it.
-    ///
-    /// Only a line that stands where it was says that the value was open. One that was moved, copied
-    /// or changed can be what is left of another line, so it only says which pseudonym it is.
-    fn read_line(
-        &self,
-        lines: &Pair<'_>,
-        range: Range<usize>,
-        known: &Known<'a>,
-    ) -> Option<&'a str> {
-        let Pair { old, new, .. } = lines;
-        let value = &new.text[range.clone()];
-        let line = new.at(range.start);
-        let column = range.start - new.starts[line];
-        // All values in the lines that are gone and for which the copy has something else.
-        let lost = |form: &'a str| {
-            let others = known.at.iter().filter(move |(_, other)| *other != form);
-            others.filter_map(|(at, _)| {
-                let line = old.at(*at);
-                let text = old.lines[line];
-                let is_lost = new.count(text) < old.count(text);
-                is_lost.then(|| (&text[..at - old.starts[line]], old.after(at + value.len())))
-            })
-        };
-        let before = &new.text[new.starts[line]..range.start];
-        let after = new.after(range.end);
-        let is_rest = |(old_before, old_after): (&str, &str)| {
-            is_left_of(before, old_before) && is_left_of(after, old_after)
-        };
-        let form_in = |line: usize| {
-            let at = old.starts[line] + column;
-            let mut here = known.at.range((at, "")..).take_while(|(it, _)| *it == at);
-            here.next().map(|(_, form)| *form)
-        };
-
-        match lines.place(line) {
-            Some(Stays::Untouched(line)) => {
-                return form_in(line).filter(|form| !lost(form).any(is_rest));
-            }
-            Some(Stays::Between(line)) => {
-                let form = form_in(line).filter(|form| lost(form).next().is_none());
-                if form.is_some() {
-                    return form;
-                }
-            }
-            None => {}
-        }
-
-        let forms: BTreeSet<_> = match old.same.get(new.lines[line]) {
-            Some(same) => same.iter().map(|line| form_in(*line)).collect(),
-            None if !before.contains(char::is_alphanumeric) => return None,
-            None => {
-                // Changed after the value. A line with several of them can have lost one.
-                let start = &new.text[new.starts[line]..range.end];
-                let like = known.at.iter().filter(|(at, _)| {
-                    let line = old.at(*at);
-                    old.lines[line].starts_with(start)
-                });
-                like.map(|(_, form)| Some(*form)).collect()
-            }
-        };
-        let form = forms.first().copied().flatten()?;
-        (forms.len() == 1 && form != value && !lost(form).any(is_rest)).then_some(form)
     }
 }
 
@@ -264,12 +186,6 @@ fn only_name<'a>(value: &str, forms: &BTreeSet<&'a str>) -> Option<&'a str> {
     let mut hidden = forms.iter().filter(|form| **form != value);
     let one = hidden.next().filter(|_| hidden.next().is_none());
     one.copied().filter(|_| value.contains(char::is_alphabetic))
-}
-
-/// Whether nothing but deleting makes `rest` out of `text`.
-fn is_left_of(rest: &str, text: &str) -> bool {
-    let mut signs = text.chars();
-    rest.chars().all(|sign| signs.any(|other| other == sign))
 }
 
 /// The places of the edit and what the search for names has found, in order and without overlap.
@@ -381,125 +297,6 @@ impl<'k> Keys<'k> {
             }
         }
         found
-    }
-}
-
-struct Lines<'t> {
-    text: &'t str,
-    lines: Vec<&'t str>,
-    starts: Vec<usize>,
-    /// Where each line stands.
-    same: HashMap<&'t str, Vec<usize>>,
-}
-
-impl<'t> Lines<'t> {
-    fn of(text: &'t str) -> Self {
-        let lines: Vec<_> = text.split('\n').collect();
-        let mut starts = Vec::with_capacity(lines.len());
-        let mut same: HashMap<_, Vec<_>> = HashMap::new();
-        let mut start = 0;
-        for (at, line) in lines.iter().enumerate() {
-            starts.push(start);
-            start += line.len() + 1;
-            same.entry(*line).or_default().push(at);
-        }
-        Self {
-            text,
-            lines,
-            starts,
-            same,
-        }
-    }
-
-    fn count(&self, line: &str) -> usize {
-        self.same.get(line).map_or(0, Vec::len)
-    }
-
-    /// The place of a line that is there once.
-    fn only(&self, line: &str) -> Option<usize> {
-        let [one] = self.same.get(line)?[..] else {
-            return None;
-        };
-        Some(one)
-    }
-
-    /// The line with this place.
-    fn at(&self, place: usize) -> usize {
-        self.starts.partition_point(|start| *start <= place) - 1
-    }
-
-    /// The rest of the line with this place.
-    fn after(&self, place: usize) -> &'t str {
-        let rest = &self.text[place..];
-        rest.split('\n').next().unwrap_or(rest)
-    }
-}
-
-/// How surely a line stands where it was, with its number in the old text.
-#[derive(Clone, Copy)]
-enum Stays {
-    /// Everything before it or everything after it is as it was.
-    Untouched(usize),
-    /// Something changed on both sides, but no line went past it.
-    Between(usize),
-}
-
-/// The lines before and after the edit.
-struct Pair<'t> {
-    old: Lines<'t>,
-    new: Lines<'t>,
-    /// Lines at the start and at the end that are the same, and that are the same ones however the
-    /// edit was made.
-    first: usize,
-    last: usize,
-    /// For each new line the old one that it is, when both are there once and in the same order as
-    /// all others.
-    between: Vec<Option<usize>>,
-}
-
-impl<'t> Pair<'t> {
-    fn of(old: &'t str, new: &'t str) -> Self {
-        let (old, new) = (Lines::of(old), Lines::of(new));
-        let pairs = || old.lines.iter().zip(&new.lines);
-        let first = pairs().take_while(|(old, new)| old == new).count();
-        let ends = old.lines.iter().rev().zip(new.lines.iter().rev());
-        let last = ends.take_while(|(old, new)| old == new).count();
-        // In `a a` out of `a a a` nobody knows which one is gone.
-        let least = old.lines.len().min(new.lines.len());
-        let (first, last) = (first.min(least - last), last.min(least - first));
-
-        let once = |line: &&str| old.only(line).filter(|_| new.count(line) == 1);
-        let mut between: Vec<_> = new.lines.iter().map(once).collect();
-        let mut next = vec![usize::MAX; between.len() + 1];
-        for at in (0..between.len()).rev() {
-            next[at] = next[at + 1].min(between[at].unwrap_or(usize::MAX));
-        }
-        let mut most = None;
-        for (at, place) in between.iter_mut().enumerate() {
-            let Some(old) = *place else { continue };
-            if most.is_some_and(|most| most > old) || next[at + 1] < old {
-                *place = None;
-            }
-            most = most.max(Some(old));
-        }
-        Self {
-            old,
-            new,
-            first,
-            last,
-            between,
-        }
-    }
-
-    fn place(&self, line: usize) -> Option<Stays> {
-        let from_end = self.new.lines.len() - line;
-        if line < self.first {
-            Some(Stays::Untouched(line))
-        } else if from_end <= self.last {
-            Some(Stays::Untouched(self.old.lines.len() - from_end))
-        } else {
-            self.between[line].map(Stays::Between)
-        }
     }
 }
 
