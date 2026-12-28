@@ -22,6 +22,9 @@ use crate::store::{RunRecord, SqliteStore, StoreError};
 /// How every refusal of this door begins, so that a screen can keep the text.
 pub const NOT_SENT: &str = "Your text was not sent, and Dingo did not store it.";
 
+/// What the user is told when the last chat in a private session is deleted.
+pub const STAYS: &str = "The masked copy is deleted. The results in your folder, the encrypted list of names and your answers about the folder stay.";
+
 /// Text as the user typed it. It can have real names in it.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -234,4 +237,25 @@ fn runs_in_copy(
 fn is_at_work(run: &RunRecord) -> bool {
     use crate::engine::RunStatus::{Queued, Reviewing, Running, Verifying};
     matches!(run.status, Queued | Running | Verifying | Reviewing)
+}
+
+/// Deletes the masked copy with the last run that works in it, before the run itself goes. Tells
+/// the user what stays, or nothing when no copy was deleted. After an error the run must stay too,
+/// and this can be called again.
+pub fn delete_copy_of(
+    store: &SqliteStore,
+    data_dir: &Path,
+    run: &RunRecord,
+) -> Result<Option<&'static str>, String> {
+    let all = PrivateWorkspaces::new(data_dir);
+    let failed = |err: Error| format!("The session was not deleted. {err}");
+    let Some(session) = all.session_at(&run.project_root).map_err(failed)? else {
+        return Ok(None);
+    };
+    let in_copy = runs_in_copy(store, &all, &session)?;
+    if in_copy.iter().any(|other| other.id != run.id) {
+        return Ok(None);
+    }
+    all.delete(&session).map_err(failed)?;
+    Ok(Some(STAYS))
 }
