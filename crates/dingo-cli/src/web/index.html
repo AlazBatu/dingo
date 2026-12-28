@@ -1439,6 +1439,12 @@
     .toast { display: flex; gap: 9px; max-width: 400px; overflow-wrap: anywhere; padding: 11px 16px 11px 14px; border-radius: var(--r3); background: var(--raised); box-shadow: var(--shadow-pop); color: var(--text); font-size: var(--t2); line-height: 1.5; transition: opacity .2s ease-out, translate .25s var(--ease); }
     @media (prefers-reduced-motion: no-preference) { @starting-style { .toast { opacity: 0; translate: 0 8px; } .modal-backdrop.open > .modal { opacity: 0; scale: .98; translate: 0 6px; } } .modal { transition: opacity .2s ease-out, scale .28s var(--ease), translate .28s var(--ease); } }
     .toast.error { color: var(--text); }
+    /* In the empty middle of the status strip, and above settings and windows. */
+    .running-sign { position: fixed; left: 50%; bottom: 5px; z-index: 190; translate: -50% 0; display: flex; align-items: center; gap: 6px; max-width: 420px; padding: 4px 4px 4px 12px; border-radius: var(--r3); background: var(--raised); box-shadow: var(--shadow-pop); font-size: var(--t2); }
+    .running-sign > .glyph { flex: none; color: var(--red); }
+    .running-sign .quiet-btn { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .running-sign span { flex: none; color: var(--muted); font-variant-numeric: tabular-nums; }
+    .running-sign .btn-secondary { flex: none; height: var(--ctl-sm); }
     .toast .quiet-btn { flex: none; margin: -4px -8px -4px 4px; pointer-events: auto; }
     .toast.success::before { content: ""; flex: none; width: 16px; height: 16px; margin-top: 2px; background: var(--green); -webkit-mask: var(--i-check) center / contain no-repeat; mask: var(--i-check) center / contain no-repeat; }
 
@@ -2424,6 +2430,13 @@
   </div>
 
   <!-- Toasts -->
+  <!-- The microphone is open, and its message box is out of sight -->
+  <div id="dictation-sign" class="running-sign" role="group" aria-label="Dictation" hidden>
+    <i data-icon="mic"></i>
+    <button id="dictation-open" class="quiet-btn" type="button" title="Show where the words go"></button>
+    <span id="dictation-time"></span>
+    <button id="dictation-stop" class="btn-secondary" type="button">Stop</button>
+  </div>
   <div id="toast-host" class="toast-host" aria-live="polite"></div>
 
   <script>
@@ -7729,21 +7742,30 @@
       }
     }
 
+    /* Whose text the message box holds: a session, a bot without one yet, or `null` for a new session. */
+    var draftKey = null;
+    function openDraft(runId, begun) {
+      var key = runId || (state.directBotDraftId ? 'bot:' + state.directBotDraftId : null);
+      if (key === draftKey) return;
+      var editor = document.getElementById('main-input');
+      drafts.set(begun ? key : draftKey, editor.value);
+      if (!begun) editor.value = drafts.get(key) || '';
+      draftKey = key;
+      growInput(editor);
+      drawDictation();
+    }
+
     function selectRun(runId) {
-      if (dictation && runId !== state.selectedId) cancelDictation();
       if (runId) { state.draftProject = null; state.meetingDraft = null; }
       var changed = state.selectedId !== runId;
       var begun = !!starting && !!runId && starting.runId === runId;
       starting = null;
+      openDraft(runId, begun);
       if (changed) {
         if (begun) startedRun = runId;
         if (state.selectedId && state.events.length) {
           cacheRunEvents(state.selectedId, state.events, state.lastSeq, state.eventsTruncated);
         }
-        var editor = document.getElementById('main-input');
-        drafts.set(begun ? runId : state.selectedId, editor.value);
-        if (!begun) editor.value = drafts.get(runId) || '';
-        growInput(editor);
         closeSlashPopup();
         while (popovers.length) closePopover(false);
         state.draftRoute = null;
@@ -9430,12 +9452,12 @@
     }
 
     function setSidebarView(view) {
-      if (dictation && view !== state.sidebarView) cancelDictation();
       var rooms = view === 'rooms' && state.uiMode !== 'simple';
       state.sidebarView = rooms ? 'rooms' : view === 'bots' ? 'bots' : 'projects';
       document.body.classList.toggle('rooms-open', rooms);
       roomEl('side').hidden = !rooms;
       document.getElementById('sb-mode-rooms').setAttribute('aria-pressed',String(rooms));
+      drawDictation();
       if (rooms) { setActiveTab('chat'); refreshRooms(); }
       var isBots = state.sidebarView === 'bots';
       var pBtn = document.getElementById('sb-mode-projects');
@@ -9495,7 +9517,6 @@
     }
 
     function selectBot(botId) {
-      if (dictation && state.selectedBotId !== botId) cancelDictation();
       var bot = botForId(botId);
       if (!bot) return;
       state.selectedBotId = bot.bot_id;
@@ -9787,6 +9808,7 @@
               toast('Bot deleted', 'success');
               if (state.selectedBotId === existing.bot_id) state.selectedBotId = 'alpha';
               if (state.directBotDraftId === existing.bot_id) state.directBotDraftId = null;
+              openDraft(state.selectedId);
               closeModal();
               loadBots();
             }).catch(function (e) { toast(e.message, 'error'); });
@@ -15471,7 +15493,7 @@
     }
 
     function sendMainMessage() {
-      if (dictation) { toast('Finish dictation or press Esc to cancel'); return; }
+      if (dictation && boxIsHere(dictation)) { toast('Finish dictation or press Esc to cancel'); return; }
       if (starting) { toast('The session is starting. Send this in a moment.'); return; }
       if (state.meetingDraft && state.meetingDraft.loading) { toast('The meeting is being attached. Send this in a moment.'); return; }
       var inp = document.getElementById('main-input');
@@ -18595,19 +18617,18 @@
     function roomAvatar(id) { return buildDingoAvatar(botForId(id), 24, { fixedState: true, mood: 'idle' }); }
     function roomDraftKey() { return roomId + (roomNotes ? '-notes' : '-chat'); }
     function switchRoom(id, notes) {
-      if (dictation) cancelDictation();
       roomDrafts.set(roomDraftKey(), roomEl('text').value);
       closeMentions();
       if (state.page !== 'session') setActiveTab('chat');
       roomId = id; roomNotes = !!notes; roomCreating = false; currentRoom = null;
       roomReply = null; roomEl('reply').hidden = true;
       roomEl('text').value = roomDrafts.get(roomDraftKey()) || '';
+      drawDictation();
       roomEl('text').style.height = '';
       roomEl('create').hidden = roomEl('thread').hidden = true;
       refreshRooms(true);
     }
     function newRoom() {
-      if (dictation) cancelDictation();
       if (state.page !== 'session') setActiveTab('chat');
       roomSeq++; roomFetching = false; roomCreating = true;
       roomEl('create').hidden = false; roomEl('thread').hidden = true;
@@ -18881,12 +18902,12 @@
     var PAGE_TITLES = { waiting: 'Needs you', meetings: 'Meetings', skills: 'Skills', memory: 'Memory', costs: 'Costs', routines: 'Routines' };
     var PAGE_TABS = Object.keys(PAGE_TITLES);
     function setActiveTab(tab) {
-      if (dictation && tab !== 'chat') cancelDictation();
       var page = PAGE_TITLES[tab] ? tab : 'session';
       var changedPage = state.page !== page;
       state.activeTab = tab;
       state.page = page;
       document.body.dataset.page = page;
+      setTimeout(drawDictation);
       if (tab !== 'diff') state.revealFile = null;
       SESSION_TABS.forEach(function (t) {
         var btn = document.getElementById('tab-' + t);
@@ -21980,7 +22001,7 @@
       if (e.key === 'Escape' && !e.defaultPrevented) {
         /* Esc stops the turn only from an empty message box: elsewhere it means
            "close this", and it must never throw away a draft. */
-        if (dictation) return;
+        if (dictation && boxIsSeen(dictation)) return;
         if (changes[state.selectedId]) {
           e.preventDefault();
           endChange();
@@ -22468,24 +22489,33 @@
     applyPalette();
     drawPalettes();
     displayTheme();
-    // This recorder only edits the current draft (main chat or active room). No queue or send action.
+    /* This recorder only edits a draft, and sends nothing. It writes into the box where it was started, also when
+       somebody looks at another chat or page meanwhile. */
     var dictation = null;
-    var mic = document.getElementById('dictate-btn');
-    var micStatus = document.getElementById('dictate-status');
-    var roomMic = document.getElementById('room-dictate-btn');
-    var roomMicStatus = document.getElementById('room-dictate-status');
-
-    function mainDictationOwner() {
-      return JSON.stringify(['main', state.selectedId, state.directBotDraftId, getProjectRoot()]);
-    }
-    function roomDictationOwner() {
-      return JSON.stringify(['room', state.sidebarView, roomId, roomNotes]);
-    }
     var mainDictationTarget = {
-      btn: mic,
-      statusEl: micStatus,
+      btn: document.getElementById('dictate-btn'),
+      statusEl: document.getElementById('dictate-status'),
       inputEl: function () { return document.getElementById('main-input'); },
-      ownerFn: mainDictationOwner,
+      key: function () { return draftKey; },
+      drafts: drafts,
+      owner: function () {
+        var key = draftKey, project = getProjectRoot(), bot = String(key).indexOf('bot:') === 0 ? key.slice(4) : null;
+        return {
+          key: key,
+          exists: function () { return bot ? !!botForId(bot) : !key || !!getRun(key) && !deletingRuns[key]; },
+          name: function () {
+            var who = bot ? botForId(bot) : getRun(key);
+            return !who ? 'New session' : bot ? who.profile.name : runName(who);
+          },
+          open: function () {
+            if (state.sidebarView === 'rooms') setSidebarView('projects');
+            if (bot) selectBot(bot);
+            else if (key) selectRun(key);
+            else if (draftKey !== null) { state.directBotDraftId = null; beginSession(project); }
+            setActiveTab('chat');
+          }
+        };
+      },
       defaultLabel: 'Dictate message'
     };
     function foldVoiceWord(word) {
@@ -22501,7 +22531,7 @@
         .replace(/ph/g, 'f');
     }
     function resolveRoomDictationMentions(text, room) {
-      if (!text || !room || !room.members || roomNotes) return text;
+      if (!text || !room || !room.members) return text;
       var aliasToId = {};
       var firstWordCount = {};
       var multiWord = [];
@@ -22557,13 +22587,33 @@
       return out;
     }
     var roomDictationTarget = {
-      btn: roomMic,
-      statusEl: roomMicStatus,
+      btn: document.getElementById('room-dictate-btn'),
+      statusEl: document.getElementById('room-dictate-status'),
       inputEl: function () { return roomEl('text'); },
-      ownerFn: roomDictationOwner,
-      transformFn: function (text) { return resolveRoomDictationMentions(text, currentRoom); },
+      key: roomDraftKey,
+      drafts: roomDrafts,
+      owner: function () {
+        var id = roomId, notes = roomNotes, room = currentRoom;
+        return {
+          key: roomDraftKey(),
+          exists: function () { return true; },
+          name: function () { return room ? room.name : 'Room'; },
+          open: function () {
+            setSidebarView('rooms');
+            if (roomDraftKey() !== this.key) switchRoom(id, notes);
+          },
+          transform: function (text) { return notes ? text : resolveRoomDictationMentions(text, room); }
+        };
+      },
       defaultLabel: 'Dictate room message'
     };
+
+    /* Whether the box holds the draft that is dictated, and whether somebody sees it. */
+    function boxIsHere(job) { return job.owner.key === job.target.key(); }
+    function boxIsSeen(job) {
+      return boxIsHere(job) && !settingsState.open && !!job.target.inputEl().offsetParent;
+    }
+
     /* The button is there when this install can turn speech into text. Until a language is
        downloaded it leads to the place where one is. */
     var dictationReady = false;
@@ -22573,32 +22623,66 @@
         var info = await apiGet('/api/dictation');
         dictationReady = !!info.ready;
         canQuiet = !!info.can_quiet;
-        [mainDictationTarget, roomDictationTarget].forEach(function (target) {
-          if (!target.btn) return;
-          target.btn.hidden = !info.available;
-          if (!dictation) micState(target, false, dictationReady ? target.defaultLabel : 'Set up dictation');
-        });
+        [mainDictationTarget, roomDictationTarget].forEach(function (target) { target.btn.hidden = !info.available; });
+        drawDictation();
       } catch (_) { /* The buttons stay as they are. */ }
     }
     async function pressDictation(target) {
       // A language may have arrived since the last look.
       if (!dictation && !dictationReady) await refreshDictation();
-      if (dictation || dictationReady) toggleDictation(target);
+      if (dictation && !(dictation.target === target && boxIsHere(dictation))) {
+        toast('Dictation still goes into “' + dictation.owner.name() + '”. Stop it before you start here.', '', dictation.rendering ? null : ['Stop', function () { stopDictation(dictation); }]);
+      } else if (dictation || dictationReady) toggleDictation(target);
       else openSettingsPage('voice');
     }
     refreshDictation();
 
-    function micState(target, recording, label, status) {
-      if (!target || !target.btn) return;
-      target.btn.replaceChildren(icon(recording ? 'stop' : 'mic'));
-      target.btn.setAttribute('aria-label', label);
-      target.btn.title = label;
-      target.btn.setAttribute('aria-pressed', String(recording));
-      if (target.statusEl) {
-        target.statusEl.hidden = !status;
-        target.statusEl.textContent = status || '';
-      }
+    /* What the button at the box and the sign say about the recording. */
+    function micState(job, recording, label, status) {
+      job.face = { recording: recording, label: label, status: status || '', off: !!job.stopping };
+      drawDictation();
     }
+    function drawDictation() {
+      if (!mainDictationTarget || !roomDictationTarget) return;
+      var job = dictation;
+      [mainDictationTarget, roomDictationTarget].forEach(function (target) {
+        var here = job && job.target === target && boxIsHere(job);
+        var face = here ? job.face : { label: dictationReady ? target.defaultLabel : 'Set up dictation', status: '' };
+        var sig = JSON.stringify(face);
+        if (target.sig === sig) return;
+        target.sig = sig;
+        target.btn.replaceChildren(icon(face.recording ? 'stop' : 'mic'));
+        target.btn.setAttribute('aria-label', face.label);
+        target.btn.title = face.label;
+        target.btn.setAttribute('aria-pressed', String(!!face.recording));
+        target.btn.disabled = !!face.off;
+        target.statusEl.hidden = !face.status;
+        target.statusEl.textContent = face.status;
+      });
+      var seen = !!job && boxIsSeen(job);
+      if (job && job.live.words && !seen) {
+        job.live.words.remove();
+        job.live.words = null;
+      }
+      if (seen && job.live.text && !job.live.words) {
+        job.live.words = liveWords(job.target.inputEl());
+        job.live.words.show(job.live.text);
+      }
+      var sign = document.getElementById('dictation-sign');
+      sign.hidden = !job || seen;
+      if (sign.hidden) return;
+      var where = 'Dictating into “' + job.owner.name() + '”', open = document.getElementById('dictation-open');
+      if (open.textContent !== where) open.textContent = where;
+      document.getElementById('dictation-time').textContent = job.face.status;
+      document.getElementById('dictation-stop').hidden = !!job.stopping;
+    }
+    document.getElementById('dictation-open').onclick = function () {
+      if (!dictation) return;
+      closeSettingsMenu(false);
+      dictation.owner.open();
+      drawDictation();
+    };
+    document.getElementById('dictation-stop').onclick = function () { if (dictation) stopDictation(dictation); };
 
     /* Music from this computer would get into the recording. */
     var QUIET_KEY = 'dingo.dictation.quiet', canQuiet = false;
@@ -22612,6 +22696,13 @@
         return apiPost('/api/dictation/quiet', { on: on }).catch(function () { /* The recording works without it. */ });
       });
       return quietTurn;
+    }
+    /* The server turns the sound on again by itself when nobody asks for silence any more. */
+    var QUIET_AGAIN_MS = 20000;
+    function keepQuiet(job) {
+      if (!job.quiet || Date.now() - job.quiet < QUIET_AGAIN_MS) return;
+      job.quiet = Date.now();
+      setQuiet(true);
     }
     function soundBack(job) {
       if (!job.quiet) return;
@@ -22720,8 +22811,8 @@
         if (dictation !== job || !data.text) return;
         live.text = spokenText(job, data.text);
         noteTime(job, 'First live words');
-        if (!live.words) live.words = liveWords(job.target.inputEl());
-        live.words.show(live.text);
+        drawDictation();
+        if (live.words) live.words.show(live.text);
       }).catch(function () {
         live.busy = null;
         live.over = true;
@@ -22740,22 +22831,62 @@
     }
 
     function spokenText(job, text) {
-      return job.target.transformFn ? job.target.transformFn(text.trim()) : text.trim();
+      return job.owner.transform ? job.owner.transform(text.trim()) : text.trim();
     }
 
-    /* Puts the spoken text behind what the box holds by now. */
+    function withSpoken(typed, text) {
+      return typed + (typed && !/\s$/.test(typed) ? ' ' : '') + text;
+    }
+    /* Puts the spoken text behind what its box holds by now, whichever chat is open. */
     function writeSpoken(job, text) {
-      var input = job.target.inputEl();
-      if (!input || job.owner !== job.target.ownerFn()) return false;
+      var owner = job.owner, target = job.target, input = target.inputEl();
       if (job.live.words) job.live.words.remove();
       job.live.words = null;
-      var next = input.value + (input.value && !/\s$/.test(input.value) ? ' ' : '') + text;
-      if (input.maxLength > 0 && next.length > input.maxLength) next = next.slice(0, input.maxLength);
-      input.value = next;
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-      input.focus();
-      input.setSelectionRange(input.value.length, input.value.length);
-      return true;
+      job.live.text = '';
+      if (!owner.exists()) { offerSpoken(text); return; }
+      if (!boxIsHere(job)) {
+        target.drafts.set(owner.key, withSpoken(target.drafts.get(owner.key) || '', text));
+      } else {
+        input.value = withSpoken(input.value, text);
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+      if (!boxIsSeen(job)) {
+        toast('Your dictation is in “' + owner.name() + '”.', 'success', ['Show', function () { closeSettingsMenu(false); owner.open(); }]);
+      } else {
+        input.focus();
+        input.setSelectionRange(input.value.length, input.value.length);
+      }
+      if (input.maxLength > 0 && withSpoken('', boxIsHere(job) ? input.value : target.drafts.get(owner.key)).length > input.maxLength) {
+        toast('This is longer than the ' + input.maxLength + ' characters of a room message. Shorten it before you send it.', 'error');
+      }
+    }
+    /* The chat is gone, so the words wait here until somebody decides. */
+    function offerSpoken(text) {
+      if (document.getElementById('modal-backdrop').classList.contains('open')) {
+        setTimeout(function () { offerSpoken(text); }, 500);
+        return;
+      }
+      openModal('Your dictation', function (box) {
+        box.appendChild(el('p', 'settings-section-sub', 'The chat you dictated into was deleted. These are your words.'));
+        var field = el('div', 'field'), words = el('textarea'), row = el('div', 'cw-row');
+        words.readOnly = true;
+        words.rows = 6;
+        words.value = text;
+        words.setAttribute('aria-label', 'Dictated text');
+        field.appendChild(words);
+        row.append(plainButton('btn-secondary', 'Copy text', function () {
+          navigator.clipboard.writeText(text).then(function () { toast('Text copied'); }, function () { words.select(); toast('Could not copy. The text is selected, copy it with the keyboard.', 'error'); });
+        }), plainButton('btn-primary', 'Use in a new session', function () {
+          closeModal();
+          closeSettingsMenu(false);
+          state.directBotDraftId = null;
+          beginSession();
+          var input = document.getElementById('main-input');
+          input.value = withSpoken(input.value, text);
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+        }));
+        box.append(field, row);
+      });
     }
 
     function releaseMic(job) {
@@ -22778,8 +22909,8 @@
       job.controller.abort();
       releaseMic(job);
       if (job.live.words) job.live.words.remove();
-      if (job.target && job.target.btn) job.target.btn.disabled = false;
-      micState(job.target, false, job.target ? job.target.defaultLabel : 'Dictate message');
+      job.live.words = null;
+      drawDictation();
     }
 
     function stopDictation(job) {
@@ -22787,7 +22918,7 @@
       // Still waiting for the permission, the device or its first sound: the button cancels.
       if (!job.heard) { cancelDictation(); return; }
       job.stopping = true;
-      if (job.target && job.target.btn) job.target.btn.disabled = true;
+      micState(job, true, 'Stop dictation', spokenTime(job));
       clearInterval(job.timer);
       clearTimeout(job.limit);
       job.stream.getTracks().forEach(function (track) { track.stop(); });
@@ -22796,7 +22927,12 @@
       job.limit = setTimeout(function () { transcribeDraft(job); }, 500);
     }
 
-    /* The time is up or the microphone is gone. */
+    function spokenTime(job) {
+      var seconds = Math.floor((Date.now() - job.heard) / 1000);
+      return Math.floor(seconds / 60) + ':' + String(seconds % 60).padStart(2, '0');
+    }
+
+    /* The microphone is gone, or it never sent a sound. */
     function endDictation(job) {
       if (dictation !== job) return;
       var heard = job.heard;
@@ -22809,90 +22945,113 @@
       if (dictation !== job) { releaseMic(job); return; }
       noteTime(job, 'Microphone open');
       if (canQuiet && wantsQuiet()) {
-        job.quiet = true;
+        job.quiet = Date.now();
         setQuiet(true).then(function () { noteTime(job, 'Computer muted'); });
       }
       stream.getAudioTracks()[0].onended = function () { endDictation(job); };
       job.limit = setTimeout(function () { endDictation(job); }, 30000);
       job.silent = setTimeout(function () {
-        micState(job.target, false, 'Cancel, no sound yet. Check that the microphone is not muted.', 'Can’t hear you');
+        micState(job, false, 'Cancel, no sound yet. Check that the microphone is not muted.', 'Can’t hear you');
       }, 3000);
     }
 
     /* A device that is still starting, or muted, sends pure zeros. Nothing worth keeping is in them. */
     function samplesArrived(job, samples) {
       job.parts.push(samples);
+      job.length += samples.length;
       feedLive(job, samples);
+      keepQuiet(job);
+      if (job.length >= PIECE_SECONDS * job.ctx.sampleRate) writeDown(job, takePiece(job));
       if (job.heard) return;
       noteTime(job, 'First samples');
       if (!samples.some(function (sample) { return sample !== 0; })) return;
       noteTime(job, 'First sound');
       job.heard = Date.now();
       clearTimeout(job.silent);
-      micState(job.target, true, 'Stop dictation', '0:00');
+      clearTimeout(job.limit);
+      micState(job, true, 'Stop dictation', '0:00');
+    }
+
+    /* Speech recognition takes at most 30 seconds at once. A longer dictation goes to it in pieces while somebody
+       speaks on, cut at the quietest moment of the last seconds, so that no word is cut. */
+    var PIECE_SECONDS = 28, CUT_SECONDS = 8;
+    function takePiece(job) {
+      var rate = job.ctx.sampleRate, step = Math.round(rate / 10), all = new Float32Array(job.length), offset = 0;
+      job.parts.forEach(function (part) { all.set(part, offset); offset += part.length; });
+      var cut = all.length, quietest = Infinity;
+      for (var from = all.length - CUT_SECONDS * rate; from + step <= all.length; from += step) {
+        var loud = 0;
+        for (var i = from; i < from + step; i++) loud += all[i] * all[i];
+        if (loud < quietest) { quietest = loud; cut = from + Math.round(step / 2); }
+      }
+      job.parts = [all.slice(cut)];
+      job.length = all.length - cut;
+      return all.slice(0, cut);
+    }
+    function writeDown(job, piece) {
+      job.writing = job.writing.then(function () { return textOf(job, piece); }).catch(function (error) {
+        // The program can be busy for a moment, or end once.
+        return new Promise(function (done) { setTimeout(done, 1500); }).then(function () { return textOf(job, piece); }).catch(function () { throw error; });
+      }).then(function (text) { if (text) job.texts.push(text); }, function (error) { job.failed = error; });
+      return job.writing;
+    }
+    async function textOf(job, piece) {
+      var rate = job.ctx.sampleRate;
+      job.controller.signal.throwIfAborted();
+      if (piece.length < rate / 10) return '';
+      var ctx = new OfflineAudioContext(1, Math.min(480000, Math.ceil(piece.length * 16000 / rate)), 16000);
+      var buffer = ctx.createBuffer(1, piece.length, rate), source = ctx.createBufferSource();
+      buffer.copyToChannel(piece, 0);
+      source.buffer = buffer;
+      source.connect(ctx.destination);
+      source.start();
+      var samples = (await ctx.startRendering()).getChannelData(0);
+      var pcm = new Int16Array(samples.length);
+      for (var i = 0; i < samples.length; i++) pcm[i] = Math.round(Math.max(-1, Math.min(1, samples[i])) * 32767);
+      var response = await apiFetch('/api/dictation', {
+        method: 'POST', body: pcm, signal: job.controller.signal,
+        headers: { 'Content-Type': 'application/octet-stream' }
+      });
+      var result = await response.json();
+      // A pause of half a minute has no words, and that is no failure.
+      if (response.status === 400) return '';
+      if (!response.ok || !result.text) throw new Error(result.error || 'Could not transcribe audio');
+      if (result.lang) {
+        try { localStorage.setItem(LIVE_LANGUAGE_KEY, result.lang); } catch (_) { /* storage may be unavailable */ }
+      }
+      return result.text.trim();
     }
 
     async function transcribeDraft(job) {
       if (dictation !== job || job.rendering) return;
       job.rendering = true;
       releaseMic(job);
-      if (job.target && job.target.btn) job.target.btn.disabled = true;
-      micState(job.target, false, 'Transcribing locally', 'Transcribing…');
+      job.stopping = true;
+      micState(job, false, 'Transcribing locally', 'Transcribing…');
       job.slow = setTimeout(function () {
         toast('Local transcription is still running. Esc cancels the draft.');
       }, 6000);
-      try {
-        var length = job.parts.reduce(function (n, part) { return n + part.length; }, 0);
-        if (length < job.ctx.sampleRate / 10) throw new Error('No speech detected');
-        var frames = Math.min(480000, Math.ceil(length * 16000 / job.ctx.sampleRate));
-        var ctx = new OfflineAudioContext(1, frames, 16000);
-        var buffer = ctx.createBuffer(1, length, job.ctx.sampleRate);
-        var offset = 0;
-        job.parts.forEach(function (part) {
-          buffer.copyToChannel(part, 0, offset);
-          offset += part.length;
-        });
-        var source = ctx.createBufferSource();
-        source.buffer = buffer;
-        source.connect(ctx.destination);
-        source.start();
-        var samples = (await ctx.startRendering()).getChannelData(0);
-        var pcm = new Int16Array(samples.length);
-        for (var i = 0; i < samples.length; i++) {
-          pcm[i] = Math.round(Math.max(-1, Math.min(1, samples[i])) * 32767);
-        }
-        var response = await apiFetch('/api/dictation', {
-          method: 'POST', body: pcm, signal: job.controller.signal,
-          headers: { 'Content-Type': 'application/octet-stream' }
-        });
-        var result = await response.json();
-        if (dictation !== job) return;
-        if (!response.ok || !result.text) throw new Error(result.error || 'Could not transcribe audio');
-        if (result.lang) {
-          try { localStorage.setItem(LIVE_LANGUAGE_KEY, result.lang); } catch (_) { /* storage may be unavailable */ }
-        }
-        writeSpoken(job, spokenText(job, result.text));
-      } catch (error) {
-        if (dictation !== job) return;
-        if (job.live.text && writeSpoken(job, job.live.text)) toast('The final transcription failed, so Dingo kept the live words. Read them once more.', 'error');
-        else toast(error.message || 'Could not transcribe audio', 'error');
-      } finally {
-        if (dictation === job) cancelDictation();
-      }
+      var rest = new Float32Array(job.length), offset = 0;
+      job.parts.forEach(function (part) { rest.set(part, offset); offset += part.length; });
+      await writeDown(job, rest);
+      if (dictation !== job) return;
+      var text = job.texts.join(' '), live = job.live.text;
+      if ((job.failed || !text) && live) {
+        writeSpoken(job, live);
+        toast('The final transcription failed, so Dingo kept the live words. Read them once more.', 'error');
+      } else if (text) {
+        writeSpoken(job, spokenText(job, text));
+        if (job.failed) toast('A part of what you said could not be written down. Read the text once more.', 'error');
+      } else toast(job.failed ? job.failed.message : 'No speech detected', 'error');
+      cancelDictation();
     }
 
     async function toggleDictation(target) {
-      if (dictation) {
-        if (dictation.target === target) {
-          stopDictation(dictation);
-          return;
-        }
-        cancelDictation();
-      }
-      var job = { target: target, owner: target.ownerFn(), parts: [], controller: new AbortController(), clicked: performance.now(), times: {},
+      if (dictation) { stopDictation(dictation); return; }
+      var job = { target: target, owner: target.owner(), parts: [], length: 0, texts: [], writing: Promise.resolve(), controller: new AbortController(), clicked: performance.now(), times: {},
         id: queueMessageId(), live: { waiting: [], from: 0, sent: 0, text: '' } };
       dictation = job;
-      micState(target, false, 'Cancel, waiting for microphone', 'Waiting…');
+      micState(job, false, 'Cancel, waiting for microphone', 'Waiting…');
       try {
         job.ctx = new AudioContext();
         job.ctx.resume().then(function () { noteTime(job, 'Audio running'); }, function () { /* Closed by a cancel. */ });
@@ -22911,10 +23070,8 @@
         job.ctx.createMediaStreamSource(job.stream).connect(job.node);
         job.node.connect(job.ctx.destination);
         job.timer = setInterval(function () {
-          if (job.owner !== target.ownerFn()) { cancelDictation(); return; }
-          if (job.heard && target.statusEl) {
-            target.statusEl.textContent = '0:' + String(Math.floor((Date.now() - job.heard) / 1000)).padStart(2, '0');
-          }
+          if (job.heard) job.face.status = spokenTime(job);
+          drawDictation();
         }, 250);
       } catch (error) {
         if (dictation === job) {
@@ -22925,8 +23082,8 @@
         }
       }
     }
-    if (mic) mic.onclick = function () { pressDictation(mainDictationTarget); };
-    if (roomMic) roomMic.onclick = function () { pressDictation(roomDictationTarget); };
+    mainDictationTarget.btn.onclick = function () { pressDictation(mainDictationTarget); };
+    roomDictationTarget.btn.onclick = function () { pressDictation(roomDictationTarget); };
     window.addEventListener('pagehide', function () {
       // A page that closes does not live to see an answer, so these do not wait for one.
       if (dictation && dictation.live.sent) {
@@ -22939,11 +23096,9 @@
       }
       cancelDictation();
     });
-    document.addEventListener('visibilitychange', function () {
-      if (document.hidden) cancelDictation();
-    });
     document.addEventListener('keydown', function (event) {
-      if (dictation && event.key === 'Escape') {
+      // Elsewhere Esc closes what is open there.
+      if (dictation && event.key === 'Escape' && boxIsSeen(dictation) && !popovers.length && !document.getElementById('modal-backdrop').classList.contains('open')) {
         event.preventDefault();
         event.stopImmediatePropagation();
         cancelDictation();

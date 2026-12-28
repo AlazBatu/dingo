@@ -93,8 +93,8 @@ pub(super) fn transcribe(audio: &[u8]) -> (u16, String) {
     (200, body.to_string())
 }
 
-/// Longer than a recording can be. After that the sound comes back by itself, in case the page that
-/// turned it off is gone.
+/// The page asks again every 20 seconds while somebody speaks. After this time the sound comes back by
+/// itself, in case that page is gone.
 const QUIET_AT_MOST: std::time::Duration = std::time::Duration::from_secs(40);
 
 /// Turns off the sound of this computer while somebody speaks, so that the microphone does not
@@ -191,6 +191,14 @@ fn the_sound_is_off_only_while_somebody_speaks() {
     quiet.end(Some(first));
     assert_eq!(devices()[0], Some(true));
     quiet.end(Some(second));
+    assert_eq!(devices()[0], Some(false));
+
+    // A page that asks again keeps the sound off, and the time limit of its first request is over.
+    let asked = quiet.begin().unwrap();
+    let again = quiet.begin().unwrap();
+    quiet.end(Some(asked));
+    assert_eq!(devices()[0], Some(true));
+    quiet.end(Some(again));
     assert_eq!(devices()[0], Some(false));
 
     // Somebody plugs in headphones: the speakers come back too.

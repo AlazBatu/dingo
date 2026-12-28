@@ -9,17 +9,9 @@ use std::process::Child;
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-struct Limits {
-    /// The page sends a piece several times a second. Without one it is gone.
-    idle: Duration,
-    /// A recording ends after 30 seconds.
-    whole: Duration,
-}
-
-const LIMITS: Limits = Limits {
-    idle: Duration::from_secs(5),
-    whole: Duration::from_secs(35),
-};
+/// The page sends a piece several times a second, for as long as somebody speaks. Without one it
+/// is gone.
+const IDLE: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 struct Words {
@@ -56,7 +48,6 @@ struct Live {
     helper: Child,
     pieces: mpsc::Sender<Vec<u8>>,
     words: Arc<Mutex<Words>>,
-    started: Instant,
     last_piece: Instant,
 }
 
@@ -88,7 +79,6 @@ impl Live {
             helper,
             pieces,
             words,
-            started: Instant::now(),
             last_piece: Instant::now(),
         })
     }
@@ -112,16 +102,16 @@ static SLOT: Slot = Slot(Mutex::new(None));
 
 impl Slot {
     /// Begins a recording and ends the one before it.
-    fn begin(&'static self, id: &str, command: Command, limits: Limits) {
+    fn begin(&'static self, id: &str, command: Command, idle: Duration) {
         *lock(&self.0) = Live::start(id, command);
         let id = id.to_owned();
         std::thread::spawn(move || loop {
-            std::thread::sleep(limits.idle / 20);
+            std::thread::sleep(idle / 20);
             let mut slot = lock(&self.0);
             let Some(live) = slot.as_ref().filter(|live| live.id == id) else {
                 return;
             };
-            if live.last_piece.elapsed() > limits.idle || live.started.elapsed() > limits.whole {
+            if live.last_piece.elapsed() > idle {
                 *slot = None;
                 return;
             }
@@ -165,7 +155,7 @@ pub(super) fn piece(query: &str, sound: &[u8]) -> String {
     }
     if at == "first" {
         if let Some(command) = stream_command(query_param(query, "lang")) {
-            SLOT.begin(&id, command, LIMITS);
+            SLOT.begin(&id, command, IDLE);
         }
     }
     serde_json::json!({ "text": SLOT.hear(&id, sound) }).to_string()
@@ -229,13 +219,6 @@ mod process {
         command
     }
 
-    fn limits(idle: u64, whole: u64) -> Limits {
-        Limits {
-            idle: Duration::from_millis(idle),
-            whole: Duration::from_millis(whole),
-        }
-    }
-
     fn pid(slot: &Slot) -> i32 {
         lock(&slot.0).as_ref().unwrap().helper.id() as i32
     }
@@ -255,7 +238,7 @@ mod process {
     #[test]
     fn every_piece_reaches_the_helper_and_answers_the_text_so_far() {
         let slot = slot();
-        slot.begin("a", counting_helper(), limits(5000, 5000));
+        slot.begin("a", counting_helper(), IDLE);
         for _ in 0..3 {
             assert!(slot.hear("a", b"abcd").is_some());
         }
@@ -266,11 +249,11 @@ mod process {
     #[test]
     fn the_helper_ends_with_the_recording() {
         let slot = slot();
-        slot.begin("a", deaf_helper(), limits(5000, 5000));
+        slot.begin("a", deaf_helper(), IDLE);
         let first = pid(slot);
         slot.end("b");
         assert!(runs(first), "another recording cannot end it");
-        slot.begin("b", deaf_helper(), limits(5000, 5000));
+        slot.begin("b", deaf_helper(), IDLE);
         assert!(!runs(first), "a new recording ends the one before");
         let second = pid(slot);
         slot.end("b");
@@ -281,26 +264,27 @@ mod process {
     #[test]
     fn the_helper_ends_when_the_page_is_gone() {
         let slot = slot();
-        slot.begin("a", deaf_helper(), limits(200, 60_000));
+        slot.begin("a", deaf_helper(), Duration::from_millis(200));
         let helper = pid(slot);
         assert!(soon(|| !runs(helper)));
     }
 
     #[test]
-    fn the_helper_ends_when_the_recording_is_too_long() {
+    fn a_long_recording_goes_on() {
         let slot = slot();
-        slot.begin("a", deaf_helper(), limits(2000, 300));
+        slot.begin("a", deaf_helper(), Duration::from_millis(400));
         let helper = pid(slot);
-        assert!(soon(|| {
-            slot.hear("a", b"abcd");
-            !runs(helper)
-        }));
+        for _ in 0..30 {
+            std::thread::sleep(Duration::from_millis(40));
+            assert!(slot.hear("a", b"abcd").is_some());
+        }
+        assert!(runs(helper));
     }
 
     #[test]
     fn a_helper_that_ends_by_itself_means_no_live_words() {
         let slot = slot();
-        slot.begin("a", Command::new("/usr/bin/false"), limits(5000, 5000));
+        slot.begin("a", Command::new("/usr/bin/false"), IDLE);
         assert!(soon(|| slot.hear("a", b"abcd").is_none()));
         assert!(lock(&slot.0).is_none());
     }
