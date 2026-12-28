@@ -334,10 +334,23 @@ fn an_edit_with_an_unclear_value_writes_nothing() {
     );
     assert_eq!(fs::read_to_string(&file).unwrap(), before);
     // The file is as the page knows it, so the user can go on with their text.
-    let text = "Sayfa: 42\nToplam yok\nSicil: 42\n";
+    let text = "Sicil: 42\nSayfa: 42\nToplam yok\n";
     desk.save("plan.md", text, &got["version"]).unwrap();
-    let masked = format!("Sayfa: 42\nToplam yok\nSicil: {sicil}\n");
+    let masked = format!("Sicil: {sicil}\nSayfa: 42\nToplam yok\n");
     assert_eq!(fs::read_to_string(&file).unwrap(), masked);
+
+    // The open number goes, and what is left looks like the start of the line.
+    for (before, text) in [
+        (format!("| Not | 42 | {sicil} |\n"), "| Not | 42 |\n"),
+        (format!("Not 42\nNot x {sicil}\n"), "Not 42\nNot 42\n"),
+        (format!("Not 42\nNot x {sicil}\n"), "Not 42\n"),
+    ] {
+        fs::write(&file, &before).unwrap();
+        let version = desk.get(&file_path("plan.md"))["version"].clone();
+        let refused = desk.save("plan.md", text, &version).unwrap_err();
+        assert!(refused.contains("cannot tell which one"), "{refused}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), before);
+    }
 
     // The agent was faster. What it wrote stays, and nothing is masked by the older file.
     let version = desk.get(&file_path("plan.md"))["version"].clone();
