@@ -7980,7 +7980,7 @@ def test_private_session_setup():
         expect(page.locator("#modal-box")).not_to_contain_text("What is in these columns?")
         assert private_posts[-1] == ("prepare", {"folder": "/work/dingo"})
 
-        page.get_by_role("button", name="Approve headers").click()
+        page.locator("#modal-box").get_by_role("button", name="Save answers").click()
         expect(page.locator("#modal-title")).to_have_text("What is in these columns?")
         assert private_posts[-1] == ("headers", {
             "session": "ps1", "folder": "/work/dingo",
@@ -8085,7 +8085,8 @@ def test_private_session_setup():
         expect(page.locator("#welcome-view")).to_be_visible()
         page.locator("#private-toggle").click()
         expect(page.locator("#modal-title")).to_have_text("Confirm headers")
-        page.get_by_role("button", name="Leave hidden").click()
+        page.locator("#modal-box").get_by_role("button", name="Hide table").click()
+        page.locator("#modal-box").get_by_role("button", name="Save answers").click()
         expect(page.locator("#modal-box")).to_contain_text("The copy the agent sees")
         assert private_posts[-1] == ("hidden", {
             "session": "ps2", "folder": "/work/dingo",
@@ -8226,6 +8227,47 @@ def test_private_cancel_while_preparing_deletes_copy():
     assert not problems, problems
 
 
+def test_private_headers_are_answered_table_by_table():
+    """One table can stay hidden while the headings of another are approved."""
+    problems, posts = [], []
+    places = [dict(file="liste.csv", sheet=None), dict(file="kitap.xlsx", sheet="Kişiler")]
+    waiting = list(places)
+
+    def handler(route):
+        path = route.request.url.split("?")[0]
+        if "/api/private/" not in path:
+            return respond(route)
+        body = route.request.post_data_json
+        if path.endswith("/delete"):
+            return route.fulfill(json=dict(ok=True, session=body["session"]))
+        if not path.endswith("/prepare"):
+            posts.append((path.rsplit("/", 1)[1], body["tables"]))
+            waiting[:] = [place for place in waiting if place not in body["tables"]]
+        return route.fulfill(json=dict(
+            session="ps-two", work="/private/ps-two/work", ready=not waiting,
+            unconfirmed_tables=[dict(place=place, header_row=1, headings=["Ayşe Yılmaz", "1250"]) for place in waiting],
+            open_columns=[], columns=dict(columns=[]), names=dict(open=[]), report=dict(written=2)))
+
+    with sync_playwright() as p:
+        browser = launch(p)
+        page = browser.new_page(viewport={"width": 1360, "height": 860}, reduced_motion="reduce")
+        page.set_default_timeout(6000)
+        keep_errors(page, problems)
+        page.route("**/*", handler)
+        page.goto(PRIVATE_LINK)
+        expect(page.locator("#run-files button")).to_have_count(2)
+        page.click("#new-session-btn")
+        page.locator("#private-toggle").click()
+        box = page.locator("#modal-box")
+        expect(box.locator(".private-row")).to_have_count(2)
+        box.locator(".private-row", has_text="kitap.xlsx").get_by_role("button", name="Hide table").click()
+        box.get_by_role("button", name="Save answers").click()
+        expect(box).to_contain_text("The copy the agent sees")
+        assert posts == [("hidden", [places[1]]), ("headers", [places[0]])], posts
+        browser.close()
+    assert not problems, problems
+
+
 def test_private_start_switch_on_failure_stays_private():
     """Switching sessions while a private start runs keeps its text out of ordinary sessions."""
     saved, problems = [dict(r) for r in runs], []
@@ -8348,7 +8390,7 @@ def test_private_answer_cancel_and_bot_deletes_copy():
             page.click("#new-session-btn")
             page.locator("#private-toggle").click()
             expect(page.locator("#modal-title")).to_have_text("Confirm headers")
-            page.get_by_role("button", name="Approve headers").click()
+            page.locator("#modal-box").get_by_role("button", name="Save answers").click()
             for _ in range(40):
                 if held:
                     break
