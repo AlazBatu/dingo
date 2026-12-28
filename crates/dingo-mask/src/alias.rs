@@ -262,21 +262,39 @@ pub fn company(value: &str) -> Option<(&str, Legal)> {
     })
 }
 
-/// What stands between the names in a cell with several, beside a comma and a new line. A word does
-/// it in capitals too: `CAN ÖZ VE ECE SU`.
-static BETWEEN: LazyLock<Regex> = LazyLock::new(|| {
-    let pattern = r"(?i)[()\[\]/;|+&]|\s(?:ve|veya|[iİ]le|and|[-\x{2013}\x{2014}])\s";
+/// Words that stand between two names.
+const JOINS: &str = r"ve|veya|veyahut|yahut|ya\s*da|[iİ]le|and|or|und|hem";
+
+fn pattern(pattern: &str) -> Regex {
     Regex::new(pattern).expect("the pattern is constant")
+}
+
+/// What surely stands between the names in a cell with several, beside a comma and a new line. No
+/// such list is complete, so [`is_unsure`] looks at what is left.
+static BETWEEN: LazyLock<Regex> = LazyLock::new(|| {
+    // Without `\b`, which makes the search slow. The point of `A.Ş. ve` belongs to the name.
+    let words = format!(r"(?:^|[^\w.]+)(?:(?:{JOINS})(?:\W+|$))+");
+    let signs = r"[()\[\]/\\;|+&\t•·=<>~:→]|\s[-\x{2013}\x{2014}]|[-\x{2013}\x{2014}]\s";
+    pattern(&format!("(?i){words}|{signs}"))
 });
 
 /// The signs that no company has in its name.
-static BETWEEN_COMPANIES: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"[/;|\n]").expect("the pattern is constant"));
+static BETWEEN_COMPANIES: LazyLock<Regex> = LazyLock::new(|| pattern(r"[/\\;|\n\t•·=<>~:→]"));
 
 /// Those that one company can have, as in `Örnek Gıda, Tekstil ve İnşaat Ltd. Şti.` Without such an
 /// ending they stand between two.
 static BETWEEN_SHORT_COMPANIES: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"[/;|\n,+()\[\]]|\s[-\x{2013}\x{2014}]\s").expect("the pattern is constant")
+    pattern(r"[/\\;|\n\t•·=<>~:→,+()\[\]]|\s[-\x{2013}\x{2014}]|[-\x{2013}\x{2014}]\s")
+});
+
+/// What is left of a join at the edges of a company: `Vestel ve`, `ve Vestel`. `And Yapı` is a
+/// name.
+static EDGES: LazyLock<[Regex; 2]> = LazyLock::new(|| {
+    const CAPITALS: &str = r"VE|VEYA|VEYAHUT|YAHUT|YA\s*DA|[İI]LE|AND|OR|UND|HEM";
+    [
+        pattern(&format!(r"^(?:\W|(?:{JOINS}|{CAPITALS})\b)+")),
+        pattern(&format!(r"(?:[^\w.!)]|\b(?:{JOINS}|{CAPITALS}))+$")),
+    ]
 });
 
 /// Words of jobs and departments, folded, which stand beside a name: `Can Öz (Satış Müdürü)`.
@@ -373,7 +391,8 @@ fn parts(value: &str) -> Vec<&str> {
     // `Elif Karataş 0532 123 45 67`, `1. Can Öz / 2. Ece Su`
     let pieces = BETWEEN
         .split(value)
-        .flat_map(|part| part.split(char::is_numeric));
+        .flat_map(|part| part.split(char::is_numeric))
+        .flat_map(full_names);
     for part in pieces {
         let lines: Vec<_> = part
             .split([',', '\n'])
@@ -398,17 +417,44 @@ fn parts(value: &str) -> Vec<&str> {
     parts
 }
 
+/// `Can Öz` and `Ece Su` of `Can Öz-Ece Su`. A sign that also stands inside a name does it only
+/// between two names in full, so that `Ayşe Kaya-Demir` stays one.
+fn full_names(part: &str) -> Vec<&str> {
+    let words = fold::words(part);
+    let mut names = Vec::new();
+    let (mut start, mut first) = (0, 0);
+    for at in 2..words.len().saturating_sub(1) {
+        let gap = words[at - 1].range.end..words[at].range.start;
+        let before = words[at - 1].folded.as_str();
+        let is_end = before.chars().count() > 1 && !TITLES_BEFORE.contains(&before);
+        let is_sign = match part[gap.clone()].trim_end() {
+            "-" | "_" | "\u{2013}" | "\u{2014}" => true,
+            "." => is_end && part[gap.clone()].contains(char::is_whitespace),
+            _ => false,
+        };
+        if is_sign && at - first > 1 {
+            names.push(&part[start..gap.start]);
+            (start, first) = (gap.end, at);
+        }
+    }
+    names.push(&part[start..]);
+    names
+}
+
 /// Whether something is there that [`parts`] or [`companies`] split at. Most cells have nothing.
 fn has_several_parts(value: &str) -> bool {
-    value.contains(|c: char| matches!(c, ',' | '\n') || c.is_numeric()) || BETWEEN.is_match(value)
+    let is_sign = |c: char| {
+        matches!(c, ',' | '\n' | '-' | '_' | '.' | '\u{2013}' | '\u{2014}') || c.is_numeric()
+    };
+    value.contains(is_sign) || BETWEEN.is_match(value)
 }
 
 fn is_text(part: &str) -> bool {
     part.contains(char::is_alphanumeric)
 }
 
-/// Who is in a cell. Every part of it that can be a name is in one of the lists, or `has_more` says
-/// that it is not, so that none is passed over without a word.
+/// Who is in a cell. Every part of it that can be a name is in one of the lists, or [`has_more`]
+/// says that it is not, so that none is passed over without a word.
 #[derive(Debug, Default)]
 pub struct Cell<'a> {
     /// The names of a cell with several. Each is a value of its own.
@@ -416,8 +462,8 @@ pub struct Cell<'a> {
     /// Single words beside people. Each can be a first name or a department, so it is searched for
     /// like a first name alone.
     pub alone: Vec<&'a str>,
-    /// Whether it looks as if there was another name, for which nothing searches.
-    pub has_more: bool,
+    /// Whether a part was left out that looks like no name. [`has_more`] asks for the rest too.
+    has_more: bool,
 }
 
 /// What [`Cell`] a value with this label is.
@@ -429,6 +475,80 @@ pub fn cell<'a>(value: &'a str, label: &str) -> Cell<'a> {
     } else {
         companies(value, label == pseudonym::COMPANY)
     }
+}
+
+/// Whether a cell with this label can hold a name for which nothing searches.
+pub fn has_more(value: &str, label: &str) -> bool {
+    let cell = cell(value, label);
+    let is_unsure = |part: &str| is_unsure(part, label == PERSON);
+    cell.has_more
+        || match label {
+            // `Ayşe Nur-Can Su` can be one or two.
+            PERSON => {
+                BETWEEN.split(value).any(|part| full_names(part).len() > 1)
+                    || parts(value).into_iter().any(is_unsure)
+            }
+            pseudonym::COMPANY if cell.names.is_empty() => is_unsure(value),
+            pseudonym::COMPANY => cell.names.into_iter().any(is_unsure),
+            _ => false,
+        }
+}
+
+/// Whether `part`, which is searched for as one name, can be more than one. The question is not
+/// which signs stand between two names, because nobody knows all of them, but whether anything is
+/// there that does not stand inside one.
+fn is_unsure(part: &str, is_person: bool) -> bool {
+    let core = company(part).filter(|_| !is_person);
+    let part = core.map_or(part, |(core, _)| core);
+    let words = fold::words(part);
+    let count = words.len();
+    if is_person && name_words(part).len() > MOST_WORDS || !is_person && can_be_several(part) {
+        return true;
+    }
+    let is_strange = |at: usize| {
+        let word = &words[at];
+        let text = &part[word.range.clone()];
+        let number = !is_person && word.folded.bytes().all(|byte| byte.is_ascii_digit());
+        number || is_small_beside_capitals(text, part)
+    };
+    // `Can Öz artı Ece Su`, `1. Vestel 2. Arçelik`
+    if count > 2 && (1..count - 1).any(is_strange) {
+        return true;
+    }
+    let is_long = |word: &fold::Word| word.folded.chars().count() > 1;
+    words.windows(2).any(|pair| {
+        let gap = &part[pair[0].range.end..pair[1].range.start];
+        let has_space = gap.contains(char::is_whitespace);
+        if !has_space && gap.chars().all(|c| "-\u{2013}\u{2014}_".contains(c)) {
+            // `Ayşe Kaya-Demir` is one person, `Ayşe Nur-Can Su` and `Vestel-Arçelik` are two.
+            let is_two = if is_person {
+                count > 3
+            } else {
+                pair.iter().all(is_long) || gap.contains(['\u{2013}', '\u{2014}'])
+            };
+            return is_two;
+        }
+        let before = pair[0].folded.as_str();
+        let is_short = !is_long(&pair[0])
+            || TITLES_BEFORE.contains(&before)
+            || LEGAL.iter().any(|(legal, _)| *legal == before);
+        // `Vestel A.Ş. Arçelik`
+        let ending = legal_ending(&part[pair[0].range.end..]).filter(|_| !is_person);
+        if ending.is_some_and(|(_, legal)| legal != Legal::Open) {
+            return true;
+        }
+        // Somebody set them apart with spaces.
+        if gap.chars().filter(|c| c.is_whitespace()).count() > 2 {
+            return true;
+        }
+        // `Ayşe. Yılmaz` can be the end of one and the start of the next, `Dr. Yılmaz` cannot.
+        let ends = gap.contains('.') && has_space && !is_short
+            || gap.matches('.').count() > 1
+            || gap.starts_with(char::is_whitespace) && gap.contains('.');
+        let inside =
+            |c: char| c.is_whitespace() || ".'’`´\"“”".contains(c) || is_person && c == ',';
+        ends || !gap.chars().all(inside)
+    })
 }
 
 /// Whether `part` is written unlike a name: `izinli` in `Can Öz (izinli)`.
@@ -504,12 +624,17 @@ fn companies(value: &str, is_company_column: bool) -> Cell<'_> {
             _ => parts.push(part),
         }
     }
-    let is_single = parts.len() < 2;
+    if parts.len() < 2 {
+        return cell;
+    }
     for part in parts {
-        let part = value[part].trim();
+        let part = &value[part];
+        let start = EDGES[0].find(part).map_or(0, |edge| edge.end());
+        let part = &part[start..];
+        let end = EDGES[1].find(part).map_or(part.len(), |edge| edge.start());
+        let part = &part[..end];
         let letters = part.chars().filter(|c| c.is_alphabetic()).count();
-        cell.has_more |= can_be_several(part);
-        if is_single {
+        if !is_text(part) {
             continue;
         }
         let is_other = !is_company(part) && (is_job(part) || is_small_beside_capitals(part, value));
@@ -525,8 +650,9 @@ fn companies(value: &str, is_company_column: bool) -> Cell<'_> {
 /// Whether every word is one of a legal ending.
 fn is_legal(part: &str) -> bool {
     let words = fold::words(part);
-    let mut letters = words.iter().map(|word| word.folded.as_str());
-    letters.all(|word| LEGAL.iter().any(|(legal, _)| *legal == word)) || {
+    let is = |word: &fold::Word| LEGAL.iter().any(|(legal, _)| *legal == word.folded);
+    let is_join = words.iter().all(|word| word.folded == "ve");
+    !is_join && words.iter().all(is) || {
         let ending = legal_ending(part);
         ending.is_some_and(|(length, _)| !is_text(&part[length..]))
     }
@@ -537,7 +663,12 @@ fn is_legal(part: &str) -> bool {
 fn can_be_several(company_name: &str) -> bool {
     let core = company(company_name).map_or(company_name, |(core, _)| core);
     let parts = BETWEEN.split(core).flat_map(|part| part.split(','));
-    parts.filter(|part| is_text(part)).count() > 1
+    let count = parts.filter(|part| is_text(part)).count();
+    // `Ve Vestel` beside another one: the word at the edge is no name.
+    let words = BETWEEN
+        .find_iter(core)
+        .filter(|join| is_text(join.as_str()));
+    count > 1 || words.count() > 0
 }
 
 /// The words of a person's name with the last name at the end and without titles. A department or
