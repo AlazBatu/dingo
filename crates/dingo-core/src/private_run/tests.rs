@@ -574,6 +574,12 @@ fn a_private_run_gets_nothing_from_elsewhere() {
         compact_run(&desk.store, &run.id).unwrap();
         let note = |why| crate::memory::capture_run_handoff(&desk.store, &run.id, why);
         assert!(note("manual").is_err() && note("run_finished").unwrap().is_none());
+        // The turn after it gets the digest as it is, with the first message in it.
+        desk.go_on_asking(&run, "Devam et", trigger.map(|_| yes.clone()))
+            .unwrap();
+        let after = desk.log();
+        assert!(after.contains("Compacted context"), "{role}: {after}");
+        assert!(!after.contains("Uydurma"), "{role}: {after}");
         assert_ne!(run.status, RunStatus::ReadyForMerge);
     }
     assert_eq!((memories(&work), memories(&other)), (of_copy, of_other));

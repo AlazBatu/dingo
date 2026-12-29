@@ -4803,12 +4803,15 @@ pub fn continue_run(
     let has_digest = run.session_id.is_none() && run.compacted_context.is_some();
     let only_the_message = late.is_empty() && notice_text.is_empty() && !has_digest;
     let effective_prompt = match (run.session_id.is_none(), run.compacted_context.as_deref()) {
-        (true, Some(digest)) if !digest.trim().is_empty() => format!(
-            "Compacted context from earlier turns:\n{}\n\n{}",
-            // The mark would send the picture again, as if it came with this message.
-            digest.trim().replace("[image: ", "[earlier image: "),
-            prompt_body
-        ),
+        (true, Some(digest)) if !digest.trim().is_empty() => {
+            // The mark would send the picture again, as if it came with this message. A private
+            // run keeps it, because there the whole mark is taken out before anything is sent.
+            let digest = match place.is_private() {
+                true => digest.trim().to_owned(),
+                false => digest.trim().replace("[image: ", "[earlier image: "),
+            };
+            format!("Compacted context from earlier turns:\n{digest}\n\n{prompt_body}")
+        }
         _ => prompt_body,
     };
     let effective_prompt = if alpha_delegate_only {
