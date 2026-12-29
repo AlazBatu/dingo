@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Installs the voice packs through a real `dingo web`, has Dingo read a Turkish sentence aloud
-and dictates that recording back. On macOS and Windows.
+and dictates that recording back, once live while it plays and once as a whole. On macOS and Windows.
 
 It downloads about 500 MB, so only `package.yml` runs it, not every pull request. Run it by hand
 after a change to `voice_packs.rs`, `tts.rs`, `dictation.rs` or the helper:
@@ -67,6 +67,36 @@ def to_pcm16k(raw: bytes) -> bytes:
         left = int(at)
         out.append(int(samples[left] + (samples[left + 1] - samples[left]) * (at - left)))
     return out.tobytes()
+
+
+def live_words(call, pcm: bytes) -> bool:
+    """Sends the sound as fast as somebody speaks, like the page does, and reads the words so far."""
+    recording, piece = uuid.uuid4().hex, 8000  # a quarter of a second
+    length = len(pcm) / 32000
+    started, first, text, sent = time.time(), None, "", 0
+    # Half a minute more than the sound, for a computer that is slower than the speaker.
+    while time.time() - started < length + 30:
+        at = "next" if sent else "first"
+        # Silence follows the sentence, as from a microphone that is still open.
+        sound = pcm[sent:sent + piece].ljust(piece, b"\0")
+        sent += piece
+        status, body = call(f"/api/dictation/live?id={recording}&at={at}&lang=tr", sound, "application/octet-stream")
+        heard = json.loads(body).get("text") if status == 200 else None
+        if heard is None:
+            print(f"FAIL  live words: {status} {body[:300]!r}")
+            return False
+        text = heard
+        if text and first is None:
+            first = time.time() - started
+        if all(word in text.lower() for word in WORDS):
+            break
+        time.sleep(max(0, started + sent / 32000 - time.time()))
+    took = time.time() - started
+    call(f"/api/dictation/live?id={recording}&at=last&lang=tr", b"", "application/octet-stream")
+    ok = all(word in text.lower() for word in WORDS)
+    begin = "never" if first is None else f"after {first:.1f} s"
+    print(f"{'ok  ' if ok else 'FAIL'}  live words: first {begin}, {'all' if ok else 'gave up'} after {took:.1f} s of a {length:.1f} s sentence: {text}")
+    return ok
 
 
 def main() -> int:
@@ -160,14 +190,16 @@ def main() -> int:
             print(f"FAIL  read aloud: {status} {sound[:300]!r}")
             return 1
         print(f"ok    read aloud: {len(sound)} bytes")
-        status, body = call("/api/dictation", to_pcm16k(sound), "application/octet-stream")
+        pcm = to_pcm16k(sound)
+        live = live_words(call, pcm)
+        status, body = call("/api/dictation", pcm, "application/octet-stream")
         text = json.loads(body).get("text", "") if status == 200 else body.decode("utf-8", "replace")
         ok = status == 200 and all(word in text.lower() for word in WORDS)
         print(f"{'ok  ' if ok else 'FAIL'}  dictation heard: {text}")
         if (root / "ran").exists():
             print("FAIL  code of the repository ran")
             ok = False
-        return 0 if ok else 1
+        return 0 if ok and live else 1
     finally:
         server.terminate()
         server.wait(timeout=20)
