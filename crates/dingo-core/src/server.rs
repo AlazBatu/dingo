@@ -9235,6 +9235,7 @@ mod tests {
     }
 
     /// The answers of an API model that says these one after the other.
+    #[cfg(unix)]
     fn says(texts: &[&str]) -> (String, thread::JoinHandle<Vec<String>>) {
         let answer = |text: &&str| {
             let message = serde_json::json!({ "message": { "content": text } });
