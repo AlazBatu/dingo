@@ -4136,16 +4136,7 @@ fn api_start_run(data_dir: &Path, body: &str) -> (u16, String) {
     api_start_run_wait(data_dir, body, Duration::from_secs(10))
 }
 
-#[cfg(test)]
-pub(crate) fn api_start_run_with_wait(
-    data_dir: &Path,
-    body: &str,
-    wait: Duration,
-) -> (u16, String) {
-    api_start_run_wait(data_dir, body, wait)
-}
-
-fn api_start_run_wait(data_dir: &Path, body: &str, wait: Duration) -> (u16, String) {
+pub(crate) fn api_start_run_wait(data_dir: &Path, body: &str, wait: Duration) -> (u16, String) {
     let val = match parse_json_body(body) {
         Ok(v) => v,
         Err(e) => return e,
