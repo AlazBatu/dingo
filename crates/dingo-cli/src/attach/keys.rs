@@ -700,7 +700,10 @@ fn submit(
         );
         let stop = matches!(action, InputAction::Notice(_));
         state.prompt_send_failed = false;
-        if execute_input_action(action, state, writer) {
+        state.typed = Some(segment.to_owned());
+        let closes = execute_input_action(action, state, writer);
+        state.typed = None;
+        if closes {
             return true;
         }
         if state.prompt_send_failed && !raw.trim().is_empty() {

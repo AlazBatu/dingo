@@ -38,6 +38,7 @@ use crate::adapter::AgentEvent;
 use crate::engine::{
     active_transcript, marked, user_message, EngineError, BROUGHT_BACK, TAKEN_BACK,
 };
+use crate::private_chat::Accepted;
 use crate::store::ends::StoppedBy;
 use crate::store::{now_ms, CheckpointRecord, RunRecord, SqliteStore, StoreError, StoredEvent};
 use crate::workspace::WorkspaceError;
@@ -229,7 +230,7 @@ impl Messages {
         run: &RunRecord,
         before_seq: i64,
         seen_seq: i64,
-        own: &[String],
+        own: &[Accepted],
     ) -> Result<Self, EngineError> {
         let refused = |why: &str| Err(StoreError::InvalidData(why.to_owned()).into());
         let events = store.list_events(&run.id)?;
@@ -245,7 +246,7 @@ impl Messages {
         }
         let is_own = |e: &StoredEvent| {
             matches!(&e.event, AgentEvent::TextDelta { text }
-                if own.iter().any(|sent| sent.trim() == text.trim()))
+                if own.iter().any(|sent| sent.text().trim() == text.trim()))
         };
         if active
             .iter()

@@ -89,7 +89,7 @@ fn turn(dir: &Path, db: &SqliteStore, room: &Room) -> Result<String, String> {
         rev.check_project(path).map_err(|e| e.to_string())?;
     }
     let start = ClientRequest::Start {
-        prompt: room.prompt(),
+        prompt: room.prompt().into(),
         bot_id: Some(bot.clone()),
         role_name: Some(rev.profile.role),
         trigger: Some(

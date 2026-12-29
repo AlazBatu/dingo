@@ -146,6 +146,43 @@ pub fn truncate_wire_payload(content: &str, max_bytes: usize) -> (String, bool) 
     (truncated, true)
 }
 
+/// The same with no half word at the cut. In a private session the first half of a pseudonym can be
+/// the one of somebody else.
+pub(crate) fn truncate_between_words(content: &str, max_bytes: usize) -> String {
+    if content.len() <= max_bytes {
+        return content.to_owned();
+    }
+    let (head, tail) = split_head_tail(content, max_bytes);
+    let head = without_half_a_word(head);
+    let tail = tail.trim_start_matches(is_of_a_word);
+    let (kept, all) = (head.len() + tail.len(), content.len());
+    format!("{head}\n[wire truncated: showing {kept} of {all} bytes]\n{tail}")
+}
+
+/// `text` up to `end`, but no part of a number: `Kişi_01` of `Kişi_014` can be somebody else. Unlike
+/// [`without_half_a_word`] it leaves the rest of a long word, so it also fits an ordinary session.
+pub(crate) fn without_half_a_number(text: &str, end: usize) -> &str {
+    let (head, rest) = text.split_at(end);
+    match rest.starts_with(|c: char| c.is_ascii_digit()) {
+        true => head.trim_end_matches(|c: char| c.is_ascii_digit()),
+        false => head,
+    }
+}
+
+/// The same for the first `max` characters.
+pub(crate) fn first_chars(text: &str, max: usize) -> &str {
+    let end = text.char_indices().nth(max).map(|(at, _)| at);
+    without_half_a_number(text, end.unwrap_or(text.len()))
+}
+
+pub(crate) fn without_half_a_word(cut: &str) -> &str {
+    cut.trim_end_matches(is_of_a_word)
+}
+
+fn is_of_a_word(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '\\')
+}
+
 /// Rejects anything that is not a bare `[A-Za-z0-9_-]` identifier.
 fn validate_run_id(run_id: &str) -> io::Result<&str> {
     if run_id.is_empty() {
@@ -298,6 +335,21 @@ mod tests {
             out.push_str(unit);
         }
         out
+    }
+
+    #[test]
+    fn a_private_cut_leaves_no_half_word() {
+        let text = format!("Kişi_014 {} Kişi_987", "x ".repeat(50));
+        for max in 0..text.len() {
+            let cut = truncate_between_words(&text, max);
+            let words = cut.split_whitespace().filter(|word| word.contains("işi"));
+            assert!(
+                { words }.all(|word| word == "Kişi_014" || word == "Kişi_987"),
+                "{cut}"
+            );
+            assert!(!cut.contains("_01 ") && !cut.contains("\n87"), "{cut}");
+        }
+        assert_eq!(truncate_between_words(&text, text.len()), text);
     }
 
     #[test]

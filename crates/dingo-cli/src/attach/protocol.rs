@@ -9,7 +9,8 @@ use super::*;
 pub(crate) const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(crate) enum ReaderMsg {
-    Server(Box<ServerMessage>),
+    /// With the ID of the request that it answers, if it answers one of this window.
+    Server(Option<String>, Box<ServerMessage>),
     Disconnected(String),
 }
 
@@ -48,13 +49,15 @@ pub(crate) fn configure_write_timeout(stream: &LocalStream) -> Result<(), String
         .map_err(|e| format!("cannot set daemon socket write timeout: {e}"))
 }
 
-/// Serializes `req` inside a [`ClientEnvelope`] and writes it as one NDJSON line.
+/// Serializes `req` inside a [`ClientEnvelope`] and writes it as one NDJSON line. The daemon
+/// repeats `req_id` in its answers.
 pub(crate) fn send_request_checked(
     writer: &mut LocalStream,
     req: &ClientRequest,
+    req_id: Option<String>,
 ) -> Result<(), SendFailure> {
     let envelope = ClientEnvelope {
-        req_id: None,
+        req_id,
         protocol_version: Some(PROTOCOL_VERSION),
         request: req.clone(),
     };
@@ -66,13 +69,14 @@ pub(crate) fn send_request_checked(
     writer.flush().map_err(classify_write_error)
 }
 
-/// Decodes one NDJSON line into a [`ServerMessage`].
+/// Decodes one NDJSON line into a [`ServerMessage`] and the ID of the request it answers.
 ///
 /// New daemons emit a [`ServerEnvelope`]; legacy daemons emit a bare
 /// `ServerMessage`, so both are accepted.
-pub(crate) fn decode_server_line(trimmed: &str) -> Option<ServerMessage> {
+pub(crate) fn decode_server_line(trimmed: &str) -> Option<(Option<String>, ServerMessage)> {
     if let Ok(envelope) = serde_json::from_str::<ServerEnvelope>(trimmed) {
-        return Some(envelope.message);
+        return Some((envelope.req_id, envelope.message));
     }
-    serde_json::from_str::<ServerMessage>(trimmed).ok()
+    let message = serde_json::from_str::<ServerMessage>(trimmed).ok()?;
+    Some((None, message))
 }

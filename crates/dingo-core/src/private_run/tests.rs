@@ -23,12 +23,15 @@ use crate::store::{MemoryKind, RunRecord, SqliteStore};
 use crate::tools::{enter_run_context, execute_tool, ToolRunContext};
 use crate::workspace::MergePolicy;
 
-const REAL: &str = "Gizem Holding";
+pub(crate) const REAL: &str = "Gizem Holding";
+
+/// Whom the user has named as persons.
+pub(crate) const PEOPLE: [&str; 2] = ["Ayşe Karaduman", "Kaan Uslutürk"];
 
 /// A real folder with its masked copy, an ordinary project, and the scripts.
-struct Desk {
+pub(crate) struct Desk {
     base: PathBuf,
-    store: SqliteStore,
+    pub store: SqliteStore,
 }
 
 impl Drop for Desk {
@@ -39,7 +42,7 @@ impl Drop for Desk {
 }
 
 impl Desk {
-    fn new() -> Self {
+    pub fn new() -> Self {
         let base = fs::canonicalize(std::env::temp_dir()).unwrap();
         let base = base.join(format!("dingo-pr-{}", uuid::Uuid::new_v4()));
         for folder in ["home/data", "key", REAL, "project"] {
@@ -49,7 +52,9 @@ impl Desk {
         let desk = Self { base, store };
         desk.write("key/key", &"0f".repeat(32));
         fs::set_permissions(desk.path("key/key"), fs::Permissions::from_mode(0o600)).unwrap();
-        desk.write(&format!("{REAL}/notlar.md"), "her şey hazır\n");
+        let [ayse, kaan] = PEOPLE;
+        let notes = format!("{ayse} aradı.\n{kaan} geldi.\n");
+        desk.write(&format!("{REAL}/notlar.md"), &notes);
         desk.write("project/notlar.md", "açık proje\n");
         let ran = desk.path("stand-in.log");
         desk.script(
@@ -79,55 +84,65 @@ impl Desk {
     fn prepare(&self) {
         let keys = KeySource::File(self.path("key/key"));
         let all = PrivateWorkspaces::with_keys(&self.path("home/data"), keys);
-        let made = all.prepare("s1", &self.path(REAL)).unwrap();
-        let harmless = |name: &String| Answered {
+        let answer = |name: &String| Answered {
             name: name.clone(),
-            answer: Answer::Harmless,
+            answer: match PEOPLE.contains(&name.as_str()) {
+                true => Answer::Person,
+                false => Answer::Harmless,
+            },
         };
-        let names = made.names.open.iter().map(|one| &one.name);
-        let answers: Vec<_> = names.map(harmless).collect();
-        all.answer_names(&made, &answers).unwrap();
-        assert!(all.prepare("s1", &self.path(REAL)).unwrap().ready);
+        for _ in 0..4 {
+            let made = all.prepare("s1", &self.path(REAL)).unwrap();
+            if made.ready {
+                let copy = fs::read_to_string(self.work().join("notlar.md")).unwrap();
+                assert!(!PEOPLE.iter().any(|name| copy.contains(name)), "{copy}");
+                return;
+            }
+            let names = made.names.open.iter().map(|one| &one.name);
+            let answers: Vec<_> = names.map(answer).collect();
+            all.answer_names(&made, &answers).unwrap();
+        }
+        panic!("something stays open");
     }
 
-    fn path(&self, path: &str) -> PathBuf {
+    pub fn path(&self, path: &str) -> PathBuf {
         self.base.join(path)
     }
 
-    fn work(&self) -> PathBuf {
+    pub fn work(&self) -> PathBuf {
         self.path("home/data/private/s1/work")
     }
 
-    fn write(&self, path: &str, text: &str) {
+    pub fn write(&self, path: &str, text: &str) {
         fs::create_dir_all(self.path(path).parent().unwrap()).unwrap();
         fs::write(self.path(path), text).unwrap();
     }
 
-    fn script(&self, name: &str, text: &str) {
+    pub fn script(&self, name: &str, text: &str) {
         self.write(name, &format!("#!/bin/sh\n{text}"));
         fs::set_permissions(self.path(name), fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    fn claude(&self) -> ProgramAgent {
+    pub fn claude(&self) -> ProgramAgent {
         ProgramAgent::with_binary(ProviderId::CLAUDE, self.path("claude"))
     }
 
     /// What `claude` wrote down since the last look.
-    fn log(&self) -> String {
+    pub fn log(&self) -> String {
         let log = self.path("claude.log");
         let text = fs::read_to_string(&log).unwrap_or_default();
         let _ = fs::remove_file(log);
         text
     }
 
-    fn options(&self, folder: &Path, role: &str) -> RunOptions {
+    pub fn options(&self, folder: &Path, role: &str) -> RunOptions {
         RunOptions {
             actor: ActorContext::user(),
             project_root: folder.to_owned(),
             data_dir: self.path("home/data"),
             parent_run_id: None,
             role_name: role.to_owned(),
-            prompt: "Listeyi özetle".to_owned(),
+            prompt: "Listeyi özetle".into(),
             provider: ProviderId::CLAUDE,
             watchdog: None,
             merge_policy: MergePolicy::ManualApproval,
@@ -143,22 +158,23 @@ impl Desk {
         }
     }
 
-    fn run(&self, options: &RunOptions) -> Result<RunRecord, EngineError> {
+    pub fn run(&self, options: &RunOptions) -> Result<RunRecord, EngineError> {
         execute_run(&self.store, &self.claude(), None, options, &mut |_| {})
     }
 
-    fn go_on(&self, run: &RunRecord) -> Result<RunRecord, EngineError> {
-        self.go_on_asking(run, None)
+    pub fn go_on(&self, run: &RunRecord) -> Result<RunRecord, EngineError> {
+        self.go_on_asking(run, "Devam et", None)
     }
 
-    fn go_on_asking(
+    pub fn go_on_asking(
         &self,
         run: &RunRecord,
+        prompt: &str,
         approval_handler: Option<ApprovalCallback>,
     ) -> Result<RunRecord, EngineError> {
         let options = ContinueOptions {
             data_dir: self.path("home/data"),
-            follow_up_prompt: "Devam et".to_owned(),
+            follow_up_prompt: prompt.into(),
             watchdog: None,
             max_retries: 0,
             max_tool_calls: 80,
@@ -271,16 +287,21 @@ fn nothing_starts_when_the_folders_cannot_be_closed() {
                 desk.go_on(&before)
             }),
         ];
+        // What could not be masked is not stored, not even as a run that has failed.
+        let mut at_the_door = 0;
         for (start, ended) in starts {
             let refused = ended.expect_err(&format!("{how}, {start}")).to_string();
             assert!(!refused.contains(REAL), "{how}, {start}: {refused}");
             assert!(!refused.contains("/"), "{how}, {start}: {refused}");
+            at_the_door += usize::from(refused.contains(crate::private_chat::NOT_SENT));
         }
         let failed = desk.store.list_runs(10).unwrap();
         let failed = failed.iter().filter(|run| run.id != before.id);
         assert!(failed.clone().all(|run| run.status == RunStatus::Failed));
         assert!(failed.clone().all(|run| run.error.is_some()), "{how}");
-        assert_eq!(failed.count(), 4);
+        let is_masked = how == "a file has a second name outside";
+        assert_eq!(failed.count(), if is_masked { 4 } else { 0 }, "{how}");
+        assert_eq!(at_the_door, if is_masked { 0 } else { 4 }, "{how}");
 
         // What does not come through the engine.
         let request = AdapterRequest {
@@ -432,7 +453,7 @@ fn a_private_run_gets_nothing_from_elsewhere() {
 
     let other = desk.path("project");
     let mut told = desk.options(&other, "alpha");
-    told.prompt = bait("Baslik");
+    told.prompt = bait("Baslik").into();
     told.role_instructions = Some(bait("Rol"));
     let mut others = [desk.run(&told).unwrap()];
     others[0].id = "eski".to_owned();
@@ -445,12 +466,20 @@ fn a_private_run_gets_nothing_from_elsewhere() {
         (MemoryKind::Handoff, "Devir"),
     ] {
         // Also under the folder of the copy, should one be there from anywhere.
-        for root in [&other, &work] {
-            let title = bait(title);
-            desk.store
-                .add_memory(root, None, kind, &title, &title, &[], &[], true)
-                .unwrap();
-        }
+        let title = bait(title);
+        let add = |root: &Path| {
+            let added = (desk.store).add_memory(root, None, kind, &title, &title, &[], &[], true);
+            added.map(drop)
+        };
+        add(&other).unwrap();
+        add(&work).unwrap_err();
+        let columns = "run_id, kind, title, body, pinned, created_at_ms, updated_at_ms, source";
+        let copied = format!(
+            "INSERT INTO memories(project_root, {columns}) SELECT ?1, {columns} FROM memories WHERE title = ?2"
+        );
+        let db = rusqlite::Connection::open(desk.path("home/data/state.db")).unwrap();
+        let folder = crate::store::canonical_project_key(&work);
+        assert_eq!(db.execute(&copied, [&folder, &title]).unwrap(), 1);
     }
     // As the daemon does it, where the user can answer and the tools of Dingo are there.
     let yes: ApprovalCallback = std::sync::Arc::new(|_| true);
@@ -469,7 +498,7 @@ fn a_private_run_gets_nothing_from_elsewhere() {
 
     for (role, trigger) in [("alpha", None), ("alpha", Some("user")), ("hunter", None)] {
         let mut options = desk.options(&work, role);
-        options.prompt = format!("Özetle [image: {}]", desk.path(&picture).display());
+        options.prompt = format!("Özetle [image: {}]", desk.path(&picture).display()).into();
         options.actor.trigger = trigger.map(str::to_owned);
         options.role_instructions = Some(bait("Rol"));
         options.watchdog_instructions = Some(bait("Rol"));
@@ -494,7 +523,7 @@ fn a_private_run_gets_nothing_from_elsewhere() {
         };
         let first = desk.log();
         desk.fill(&run);
-        desk.go_on_asking(&run, trigger.map(|_| yes.clone()))
+        desk.go_on_asking(&run, "Devam et", trigger.map(|_| yes.clone()))
             .unwrap();
         let next = desk.log();
         // The hunter has two tries with a review each. The next turn has a summary before it.
@@ -557,7 +586,7 @@ fn other_sessions_do_not_see_a_private_chat() {
     let desk = Desk::new();
     let run = |folder: &Path, prompt: &str| {
         let mut options = desk.options(folder, "alpha");
-        options.prompt = format!("Uydurmasoz {prompt}");
+        options.prompt = format!("Uydurmasoz {prompt}").into();
         desk.run(&options).unwrap()
     };
     let open = run(&desk.path("project"), "AcikSohbet");
@@ -639,6 +668,7 @@ fn the_places_with_copies_are_closed_and_what_the_agent_needs_is_open() {
             .join(claude_name(&desk.path(REAL))),
         home.join(".claude/history.jsonl"),
         home.join(".claude/file-history/a/b"),
+        home.join("Library/WebKit/com.baturella.dingo/WebsiteData/a"),
         std::env::temp_dir().join("dingo-jobs/other/a.log"),
     ] {
         assert!(private.holds(&closed), "{}", closed.display());

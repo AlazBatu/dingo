@@ -144,6 +144,9 @@ impl SqliteStore {
         let scope = self.board_scope(run, None)?;
         if let Some(input) = body {
             let note: Note = parse(input)?;
+            if let Some(run) = self.get_run(run)? {
+                self.refuse_to_keep(&run.project_root, "A note on the board")?;
+            }
             return self.board_insert(&scope, None, None, &note.body, false);
         }
         self.board_page(

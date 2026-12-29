@@ -32,6 +32,7 @@ use crate::permissions::{
     actor_tool_denial, evaluate_permission_in_workspace, load_role_permission_policy,
     ApprovalCallback, ApprovalRequest, ControlPaths, PermissionDecision, PermissionMode,
 };
+use crate::private_chat::{Accepted, UserText};
 use crate::quota::{collect_quota_snapshot, QuotaSnapshot};
 use crate::rewind::told;
 use crate::skill_learning::run_due_idle_explore;
@@ -137,9 +138,9 @@ pub struct TakeBack {
     /// The newest event the user has seen.
     pub seen_seq: i64,
     /// Messages the user has sent that were not among those events yet.
-    pub own: Vec<String>,
+    pub own: Vec<UserText>,
     pub restore_files: bool,
-    pub prompt: Option<String>,
+    pub prompt: Option<UserText>,
     pub no_review: bool,
 }
 
@@ -172,7 +173,7 @@ pub enum ClientRequest {
         #[serde(default)]
         trigger: Option<String>,
         project_root: PathBuf,
-        prompt: String,
+        prompt: UserText,
         provider: Option<ProviderId>,
         watchdog: Option<ProviderId>,
         no_review: bool,
@@ -197,12 +198,12 @@ pub enum ClientRequest {
     FollowOnce {
         run_id: String,
         message_id: String,
-        prompt: String,
+        prompt: UserText,
         no_review: bool,
     },
     Follow {
         run_id: String,
-        prompt: String,
+        prompt: UserText,
         no_review: bool,
     },
     Merge {
@@ -442,6 +443,11 @@ pub enum ServerMessage {
         #[serde(default = "default_protocol_version", skip_serializing)]
         protocol_version: u32,
     },
+    /// Comes before the reply when a private session has accepted text of the user. A known name
+    /// can still be at `left` places, such as a first name alone.
+    TextAccepted {
+        left: u64,
+    },
     /// Emitted synchronously in reply to `Start` once the run has begun.
     Started {
         run_id: String,
@@ -497,6 +503,9 @@ pub enum ServerMessage {
     Deleted {
         run_id: String,
         name: String,
+        /// What stays of a private session.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stays: Option<String>,
     },
     ApprovalRequested {
         request: ApprovalRequest,
@@ -1189,6 +1198,7 @@ pub fn run_server(data_dir: &Path) -> Result<(), ServerError> {
     // Capture the build identity before the binary on disk can be replaced.
     let _ = daemon_build_id();
     crate::process::make_room_for_files();
+    crate::private_view::never_in_this_process();
     fs::create_dir_all(data_dir)?;
     #[cfg(unix)]
     {
@@ -1268,13 +1278,17 @@ fn recent_projects(store: &SqliteStore) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Collects every project with a run on record that has a `.dingo/schedules.toml` file.
-fn discover_scheduled_projects(data_dir: &Path) -> Vec<PathBuf> {
+/// Collects every project with a run on record that has a `.dingo/schedules.toml` file. The copy
+/// of a private session can have one from the real folder or from its agent, and starts nothing.
+pub(crate) fn discover_scheduled_projects(data_dir: &Path) -> Vec<PathBuf> {
     let Ok(store) = SqliteStore::open(&data_dir.join("state.db")) else {
         return Vec::new();
     };
     let mut projects = store.project_roots().unwrap_or_default();
-    projects.retain(|root| root.join(".dingo").join("schedules.toml").is_file());
+    projects.retain(|root| {
+        root.join(".dingo").join("schedules.toml").is_file()
+            && !crate::private_run::is_private_run(Some(data_dir), root)
+    });
     projects
 }
 
@@ -1342,7 +1356,7 @@ fn run_scheduler_tick(data_dir: &Path, broker: &Arc<Mutex<Broker>>, now_secs: i6
                     data_dir,
                     broker,
                     job.project.clone().unwrap_or_default(),
-                    job.prompt.clone(),
+                    job.prompt.clone().into(),
                     None,
                     None,
                     false,
@@ -1357,6 +1371,7 @@ fn run_scheduler_tick(data_dir: &Path, broker: &Arc<Mutex<Broker>>, now_secs: i6
                     Some(trigger.into()),
                     None,
                 )
+                .map(|(run_id, _)| run_id)
             })
         })
         .unwrap_or_else(|e| {
@@ -1368,6 +1383,7 @@ fn run_scheduler_tick(data_dir: &Path, broker: &Arc<Mutex<Broker>>, now_secs: i6
         return dispatched;
     }
     let start = |project_root: &Path, job: &crate::schedule::Job| {
+        crate::private_run::check_side_job(data_dir, project_root, "A scheduled job")?;
         let provider = job
             .provider
             .as_deref()
@@ -1378,7 +1394,7 @@ fn run_scheduler_tick(data_dir: &Path, broker: &Arc<Mutex<Broker>>, now_secs: i6
             data_dir,
             broker,
             project_root.to_path_buf(),
-            job.prompt.clone(),
+            job.prompt.clone().into(),
             provider,
             None,
             false,
@@ -1547,6 +1563,13 @@ fn send_reply(writer: &mut ClientWriter, req_id: Option<&str>, msg: &ServerMessa
     };
     if let Ok(line) = serde_json::to_string(&envelope) {
         let _ = writer.try_send_line(format!("{line}\n"));
+    }
+}
+
+/// Says how sure Dingo is about text that a private session has accepted.
+fn tell_accepted(writer: &mut ClientWriter, req_id: Option<&str>, left: Option<u64>) {
+    if let Some(left) = left {
+        send_reply(writer, req_id, &ServerMessage::TextAccepted { left });
     }
 }
 
@@ -1732,11 +1755,14 @@ fn handle_client(
                 trigger,
                 meeting_draft,
             ) {
-                Ok(run_id) => send_reply(
-                    &mut writer,
-                    req_id.as_deref(),
-                    &ServerMessage::Started { run_id },
-                ),
+                Ok((run_id, left)) => {
+                    tell_accepted(&mut writer, req_id.as_deref(), left);
+                    send_reply(
+                        &mut writer,
+                        req_id.as_deref(),
+                        &ServerMessage::Started { run_id },
+                    );
+                }
                 Err(err) => send_reply(
                     &mut writer,
                     req_id.as_deref(),
@@ -1749,7 +1775,7 @@ fn handle_client(
                 prompt,
                 no_review,
             } => {
-                let result = (|| -> Result<(), String> {
+                let result = (|| -> Result<Option<u64>, String> {
                     let db =
                         SqliteStore::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
                     let resolved_id = db
@@ -1761,7 +1787,7 @@ fn handle_client(
                         .claim_follow(&resolved_id, &message_id)
                         .map_err(|e| e.to_string())?
                     {
-                        Some(true) => return Ok(()),
+                        Some(true) => return Ok(None),
                         Some(false) => return Err("Delivery pending confirmation".into()),
                         None => {}
                     }
@@ -1778,27 +1804,27 @@ fn handle_client(
                     }
                     result
                 })();
-                if let Err(message) = result {
-                    send_reply(
+                match result {
+                    Ok(left) => tell_accepted(&mut writer, req_id.as_deref(), left),
+                    Err(message) => send_reply(
                         &mut writer,
                         req_id.as_deref(),
                         &ServerMessage::Error { message },
-                    );
+                    ),
                 }
             }
             ClientRequest::Follow {
                 run_id,
                 prompt,
                 no_review,
-            } => {
-                if let Err(err) = spawn_follow_run(data_dir, broker, &run_id, prompt, no_review) {
-                    send_reply(
-                        &mut writer,
-                        req_id.as_deref(),
-                        &ServerMessage::Error { message: err },
-                    );
-                }
-            }
+            } => match spawn_follow_run(data_dir, broker, &run_id, prompt, no_review) {
+                Ok(left) => tell_accepted(&mut writer, req_id.as_deref(), left),
+                Err(message) => send_reply(
+                    &mut writer,
+                    req_id.as_deref(),
+                    &ServerMessage::Error { message },
+                ),
+            },
             ClientRequest::Merge { run_id, squash } => {
                 let msg = execute_merge(data_dir, broker, &run_id, squash);
                 send_reply(&mut writer, req_id.as_deref(), &msg);
@@ -1844,6 +1870,10 @@ fn handle_client(
             }
             ClientRequest::TakeBack(ask) => {
                 let changed = execute_take_back(data_dir, broker, &ask);
+                let changed = changed.map(|(run_id, marker, left)| {
+                    tell_accepted(&mut writer, req_id.as_deref(), left);
+                    (run_id, marker)
+                });
                 reply_conversation_changed(data_dir, broker, &mut writer, &req_id, changed);
             }
             ClientRequest::BringBack { run_id, marker } => {
@@ -2230,7 +2260,8 @@ fn handle_client(
                 let saved = SqliteStore::open(&data_dir.join("state.db"))
                     .and_then(|store| store.reply_decision(id, &reply, now_ms()));
                 let response = match saved {
-                    Ok(()) => {
+                    Ok(left) => {
+                        tell_accepted(&mut writer, req_id.as_deref(), left);
                         send_decisions(data_dir, broker);
                         ServerMessage::Pong
                     }
@@ -2651,7 +2682,7 @@ fn prepare_start_run_options(
     data_dir: &Path,
     broker: &Arc<Mutex<Broker>>,
     project_root: PathBuf,
-    prompt: String,
+    prompt: UserText,
     provider: Option<ProviderId>,
     watchdog: Option<ProviderId>,
     no_review: bool,
@@ -2767,11 +2798,11 @@ fn bound_progress_for_wire(mut progress: RunProgress) -> RunProgress {
         ..
     } = &mut progress
     {
-        let (bounded, _) = crate::output_spill::truncate_wire_payload(
-            output,
-            crate::output_spill::DEFAULT_WIRE_LIMIT_BYTES,
-        );
-        *output = bounded;
+        let max = crate::output_spill::DEFAULT_WIRE_LIMIT_BYTES;
+        *output = match crate::private_run::is_private() {
+            true => crate::output_spill::truncate_between_words(output, max),
+            false => crate::output_spill::truncate_wire_payload(output, max).0,
+        };
     }
     progress
 }
@@ -3015,7 +3046,9 @@ where
 }
 
 fn resume_waiting_runs(data_dir: &Path, broker: &Arc<Mutex<Broker>>) {
-    let start = |run_id: &str| spawn_follow_run(data_dir, broker, run_id, String::new(), false);
+    let start = |run_id: &str| {
+        spawn_follow_run(data_dir, broker, run_id, UserText::default(), false).map(drop)
+    };
     if let Err(err) = resume_waiting_runs_with(data_dir, broker, crate::clock::now_ms(), start) {
         eprintln!("dingo: waiting runs could not go on: {err}");
     }
@@ -3079,7 +3112,7 @@ fn wake_run_with_pending_notices(
         broker,
         run_id,
         |data_dir, broker, run_id, prompt, no_review| {
-            spawn_follow_run(data_dir, broker, run_id, prompt, no_review)
+            spawn_follow_run(data_dir, broker, run_id, prompt.into(), no_review).map(drop)
         },
     )
 }
@@ -3392,7 +3425,7 @@ fn spawn_start_run(
     data_dir: &Path,
     broker: &Arc<Mutex<Broker>>,
     project_root: PathBuf,
-    prompt: String,
+    prompt: UserText,
     provider: Option<ProviderId>,
     watchdog: Option<ProviderId>,
     no_review: bool,
@@ -3406,7 +3439,7 @@ fn spawn_start_run(
     bot_id: Option<String>,
     trigger: Option<String>,
     meeting_draft: Option<String>,
-) -> Result<String, String> {
+) -> Result<(String, Option<u64>), String> {
     let max_parallel = ProjectConfig::load_from_dir(&project_root)
         .ok()
         .flatten()
@@ -3439,7 +3472,7 @@ fn spawn_start_run(
     if let Some(parent) = &parent_run_id {
         let store = SqliteStore::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
         let role = role_name.as_deref().unwrap_or("hunter");
-        crate::tools::refuse_to_pass_on(&store, parent, role, &prompt)?;
+        crate::tools::refuse_to_pass_on(&store, parent, role, prompt.typed())?;
     }
     let default_alpha = parent_run_id.is_none()
         && role_name
@@ -3463,9 +3496,7 @@ fn spawn_start_run(
         .map(|id| {
             let db = SqliteStore::open(&data_dir.join("state.db"))?;
             let rev = db.bot_snapshot(id, None)?;
-            if !is_bot_chat {
-                rev.check_project(&project_root)?;
-            }
+            rev.check_workspace(Some(data_dir), &project_root, is_bot_chat)?;
             Ok::<_, crate::store::StoreError>(rev)
         })
         .transpose()
@@ -3510,11 +3541,21 @@ fn spawn_start_run(
         options_tuple.0.actor.trigger = Some(kind);
     }
     let (mut options, provider_model, watchdog_model) = options_tuple;
+    // The parts are the words of real people, and nothing masks a file on its way to the agent.
+    if meeting_draft.is_some() && crate::private_view::is_private(data_dir, &options.project_root) {
+        return Err(crate::private_chat::ATTACHMENTS_REFUSED.to_owned());
+    }
+    // Here and not in the thread, so that whoever has typed the text hears of it.
+    let accepted = options.prompt.accept(data_dir, &options.project_root);
+    let accepted = accepted.map_err(|err| err.to_string())?;
+    let left = accepted.left();
+    options.prompt = accepted.into();
     let run_id = uuid::Uuid::new_v4().to_string();
     if let Some(draft) = &meeting_draft {
         let store = SqliteStore::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
+        let text = options.prompt.typed();
         options.prompt =
-            crate::draft_parts::hand_over(&store, data_dir, draft, &run_id, &options.prompt)?;
+            crate::draft_parts::hand_over(&store, data_dir, draft, &run_id, text)?.into();
     }
     let asked_id = run_id.clone();
     let thread_data_dir = data_dir.to_path_buf();
@@ -3538,7 +3579,7 @@ fn spawn_start_run(
             if let Some(draft) = &meeting_draft {
                 crate::draft_parts::forget(data_dir, draft);
             }
-            Ok(run_id)
+            Ok((run_id, left))
         }
         Ok(Err(err)) => {
             // A session on record keeps its files, also when its agent did not start.
@@ -3725,7 +3766,7 @@ fn spawn_workflow_run(
                     &thread_data_dir,
                     &thread_broker,
                     runner_project_root.clone(),
-                    prompt,
+                    prompt.into(),
                     effective_step.provider,
                     None,
                     effective_step.no_review,
@@ -3918,7 +3959,7 @@ fn spawn_retry_workflow_step(
                     &thread_data_dir,
                     &thread_broker,
                     runner_project_root.clone(),
-                    prompt,
+                    prompt.into(),
                     effective_step.provider,
                     None,
                     effective_step.no_review,
@@ -4126,7 +4167,7 @@ fn spawn_goal_run(
                     &thread_data_dir,
                     &thread_broker,
                     project_root.clone(),
-                    prompt,
+                    prompt.into(),
                     Some(resolved_provider),
                     None,
                     true,
@@ -4410,9 +4451,9 @@ fn spawn_follow_run(
     data_dir: &Path,
     broker: &Arc<Mutex<Broker>>,
     run_id_or_prefix: &str,
-    prompt: String,
+    prompt: UserText,
     no_review: bool,
-) -> Result<(), String> {
+) -> Result<Option<u64>, String> {
     let store = SqliteStore::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
     let run = store
         .find_run_by_prefix(run_id_or_prefix)
@@ -4426,6 +4467,10 @@ fn spawn_follow_run(
             run.status.as_str()
         ));
     }
+    // Here and not in the thread of the turn, so that whoever has typed the text hears of it.
+    let accepted = prompt.accept(data_dir, &run.project_root);
+    let accepted = accepted.map_err(|err| err.to_string())?;
+    let left = accepted.left();
     let config =
         ProjectConfig::load_for_new_run(&run.project_root, data_dir).map_err(|e| e.to_string())?;
     // Atomically verify the run is idle and reserve capacity BEFORE mutating the DB
@@ -4437,10 +4482,10 @@ fn spawn_follow_run(
         config.defaults.effective_max_concurrent_runs(),
     )?;
     prepare_follow(
-        data_dir, broker, store, run, config, guard, prompt, no_review,
+        data_dir, broker, store, run, config, guard, accepted, no_review,
     )?
     .start(None);
-    Ok(())
+    Ok(left)
 }
 
 /// A provider, and the model and effort to ask it for.
@@ -4468,7 +4513,7 @@ fn prepare_follow(
     run: RunRecord,
     config: ProjectConfig,
     guard: ActiveRunGuard,
-    prompt: String,
+    prompt: Accepted,
     no_review: bool,
 ) -> Result<NextTurn, String> {
     let cancel_flag = Arc::clone(&guard.cancel_flag);
@@ -4492,7 +4537,7 @@ fn prepare_follow(
     if let Some(id) = run.bot_id.as_deref() {
         let snapshot = store.bot_snapshot(id, None).map_err(|e| e.to_string())?;
         snapshot
-            .check_project(&run.project_root)
+            .check_workspace(Some(data_dir), &run.project_root, false)
             .map_err(|e| e.to_string())?;
         if run.parent_run_id.is_none() && Some(snapshot.id) != run.bot_revision_id {
             let settings = &snapshot.profile.routing;
@@ -4536,7 +4581,7 @@ fn prepare_follow(
     );
     let options = ContinueOptions {
         data_dir: data_dir.to_path_buf(),
-        follow_up_prompt: prompt,
+        follow_up_prompt: prompt.into(),
         watchdog: active_watchdog,
         max_retries: config.defaults.max_retries,
         max_tool_calls: config.defaults.max_tool_calls,
@@ -5420,10 +5465,16 @@ fn execute_take_back(
     data_dir: &Path,
     broker: &Arc<Mutex<Broker>>,
     ask: &TakeBack,
-) -> Result<(String, Option<i64>), String> {
+) -> Result<(String, Option<i64>, Option<u64>), String> {
     let (store, run) = session_to_change(data_dir, &ask.run_id)?;
+    // The chat of a private session has the texts as they were accepted.
+    let typed: Vec<&UserText> = ask.own.iter().chain(&ask.prompt).collect();
+    let accepted = crate::private_chat::accept_all(data_dir, &run.project_root, &typed);
+    let mut own = accepted.map_err(|err| err.to_string())?;
+    let prompt = ask.prompt.as_ref().and_then(|_| own.pop());
+    let left = prompt.as_ref().and_then(Accepted::left);
     let find = |run: &RunRecord| {
-        crate::rewind::Messages::find(&store, run, ask.before_seq, ask.seen_seq, &ask.own)
+        crate::rewind::Messages::find(&store, run, ask.before_seq, ask.seen_seq, &own)
             .map_err(|e| told(&e))
     };
     find(&run)?;
@@ -5438,9 +5489,9 @@ fn execute_take_back(
             .map_err(|e| told(&e))
     };
     let kept = |marker: i64| (!ask.restore_files).then_some(marker);
-    let Some(prompt) = ask.prompt.clone() else {
+    let Some(prompt) = prompt else {
         let marker = take_back(&run)?;
-        return Ok((run.id, kept(marker)));
+        return Ok((run.id, kept(marker), None));
     };
     let id = run.id.clone();
     let turn = prepare_follow(
@@ -5477,7 +5528,7 @@ fn execute_take_back(
             }
         }
     }
-    Ok((id, kept(marker)))
+    Ok((id, kept(marker), left))
 }
 
 fn execute_bring_back(
@@ -5742,6 +5793,9 @@ fn execute_delete(
         force,
     )?;
 
+    // First, since a session without its copy can still be deleted, and a copy without its session
+    // would stay for good.
+    let stays = crate::private_chat::delete_copy_of(&store, data_dir, &run)?;
     let name = run.display_name();
     let left = store
         .delete_run_rows(&run.id)
@@ -5761,6 +5815,7 @@ fn execute_delete(
         b.broadcast(&ServerMessage::Deleted {
             run_id: run.id,
             name,
+            stays: stays.map(str::to_owned),
         });
     }
     let snapshot = build_snapshot(data_dir, 200, broker);
@@ -6540,6 +6595,7 @@ mod tests {
             ServerMessage::Deleted {
                 run_id: "r1".to_owned(),
                 name: "Atlas".to_owned(),
+                stays: None,
             },
             ServerMessage::ApprovalRequested {
                 request: ApprovalRequest {
@@ -7693,7 +7749,7 @@ mod tests {
                 seen_seq: asked,
                 own: Vec::new(),
                 restore_files: false,
-                prompt: prompt.map(str::to_owned),
+                prompt: prompt.map(UserText::from),
                 no_review: true,
             };
             execute_take_back(&dir, &broker, &ask)
@@ -7706,7 +7762,7 @@ mod tests {
         assert!(!turn.is_finished());
 
         say("hunter", "said since the user looked");
-        let (_, marker) = ask(asked, None).unwrap();
+        let (_, marker, _) = ask(asked, None).unwrap();
         turn.join().unwrap();
         assert!(!said());
         assert!(broker.lock().unwrap().active_runs.is_empty());
@@ -7767,7 +7823,7 @@ mod tests {
                 seen_seq: asked,
                 own: Vec::new(),
                 restore_files,
-                prompt: Some("keep them".to_owned()),
+                prompt: Some("keep them".to_owned().into()),
                 no_review: true,
             };
             let case = format!("files: {restore_files}, early end: {ends_early}");
@@ -9336,7 +9392,7 @@ mod tests {
             let opencode = Some(ProviderId::OPENCODE);
             let (goal, solo) = ("g".to_owned(), Some("solo".to_owned()));
             [
-                spawn_follow_run(&data, &broker, "parent", "more".to_owned(), true),
+                spawn_follow_run(&data, &broker, "parent", "more".into(), true).map(drop),
                 spawn_goal_run(
                     &data,
                     &broker,
@@ -9586,5 +9642,197 @@ mod tests {
         }
         assert_eq!(discover_learning_projects(&data_dir, &store), vec![project]);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    mod private_project_permission {
+        use super::*;
+        use crate::private_run::tests::{Desk, REAL};
+        use crate::store::profiles::{Binding, BotChange, Profile, Revision};
+
+        fn restricted_alpha(projects: Vec<PathBuf>, archived: bool) -> Revision {
+            Revision {
+                id: 1,
+                bot_id: "alpha".into(),
+                version: 1,
+                author: "user".into(),
+                status: "active".into(),
+                profile: Profile {
+                    name: "Alpha".into(),
+                    role: "alpha".into(),
+                    avatar: String::new(),
+                    color: String::new(),
+                    instructions: String::new(),
+                    soul: String::new(),
+                    skills: Vec::new(),
+                    routing: Default::default(),
+                    ask: false,
+                    read_only: false,
+                    projects: projects
+                        .into_iter()
+                        .map(|root| Binding {
+                            root,
+                            instructions: String::new(),
+                            skills: Vec::new(),
+                        })
+                        .collect(),
+                    archived,
+                },
+                created_at_ms: 0,
+            }
+        }
+
+        fn save_restricted_alpha(store: &SqliteStore, roots: &[PathBuf]) {
+            let revision = store.bot_snapshot("alpha", None).unwrap();
+            let mut profile = revision.profile;
+            profile.projects = roots
+                .iter()
+                .cloned()
+                .map(|root| Binding {
+                    root,
+                    instructions: String::new(),
+                    skills: Vec::new(),
+                })
+                .collect();
+            store
+                .change_bot(
+                    &ActorContext::user(),
+                    BotChange::Save {
+                        id: "alpha".into(),
+                        base: Some(revision.id),
+                        profile: Box::new(profile),
+                    },
+                )
+                .unwrap();
+        }
+
+        fn alpha_run(id: &str, root: &Path, trigger: &str) -> RunRecord {
+            let mut run = sample_run(id, root);
+            run.role_name = "alpha".into();
+            run.bot_id = Some("alpha".into());
+            run.trigger = Some(trigger.into());
+            run
+        }
+
+        #[test]
+        fn restricted_alpha_checks_the_real_folder_of_a_private_workspace() {
+            let desk = Desk::new();
+            let data = desk.path("home/data");
+            let work = desk.work();
+            let real = desk.path(REAL);
+            let other = desk.path("project");
+
+            let allowed = restricted_alpha(vec![real.clone()], false);
+            allowed
+                .check_workspace(Some(&data), &work, false)
+                .expect("allowed real folder");
+            allowed
+                .check_workspace(Some(&data), &work, true)
+                .expect("allowed real folder with a bot chat trigger");
+            allowed
+                .check_project(&work)
+                .expect("allowed real folder without explicit data dir");
+
+            let copy_allowed = restricted_alpha(vec![work.clone()], false);
+            let err = copy_allowed
+                .check_workspace(Some(&data), &work, false)
+                .expect_err("the masked copy must not be the allowed folder");
+            assert!(
+                err.to_string().ends_with("project not enabled for bot"),
+                "{err}"
+            );
+            assert!(copy_allowed
+                .check_workspace(Some(&data), &work, true)
+                .is_err());
+            assert!(copy_allowed.check_project(&work).is_err());
+
+            let denied = restricted_alpha(vec![other.clone()], false);
+            let err = denied
+                .check_workspace(Some(&data), &work, false)
+                .expect_err("another project is not allowed");
+            assert!(!err.to_string().contains(REAL), "{err}");
+            assert!(denied.check_workspace(Some(&data), &work, true).is_err());
+            assert!(denied.check_project(&work).is_err());
+        }
+
+        #[test]
+        fn restricted_alpha_keeps_normal_sessions_and_refuses_invalid_records() {
+            let desk = Desk::new();
+            let data = desk.path("home/data");
+            let work = desk.work();
+            let real = desk.path(REAL);
+            let project = desk.path("project");
+
+            let allowed = restricted_alpha(vec![real.clone()], false);
+            allowed
+                .check_workspace(Some(&data), &real, false)
+                .expect("normal allowed project");
+            assert!(allowed
+                .check_workspace(Some(&data), &project, false)
+                .is_err());
+
+            let chat = data.join("bots/alpha/workspace");
+            fs::create_dir_all(&chat).unwrap();
+            allowed
+                .check_workspace(Some(&data), &chat, true)
+                .expect("normal bot chat workspace keeps its existing allowance");
+            assert!(allowed.check_workspace(Some(&data), &chat, false).is_err());
+
+            let record = data.join("private-vault/sessions/s1.json");
+            fs::write(&record, "{").unwrap();
+            for allow_chat in [false, true] {
+                let err = allowed
+                    .check_workspace(Some(&data), &work, allow_chat)
+                    .expect_err("a damaged record cannot pass");
+                let msg = err.to_string();
+                assert!(!msg.contains(REAL), "{msg}");
+                assert!(!msg.contains(&real.display().to_string()), "{msg}");
+                assert!(!msg.contains(&work.display().to_string()), "{msg}");
+            }
+            assert!(allowed.check_project(&work).is_err());
+
+            fs::remove_file(&record).unwrap();
+            assert!(allowed.check_workspace(Some(&data), &work, false).is_err());
+            assert!(allowed.check_workspace(Some(&data), &work, true).is_err());
+            assert!(allowed.check_project(&work).is_err());
+        }
+
+        #[test]
+        fn identity_and_follow_up_checks_use_the_private_real_folder() {
+            let desk = Desk::new();
+            let work = desk.work();
+            let real = desk.path(REAL);
+            let project = desk.path("project");
+
+            save_restricted_alpha(&desk.store, std::slice::from_ref(&real));
+            let mut allowed = alpha_run("private-allowed", &work, "user");
+            desk.store
+                .pin_identity(&mut allowed)
+                .expect("allowed private run");
+            desk.store.insert_run(&allowed).unwrap();
+            desk.store
+                .begin_bot_turn(&mut allowed, true)
+                .expect("allowed private turn");
+
+            let mut allowed_chat = alpha_run("private-chat-allowed", &work, "bot_chat");
+            desk.store
+                .pin_identity(&mut allowed_chat)
+                .expect("allowed private bot chat still checks its real folder");
+
+            save_restricted_alpha(&desk.store, &[project]);
+            let mut denied = alpha_run("private-denied", &work, "user");
+            let err = desk.store.pin_identity(&mut denied).unwrap_err();
+            assert!(!err.to_string().contains(REAL), "{err}");
+            let mut denied_chat = alpha_run("private-chat-denied", &work, "bot_chat");
+            assert!(desk.store.pin_identity(&mut denied_chat).is_err());
+            let mut denied_turn = alpha_run("private-turn-denied", &work, "user");
+            denied_turn.bot_revision_id = Some(allowed.bot_revision_id.unwrap());
+            assert!(desk.store.begin_bot_turn(&mut denied_turn, false).is_err());
+
+            let archived = restricted_alpha(vec![real], true);
+            assert!(archived
+                .check_workspace(Some(&desk.path("home/data")), &work, true)
+                .is_err());
+        }
     }
 }

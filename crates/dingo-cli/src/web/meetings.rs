@@ -12,6 +12,8 @@ use super::{
 mod attach;
 
 use dingo_core::notify::{self, NotificationEvent};
+use dingo_core::private_chat::ATTACHMENTS_REFUSED;
+use dingo_core::private_view::is_private;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
@@ -1039,6 +1041,9 @@ pub(super) fn read_file(data_dir: &Path, query: &str) -> (u16, String) {
         Err(err) => return err,
     };
     if let Some(chat) = query_param(query, "for") {
+        if super::is_for_private_draft(query) {
+            return (409, json_error(ATTACHMENTS_REFUSED));
+        }
         let used = query_param(query, "used").and_then(|bytes| bytes.parse().ok());
         return for_agent(data_dir, &resolved, &chat, used.unwrap_or(0));
     }
@@ -1063,7 +1068,10 @@ fn for_agent(data_dir: &Path, path: &Path, chat: &str, used: usize) -> (u16, Str
         Some(uuid::Uuid::new_v4().to_string())
     } else if dingo_core::draft_parts::is_draft(&store, chat) {
         Some(chat.to_owned())
-    } else if matches!(store.get_run(chat), Ok(Some(_))) {
+    } else if let Ok(Some(run)) = store.get_run(chat) {
+        if is_private(data_dir, &run.project_root) {
+            return (409, json_error(ATTACHMENTS_REFUSED));
+        }
         None
     } else {
         return (400, json_error("This session is not there any more"));

@@ -278,7 +278,7 @@ pub fn run_suite_with_adapter(
             data_dir: data_dir.to_path_buf(),
             parent_run_id: None,
             role_name: case.role.clone(),
-            prompt: case.prompt.clone(),
+            prompt: case.prompt.clone().into(),
             provider: provider_kind,
             watchdog: None,
             merge_policy: MergePolicy::ManualApproval,

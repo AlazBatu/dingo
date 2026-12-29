@@ -51,7 +51,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         data_dir: data.to_owned(),
         parent_run_id: None,
         role_name: "alpha".to_owned(),
-        prompt: "Go".to_owned(),
+        prompt: "Go".into(),
         provider: ProviderId::CLAUDE,
         watchdog: None,
         merge_policy: MergePolicy::ManualApproval,

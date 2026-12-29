@@ -237,6 +237,21 @@ impl ApprovalQueue {
     }
 }
 
+/// A text of the user on its way to the daemon.
+pub(crate) struct Unconfirmed {
+    pub(crate) req_id: String,
+    /// `None` for a new session.
+    pub(crate) run_id: Option<String>,
+    /// As the chat shows it, and as the queue would send it again.
+    pub(crate) text: String,
+    /// The session whose message box had it, or `None` for the box of a new one.
+    pub(crate) box_of: Option<String>,
+    /// What stood in that box, with the command.
+    pub(crate) typed: String,
+}
+
+const MAX_UNCONFIRMED: usize = 32;
+
 pub(crate) struct AttachState {
     pub(crate) project_root: PathBuf,
     pub(crate) data_dir: Option<PathBuf>,
@@ -322,8 +337,10 @@ pub(crate) struct AttachState {
     pub(crate) approval_scroll: usize,
     pub(crate) approval_rest: usize,
     pub(crate) approval_page: usize,
-    /// The last message sent and its session, until the daemon starts the turn.
-    pub(crate) unconfirmed: Option<(String, String)>,
+    /// The command or message that is being carried out, as it stood in the message box.
+    pub(crate) typed: Option<String>,
+    /// The texts that the daemon can still refuse, oldest first.
+    pub(crate) unconfirmed: VecDeque<Unconfirmed>,
     /// `/login` Connections overlay (adapter status + API keys); `None` when closed.
     pub(crate) login: Option<LoginState>,
     pub(crate) pending_approvals: ApprovalQueue,
@@ -445,7 +462,8 @@ impl AttachState {
             approval_scroll: 0,
             approval_rest: 0,
             approval_page: 0,
-            unconfirmed: None,
+            typed: None,
+            unconfirmed: VecDeque::new(),
             login: None,
             pending_approvals: ApprovalQueue::new(),
             questions: Questions::default(),
@@ -538,7 +556,48 @@ impl AttachState {
     /// silently dropping them. A broken pipe flips the client into the
     /// reconnect state.
     pub(crate) fn send_or_warn(&mut self, writer: &mut LocalStream, req: &ClientRequest) -> bool {
-        match send_request_checked(writer, req) {
+        self.send_with_id(writer, req, None)
+    }
+
+    /// Sends a request with `text` of the user for `run_id`, or for a new session. If the daemon
+    /// refuses this request, the text comes back.
+    pub(crate) fn send_text(
+        &mut self,
+        writer: &mut LocalStream,
+        req: &ClientRequest,
+        run_id: Option<&str>,
+        text: &str,
+    ) -> bool {
+        let req_id = crate::new_uuid_v4();
+        if !self.send_with_id(writer, req, Some(req_id.clone())) {
+            return false;
+        }
+        let run_id = run_id.map(str::to_owned);
+        let (box_of, typed) = match &self.typed {
+            Some(typed) => (self.draft_key_current(), typed.clone()),
+            None => (run_id.clone(), strip_directives(text).0),
+        };
+        self.unconfirmed.push_back(Unconfirmed {
+            req_id,
+            run_id,
+            text: text.to_owned(),
+            box_of,
+            typed,
+        });
+        // The daemon does not confirm a message for an ordinary session.
+        if self.unconfirmed.len() > MAX_UNCONFIRMED {
+            self.unconfirmed.pop_front();
+        }
+        true
+    }
+
+    fn send_with_id(
+        &mut self,
+        writer: &mut LocalStream,
+        req: &ClientRequest,
+        req_id: Option<String>,
+    ) -> bool {
+        match send_request_checked(writer, req, req_id) {
             Ok(()) => {
                 if self.status_msg.take().is_some() {
                     self.dirty = true;
@@ -794,7 +853,9 @@ impl AttachState {
 
     fn persist_queue(&self) {
         if let Some(ref data_dir) = self.data_dir {
-            theme::update_ui_state(data_dir, QUEUE_KEY, serde_json::json!(self.queued));
+            let mut kept = self.queued.clone();
+            kept.retain(|run_id, _| self.may_be_kept(run_id));
+            theme::update_ui_state(data_dir, QUEUE_KEY, serde_json::json!(kept));
         }
     }
 
@@ -816,23 +877,61 @@ impl AttachState {
         self.persist_queue();
     }
 
-    /// Puts a message that the daemon did not take in front of the waiting ones.
-    fn take_back_refused(&mut self, error: &str) {
-        let refused = error.contains("already active") || error.contains("cannot be continued");
-        let Some((run_id, text)) = self
-            .unconfirmed
-            .take_if(|(run_id, _)| refused && error.contains(run_id.as_str()))
-        else {
+    /// Gives a text back that the daemon did not take. A message for a session that is at work
+    /// waits in front of the others. One that a private session refused goes into the message box:
+    /// the queue would send it again and again.
+    fn take_back(&mut self, sent: Unconfirmed, error: &str) {
+        let is_busy = error.contains("already active") || error.contains("cannot be continued");
+        let not_sent = error.starts_with(private_chat::NOT_SENT);
+        let waits_for = sent.run_id.as_ref().filter(|_| is_busy && !not_sent);
+        if !not_sent && waits_for.is_none() {
             return;
-        };
-        if let Some(entries) = self.buffers.get_mut(&run_id) {
-            let sent = ChatEntry::User(text.clone());
-            if let Some(idx) = entries.iter().rposition(|entry| *entry == sent) {
+        }
+        if let Some(entries) = sent.run_id.as_ref().and_then(|id| self.buffers.get_mut(id)) {
+            let shown = ChatEntry::User(sent.text.clone());
+            if let Some(idx) = entries.iter().rposition(|entry| *entry == shown) {
                 entries.remove(idx);
             }
         }
-        self.queued.entry(run_id).or_default().push_front(text);
-        self.persist_queue();
+        if let Some(run_id) = waits_for {
+            let waiting = self.queued.entry(run_id.clone()).or_default();
+            waiting.push_front(sent.text);
+            self.persist_queue();
+            return;
+        }
+        let mut draft = TextInput::new();
+        draft.set_text(&sent.typed);
+        if self.draft_key_current() != sent.box_of {
+            self.session_drafts.entry(sent.box_of).or_insert(draft);
+        } else if self.input_buf.is_empty() {
+            self.input_buf = draft;
+        } else {
+            self.input_buf.insert_str(&format!("\n{}", sent.typed));
+        }
+    }
+
+    /// Whether what the user writes for `run_id`, or for a new session, may lie on the disk as it
+    /// was typed.
+    fn may_be_kept(&self, run_id: &str) -> bool {
+        let Some(data_dir) = &self.data_dir else {
+            return true;
+        };
+        // Every box can start something in the folder of this window.
+        if is_private(data_dir, &self.project_root) {
+            return false;
+        }
+        if run_id.is_empty() {
+            return true;
+        }
+        if let Some(run) = self.all_runs.iter().find(|run| run.id == run_id) {
+            return !is_private(data_dir, &run.project_root);
+        }
+        // Older than the list.
+        let run = crate::open_store(data_dir).and_then(|store| {
+            let run = store.get_run(run_id);
+            run.map_err(|err| err.to_string())
+        });
+        run.is_ok_and(|run| run.map_or(true, |run| !is_private(data_dir, &run.project_root)))
     }
 
     /// Fills the message box with a command. A draft that stood there can be brought back.
@@ -859,6 +958,7 @@ impl AttachState {
         drafts.insert(open, self.input_buf.as_str());
         // An API key must never reach the disk in plain text.
         drafts.retain(|_, text| !text.trim().is_empty() && !contains_secret_command(text));
+        drafts.retain(|run_id, _| self.may_be_kept(run_id));
         if let Some(ref data_dir) = self.data_dir {
             theme::update_ui_state(data_dir, DRAFTS_KEY, serde_json::json!(drafts));
         }
@@ -994,7 +1094,20 @@ impl AttachState {
         self
     }
 
+    /// Remembers what the user wrote for the open session.
     pub(crate) fn record_prompt_history(&mut self, prompt: &str) {
+        let is_kept = self.may_be_kept(&self.draft_key_current().unwrap_or_default());
+        self.remember_prompt(prompt, is_kept);
+    }
+
+    /// Remembers a note for a question that is gone, and with it the session it was for.
+    pub(crate) fn remember_note(&mut self, note: &str) {
+        let is_kept = self.all_runs.iter().all(|run| self.may_be_kept(&run.id));
+        self.remember_prompt(note, is_kept);
+    }
+
+    /// Only the memory of this window has it, unless it `is_kept`.
+    fn remember_prompt(&mut self, prompt: &str, is_kept: bool) {
         let trimmed = prompt.trim();
         if trimmed.is_empty() || contains_secret_command(trimmed) {
             return;
@@ -1005,7 +1118,7 @@ impl AttachState {
                 let excess = self.prompt_history.len() - 200;
                 self.prompt_history.drain(..excess);
             }
-            if let Some(ref data_dir) = self.data_dir {
+            if let Some(data_dir) = self.data_dir.as_ref().filter(|_| is_kept) {
                 append_prompt_history(data_dir, trimmed);
             }
         }
@@ -1115,6 +1228,24 @@ impl AttachState {
         self.list_top = 0;
     }
 
+    /// Takes what the daemon says. `req_id` is the request of this window that it answers.
+    pub(crate) fn apply_reply(
+        &mut self,
+        req_id: Option<&str>,
+        msg: ServerMessage,
+        writer: &mut LocalStream,
+    ) {
+        let sent = self
+            .unconfirmed
+            .iter()
+            .position(|sent| Some(sent.req_id.as_str()) == req_id)
+            .and_then(|at| self.unconfirmed.remove(at));
+        if let (Some(sent), ServerMessage::Error { message }) = (sent, &msg) {
+            self.take_back(sent, message);
+        }
+        self.apply_server_message(msg, writer);
+    }
+
     pub(crate) fn apply_server_message(&mut self, msg: ServerMessage, writer: &mut LocalStream) {
         match msg {
             ServerMessage::SessionToolResult { .. }
@@ -1122,6 +1253,11 @@ impl AttachState {
             | ServerMessage::Version { .. }
             | ServerMessage::Started { .. }
             | ServerMessage::CompactThresholdChanged { .. } => {}
+            ServerMessage::TextAccepted { left } => {
+                if let Some(notice) = private_chat::about_left(Some(left)) {
+                    self.set_banner(notice);
+                }
+            }
             ServerMessage::EffortChanged { effort, role } => {
                 let label = effort.map(|e| e.as_str()).unwrap_or("default");
                 match role {
@@ -1346,7 +1482,11 @@ impl AttachState {
                     self.auto_scroll = true;
                 }
             }
-            ServerMessage::Deleted { run_id, name } => {
+            ServerMessage::Deleted {
+                run_id,
+                name,
+                stays,
+            } => {
                 self.all_runs.retain(|r| r.id != run_id);
                 self.buffers.remove(&run_id);
                 self.diffs.remove(&run_id);
@@ -1360,7 +1500,10 @@ impl AttachState {
                     self.question = None;
                 }
                 self.rebuild_visible_runs(writer);
-                self.banner = Some(format!("Deleted session {name}"));
+                self.banner = Some(match stays {
+                    Some(stays) => format!("Deleted session {name}. {stays}"),
+                    None => format!("Deleted session {name}"),
+                });
             }
             ServerMessage::ApprovalRequested { request } => {
                 self.pending_approvals.push(request);
@@ -1623,7 +1766,6 @@ impl AttachState {
             ServerMessage::Usage { scope, rows } => push_usage_lines(self, scope, &rows),
             ServerMessage::Error { message } => {
                 self.awaiting_start = false;
-                self.take_back_refused(&message);
                 self.set_banner(format!("Error: {message}"));
                 self.push_error_entry(&message);
             }
@@ -1681,8 +1823,6 @@ impl AttachState {
                 self.active_run_ids.insert(run_id.to_owned());
                 self.loaded_runs.insert(run_id.to_owned());
                 self.turn_started.insert(run_id.to_owned(), Instant::now());
-                self.unconfirmed
-                    .take_if(|(sent_to, _)| sent_to.as_str() == run_id);
                 if let Some(parent) = parent_run_id {
                     let entries = self.buffers.entry(parent.clone()).or_default();
                     let agent = ChatEntry::Agent(run_id.to_owned());

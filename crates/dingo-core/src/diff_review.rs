@@ -905,9 +905,24 @@ pub fn load_diff_review(data_dir: &Path, run_id: &str) -> io::Result<DiffReviewS
     })
 }
 
+/// A private session has no branch and so no diff. Notes about one would keep what the user wrote.
+fn refuse_in_private(data_dir: &Path, run_id: &str) -> io::Result<()> {
+    let state = data_dir.join("state.db");
+    if !state.is_file() {
+        return Ok(());
+    }
+    let run = crate::store::SqliteStore::open(&state).and_then(|store| store.get_run(run_id));
+    let Some(run) = run.map_err(io::Error::other)? else {
+        return Ok(());
+    };
+    crate::private_chat::refuse_to_keep(data_dir, &run.project_root, "A review")
+        .map_err(io::Error::other)
+}
+
 /// Persists `state` atomically to `<data_dir>/diff-reviews/<run_id>.json`.
 pub fn save_diff_review(data_dir: &Path, state: &DiffReviewState) -> io::Result<()> {
     let path = review_file_path(data_dir, &state.run_id)?;
+    refuse_in_private(data_dir, &state.run_id)?;
     let json = serde_json::to_string_pretty(state).map_err(|err| {
         io::Error::new(
             io::ErrorKind::InvalidData,

@@ -724,6 +724,18 @@ pub fn end(run_id: &str) -> bool {
     end_jobs(|id, _| id == run_id) || kept.is_some()
 }
 
+/// Ends what an agent left running when its turn was over, so that its files are complete. A CLI
+/// that only waits for the next message stays.
+pub(crate) fn end_work(run_id: &str) {
+    end_jobs(|id, _| id == run_id);
+    let mut all = all();
+    let has_work = all.get(run_id).is_some_and(|kept| kept.has_work);
+    let ended = has_work.then(|| all.remove(run_id));
+    drop(all);
+    // Ending it can take a moment.
+    drop(ended);
+}
+
 /// Ends every CLI that works in `folder`, before the folder goes away or its files move.
 pub(crate) fn end_in(folder: &Path) {
     let folder = std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());

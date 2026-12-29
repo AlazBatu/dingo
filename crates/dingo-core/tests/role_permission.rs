@@ -171,7 +171,7 @@ fn follow_up() -> ClientRequest {
     ClientRequest::FollowOnce {
         run_id: "audit-1".to_owned(),
         message_id: "m1".to_owned(),
-        prompt: "now fix it".to_owned(),
+        prompt: "now fix it".into(),
         no_review: true,
     }
 }
@@ -200,7 +200,7 @@ fn a_session_mode_override_does_not_lift_a_read_only_role() {
         bot_id: None,
         trigger: None,
         project_root: fixture.repo(),
-        prompt: "audit".to_owned(),
+        prompt: "audit".into(),
         provider: Some(ProviderId::OPENCODE),
         watchdog: None,
         no_review: true,
