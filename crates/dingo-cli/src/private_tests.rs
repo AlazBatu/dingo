@@ -1795,11 +1795,8 @@ fn a_start_timeout_keeps_the_copy_protected() {
     let (session, work) = prepared_ready(&desk);
     let daemon = controlled_daemon(&desk.data);
     let body = private_start_body(&session, &desk.real).to_string();
-    let (status, answer) = crate::web::api_start_run_with_wait(
-        &desk.data,
-        &body,
-        std::time::Duration::from_millis(250),
-    );
+    let (status, answer) =
+        crate::web::api_start_run_wait(&desk.data, &body, std::time::Duration::from_millis(250));
     assert_eq!(status, 500, "{answer}");
     let answer: Value = serde_json::from_str(&answer).unwrap();
     let error = answer["error"].as_str().unwrap();
