@@ -332,7 +332,12 @@ fn no_tool_of_dingo_shows_what_is_private() {
     let _closed = enter_private_folders(place.closed());
     for (name, input) in &calls {
         let output = run(name, input);
-        assert!(!shows(&output) && !lists(&output), "{name}: {output}");
+        assert!(!output.contains(SECRET), "{name}: {output}");
+        // `cat` names the file that it was refused.
+        let refused = |line: &&str| line.starts_with("cat: Müşteri/liste.csv: ");
+        let rest: Vec<&str> = output.lines().filter(|line| !refused(line)).collect();
+        let rest = rest.join("\n");
+        assert!(!shows(&rest) && !lists(&rest), "{name}: {output}");
     }
     let written = run("write", &json!({"path": "Müşteri/new.txt", "content": "x"}));
     assert!(written.contains("private folder"), "{written}");
