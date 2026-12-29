@@ -759,6 +759,14 @@ fn what_cannot_be_masked_is_refused() {
             changed(sheet, "<c r=\"H3\" t=\"b\">", "<c r=\"H3\" t=\"d\">"),
         ),
         (
+            "cell in it is built in an unknown way",
+            changed(
+                sheet,
+                "<c r=\"H3\" t=\"b\">",
+                "<c r=\"H3\" t=\"inlineStr\">",
+            ),
+        ),
+        (
             "keep or multiply",
             changed(cache, "name=\"Tutar\"", "name=\"Maaş\""),
         ),
@@ -836,7 +844,8 @@ fn small_things_that_real_workbooks_have() {
             "<worksheet {MAIN}><sheetData><row r=\"2\"><c r=\"A2\" t=\"inlineStr\"><is><t>20</t></is></c>\
              <c r=\"B2\"><f>4*5</f><v>20</v></c><c r=\"C2\"><v>20</v></c>\
              <c r=\"D2\" t=\"inlineStr\"><is><t>Sheet2 B5</t></is></c>\
-             <c r=\"E2\" t=\"inlineStr\"><is><t>bir\r\niki</t></is></c><c r=\"F2\"/><c r=\"G2\"><v/></c></row></sheetData>\
+             <c r=\"E2\" t=\"inlineStr\"><is><t>bir\r\niki</t></is></c><c r=\"F2\"/><c r=\"G2\"><v/></c>\
+             <c r=\"H2\" t=\"inlineStr\"></c><c r=\"I2\" t=\"inlineStr\"/></row></sheetData>\
              <hyperlinks><hyperlink ref=\"D2\" location=\"'Sheet2'!B5\"/></hyperlinks></worksheet>"
         ),
     );

@@ -348,8 +348,9 @@ impl Cells<'_, '_> {
         let odd = children.iter().any(|at| !known(*at) && !blank(*at));
         if turn.masking()
             && (odd
-                || inline.is_some() != (kind == "inlineStr")
-                || inline.is_some() && value.is_some())
+                || inline.is_some() && kind != "inlineStr"
+                // Without both it is an empty text, which some programs write for an empty cell.
+                || value.is_some() && kind == "inlineStr")
         {
             return Err(Refusal::new("a cell in it is built in an unknown way"));
         }
