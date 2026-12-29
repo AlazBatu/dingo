@@ -370,11 +370,9 @@ def check_sidecar_binary(sidecar: Path, label: str) -> None:
         check_web_health(sidecar, env, cwd, label)
 
 
-def check_speech_helper(sidecar: Path) -> str | None:
-    """The macOS and Windows apps ship the dictation helper. Without a language installed it
-    exits with 3, which also proves that the packaged file is a program and not a placeholder."""
-    if sys.platform not in ("darwin", "win32"):
-        return None
+def check_speech_helper(sidecar: Path) -> str:
+    """Every app ships the dictation helper. Without a language installed it exits with 3, which
+    also proves that the packaged file is a program and not a placeholder."""
     helper = sidecar.with_name("dictation-tinyasr" + (".exe" if os.name == "nt" else ""))
     if not helper.is_file():
         raise SmokeFailure(f"speech helper not packaged: {helper}")

@@ -45,19 +45,16 @@ fn main() {
         panic!("Could not prepare the Dingo CLI sidecar: {error}");
     }
 
-    // Linux is left out: its web view does not record from the microphone.
-    if target.ends_with("-apple-darwin") || target.contains("-windows-") {
-        for relative in ["Cargo.toml", "Cargo.lock", "src", "vendor"] {
-            println!("cargo:rerun-if-changed=tinyasr-helper/{relative}");
-        }
-        bundle_rust_helper(
-            desktop_dir,
-            &binaries_dir,
-            target,
-            "tinyasr-helper",
-            "dictation-tinyasr",
-        );
+    for relative in ["Cargo.toml", "Cargo.lock", "src", "vendor"] {
+        println!("cargo:rerun-if-changed=tinyasr-helper/{relative}");
     }
+    bundle_rust_helper(
+        desktop_dir,
+        &binaries_dir,
+        target,
+        "tinyasr-helper",
+        "dictation-tinyasr",
+    );
 
     if target.contains("-windows-") {
         for relative in ["Cargo.toml", "Cargo.lock", "src"] {
