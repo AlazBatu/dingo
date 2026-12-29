@@ -9435,6 +9435,48 @@ def test_private_message_takes_no_meeting():
     assert not problems, problems
 
 
+def test_words_from_before_the_switch_stay_with_the_private_session():
+    """Text that waited in the new-session box and then went out privately is in no later ordinary draft."""
+    problems = []
+    with sync_playwright() as p:
+        browser = launch(p)
+        for ending in ("started", "failed elsewhere", "left"):
+            page, _, _, _ = meeting_desk(browser, problems)
+            answer_private_setup(page, [])
+            starts = []
+            page.route("**/api/runs", lambda route: starts.append(route) if route.request.method == "POST" else route.fallback())
+            box, vega = page.locator("#main-input"), page.locator('.run-row[data-run-id="vega"]')
+            page.click("#new-session-btn")
+            box.fill("Secret words")
+            vega.click()
+            expect(box).to_have_value("")
+            page.click("#new-session-btn")
+            expect(box).to_have_value("Secret words")
+            page.prepare()
+            if ending != "left":
+                box.press("Enter")
+                start = page.wait_for(starts)
+                assert start.request.post_data_json["private_session"] == "p1"
+            if ending == "started":
+                start.fulfill(status=201, json=dict(ok=True, run_id="orion", left=0))
+                expect(page.locator(".run-title")).to_have_text("Orion")
+            else:
+                vega.click()
+                expect(page.locator(".run-title")).to_have_text("Vega")
+                if ending == "failed elsewhere":
+                    start.fulfill(status=500, json=dict(error="the provider did not answer", not_sent=True))
+                    expect(page.locator(".toast", has_text="the provider did not answer")).to_have_count(1)
+            page.click("#new-session-btn")
+            expect(page.locator("#private-toggle")).to_have_attribute("aria-pressed", "false")
+            expect(box, ending).to_have_value("")
+            vega.click()
+            page.click("#new-session-btn")
+            expect(box, ending).to_have_value("")
+            page.close()
+        browser.close()
+    assert not problems, problems
+
+
 def test_private_dictation_ends_with_its_draft():
     """What is said for a private message never lands in the next ordinary one."""
     problems = []

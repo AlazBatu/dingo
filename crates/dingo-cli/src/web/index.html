@@ -8443,21 +8443,19 @@
       if (key === draftKey) return;
       forgetPromptWalk();
       var editor = document.getElementById('main-input');
-      /* The words for a private session wait with it, so that no ordinary one gets them. */
+      /* `drafts` has only what is in no open box: a copy left there would come back in a later message.
+         The words for a private session wait with it, so that no ordinary one gets them. */
       var held = privatePrep && privatePrep.on ? privatePrep : null;
-      if (begun) {
-        drafts.set(key, editor.value);
-        if (!held) drafts.delete(draftKey);
-      } else {
+      if (!begun) {
         if (!held || draftKey !== null) drafts.set(draftKey, editor.value);
         else if (editor.value) held.heldText = editor.value;
-        if (!held || key !== null) editor.value = drafts.get(key) || '';
-        else {
+        if (held && key === null) {
           editor.value = held.heldText || '';
           held.heldText = '';
           if (editor.value) held.restoredText = editor.value;
-        }
+        } else editor.value = drafts.get(key) || '';
       }
+      if (!held || key !== null) drafts.delete(key);
       draftKey = key;
       growInput(editor);
       drawDictation();
