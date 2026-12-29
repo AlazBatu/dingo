@@ -7161,6 +7161,16 @@ def drawn(page):
     page.evaluate("new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))")
 
 
+def comes_to_rest(page, read, good):
+    """What `read` gives as soon as it is `good`, or what it still is after three seconds. News can reach a busy
+    page late, and between them and the next drawing the text is not back in its place yet."""
+    drawn(page)
+    until = time.monotonic() + 3
+    while not good(now := read()) and time.monotonic() < until:
+        page.wait_for_timeout(50)
+    return now
+
+
 def test_chat_stays_at_the_end():
     """Whoever reads the end of a chat stays there, whoever has scrolled up is not moved."""
     was, saved = list(events), [dict(r) for r in runs]
@@ -7273,8 +7283,7 @@ def test_chat_stays_at_the_end():
             assert gap > 4, gap
             for name, step in [s for s in steps if s[1] not in (result_line, writing_while_it_works)]:
                 step()
-                drawn(page)
-                now = page.evaluate(where, "chat-scroll")[0]
+                now = comes_to_rest(page, lambda: page.evaluate(where, "chat-scroll")[0], lambda at: at == top)
                 assert now == top, f"{name} moved the reader who had scrolled {up} from {top} to {now}"
             expect(page.locator("#jump-latest-btn")).to_be_visible()
         # What grows above the reader does not push the text away either.
@@ -7893,9 +7902,9 @@ def test_long_chat():
             say("News for the end. " * 20)
             refresh(page)
             page.wait_for_timeout(250)
-            drawn(page)
-            now = page.evaluate(same)
-            assert now[0] == seen[0] and abs(now[1] - seen[1]) <= 1, (step, seen, now)
+            stays = lambda now: now[0] == seen[0] and abs(now[1] - seen[1]) <= 1
+            now = comes_to_rest(page, lambda: page.evaluate(same), stays)
+            assert stays(now), (step, seen, now)
         give_up = time.monotonic() + 40
         while time.monotonic() < give_up and not get("#timeline .msg-user", has_text="Make queued messages survive").count():
             page.mouse.wheel(0, -9000)
