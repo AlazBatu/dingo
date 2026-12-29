@@ -432,7 +432,31 @@ fn retry_start(app: tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// WebKitGTK hides `navigator.mediaDevices` from pages until this setting is on. It belongs to the
+/// window, so the pages that replace the start page have it too. WebRTC stays off.
+#[cfg(target_os = "linux")]
+fn turn_on_microphone(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    use webkit2gtk::{SettingsExt, WebViewExt};
+    window.with_webview(|webview| {
+        if let Some(settings) = webview.inner().settings() {
+            settings.set_enable_media_stream(true);
+        }
+    })
+}
+
+/// WebKitGTK lets PulseAudio choose how much sound comes at once. That can be two seconds, of which
+/// the page then hears half a second. PipeWire is not affected.
+#[cfg(target_os = "linux")]
+fn ask_for_sound_in_small_pieces() {
+    const NAME: &str = "PULSE_LATENCY_MSEC";
+    if env::var_os(NAME).is_none() {
+        env::set_var(NAME, "60");
+    }
+}
+
 fn main() {
+    #[cfg(target_os = "linux")]
+    ask_for_sound_in_small_pieces();
     #[cfg(unix)]
     runtime::install_termination_signal_handlers();
     let shared: Shared = Arc::new(Mutex::new(Inner::default()));
@@ -447,7 +471,8 @@ fn main() {
             // The window shows only Dingo's own page, which asks for the microphone when you
             // press the dictation button. macOS and Windows still apply their own privacy
             // setting. The web view would ask a second time, on macOS after every start, and on
-            // Windows its question can stay unseen and leave the button waiting.
+            // Windows its question can stay unseen and leave the button waiting. On Linux it
+            // would not ask at all, but refuse.
             PermissionKind::Microphone => PermissionResponse::Allow,
             _ => PermissionResponse::Default,
         })
@@ -455,12 +480,15 @@ fn main() {
             // Built here, not from the configuration, to say what a link to a web page does.
             // Without a handler nothing happens on macOS.
             let config = &app.config().app.windows[0];
-            WebviewWindowBuilder::from_config(app.handle(), config)?
+            #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+            let window = WebviewWindowBuilder::from_config(app.handle(), config)?
                 .on_new_window(|url, _| {
                     runtime::open_in_browser(url.as_str());
                     NewWindowResponse::Deny
                 })
                 .build()?;
+            #[cfg(target_os = "linux")]
+            turn_on_microphone(&window)?;
             spawn_attempt(app.handle().clone(), Arc::clone(&setup_shared));
             Ok(())
         })

@@ -181,8 +181,8 @@ cargo test --manifest-path desktop/meeting-capture-win/Cargo.toml
 - No Developer ID signing, notarization or auto-update yet. macOS bundles are signed ad hoc.
 - The Linux packages are built and smoke-tested in CI, but nobody has used the
   app on a real Linux computer yet.
-- Speech recognition and recording of meetings ship with the macOS and Windows
-  apps, not with the Linux packages.
+- The Linux packages have dictation, but no recording of meetings, and Dingo does
+  not turn off the sound of the computer while you dictate.
 - The Windows recorder (`meeting-capture-win`) hears what the default output
   device plays. A call on another device is not recorded.
 - The web UI itself lives in `crates/dingo-cli/src/web/index.html` and is

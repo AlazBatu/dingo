@@ -1,5 +1,5 @@
 //! Whether the sound of this computer is on, and how to turn it off. Each system has its own
-//! `Speaker`; `dictation` decides when to use it. Linux has none yet, because it has no dictation.
+//! `Speaker`; `dictation` decides when to use it. Linux has none yet.
 
 /// The device that plays the sound, usually speakers or headphones.
 pub(super) trait Output: Sized {

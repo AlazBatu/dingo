@@ -83,7 +83,10 @@ jobs:
             libwebkit2gtk-4.1-dev \
             libxdo-dev \
             patchelf \
-            wget
+            pulseaudio \
+            wget \
+            xauth \
+            xvfb
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -237,6 +240,18 @@ jobs:
       - name: Install voice packs with the packaged app (Windows)
         if: runner.os == 'Windows'
         run: python scripts/ci/probe_voice.py --dingo desktop/target/release/dingo.exe
+
+      - name: Install voice packs with the packaged app (Linux)
+        if: runner.os == 'Linux'
+        run: python scripts/ci/probe_voice.py --dingo "$DINGO_DEB_EXTRACT/usr/bin/dingo"
+
+      # The AppImage has a WebKitGTK and GStreamer of its own, so it is checked by itself.
+      - name: Hear the microphone in the packaged apps (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          python scripts/ci/probe_microphone.py "$DINGO_DEB_EXTRACT/usr/bin/dingo-desktop"
+          python scripts/ci/probe_microphone.py desktop/target/release/bundle/appimage/*.AppImage
 
       - name: Collect DMG
         if: runner.os == 'macOS'

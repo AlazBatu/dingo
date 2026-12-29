@@ -31,9 +31,13 @@ ports, and a closed loopback update URL so nothing touches the network.
   limits `PATH` to that prefix, and runs the CLI plus the web server from an
   empty directory outside the repository.
 
-Voice packs: `package.yml` also runs `scripts/ci/probe_voice.py` with the packaged macOS and
-Windows apps. It installs a language and read aloud with only the folders of the operating system
+Voice packs: `package.yml` also runs `scripts/ci/probe_voice.py` with the packaged app on
+every system. It installs a language and read aloud with only the folders of the operating system
 on `PATH`, reads a sentence aloud and dictates it back.
+
+Microphone on Linux: `package.yml` runs `scripts/ci/probe_microphone.py` with the packaged app from
+the `.deb` and with the AppImage. The app opens a test page on a virtual screen, and the page has to
+hear a tone from a virtual microphone.
 
 Local helper checks (host):
 
@@ -64,7 +68,8 @@ Inputs:
 - Tauri CLI v2 (the published build, pinned in `scripts/ci/install_tauri_cli.py`, installed by the workflow).
 - Linux: `build-essential`, `curl`, `file`, `libayatana-appindicator3-dev`,
   `librsvg2-dev`, `libssl-dev`, `libwebkit2gtk-4.1-dev`, `libxdo-dev`,
-  `patchelf`, `wget` (Ubuntu 24.04 package names, installed by the workflow).
+  `patchelf`, `wget`, and `pulseaudio`, `xauth`, `xvfb` for the microphone check
+  (installed by the workflow).
 - macOS: Xcode Command Line Tools; `codesign`, `xcrun stapler`, `spctl`, `hdiutil`.
 - Windows: MSVC toolchain, WebView2 runtime, NSIS/signtool support used by Tauri.
 - Tauri's `externalBin` sidecar setup lives in `desktop/` (owned by the desktop

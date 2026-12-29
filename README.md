@@ -339,7 +339,7 @@ Core Dingo stays lightweight — **zero voice models are bundled or downloaded u
   <img src="assets/readme/voice-packs.png" alt="Dingo Modular Voice Packs" width="960" />
 </div>
 
-- **75 local speech languages (macOS and Windows desktop app):** Auto-detects your system language and downloads only the compact packs you select (~31 MB each via TinyASR, verified by SHA-256).
+- **75 local speech languages (desktop app):** Auto-detects your system language and downloads only the compact packs you select (~31 MB each via TinyASR, verified by SHA-256).
 - **Dual-channel Meeting Assistant (macOS and Windows desktop app):** Captures your microphone and remote call audio in parallel (`AVAudioEngine` and Core Audio on macOS 14.4 or later, `ScreenCaptureKit` before that, WASAPI on Windows). When the call plays on open speakers, lines that the microphone picked up twice are dropped; macOS also cancels the echo of the built-in speakers. On Windows the call has to play on the default output device.
 - **Speaker identification & Custom words:** Optional on-device speaker labeling (`Speaker 1`, `Speaker 2`, clickable rename across the note — 25 MB Apache-2.0 WeSpeaker model) plus custom vocabulary biasing for product names, acronyms, and teammates.
 - **One-click Summarize:** Pick any bot and launch a clean, isolated chat session pre-loaded with the meeting transcript — or attach any meeting note in any chat via `@`.

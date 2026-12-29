@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Installs the voice packs through a real `dingo web`, has Dingo read a Turkish sentence aloud
-and dictates that recording back, once live while it plays and once as a whole. On macOS and Windows.
+and dictates that recording back, once live while it plays and once as a whole. On macOS, Windows and Linux.
 
 It downloads about 500 MB, so only `package.yml` runs it, not every pull request. Run it by hand
 after a change to `voice_packs.rs`, `tts.rs`, `dictation.rs` or the helper:
