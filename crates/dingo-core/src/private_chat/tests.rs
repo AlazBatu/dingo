@@ -686,6 +686,7 @@ fn the_daemon_masks_every_way_in() {
         message_id: "m1".to_owned(),
         prompt: format!("Sırada {KAAN}").into(),
         no_review: true,
+        written_ms: None,
     });
     assert_eq!(left(&follow.unwrap()), Some(0));
     done(&id);

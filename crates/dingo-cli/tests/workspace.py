@@ -8241,6 +8241,183 @@ def test_a_line_draws_the_sent_message():
     assert not problems, problems
 
 
+def test_an_assumed_question_leaves_the_chat_when_the_user_writes_on():
+    """Only a message written after the question counts, and it is no answer: the question stays under "Needs you"."""
+    saved, count, problems = [dict(r) for r in runs], len(events), []
+    clock = lambda: int(time.time() * 1000)
+    recorded, follows, held_follows, held_lists = [], [], [], []
+    hold = dict(follow=False, lists=False)
+
+    def ask(id, status):
+        time.sleep(.01)
+        body = dict(title=f"Which language, {id}?", recommended="en", reversible=True, options=[
+            dict(id="en", label="English"), dict(id="tr", label="Turkish")])
+        waiting_decisions.append(dict(decision(id, "question", body, status), run_id="zephyr", created_ms=clock()))
+        time.sleep(.01)
+
+    def record(role, text, written):
+        recorded.append(dict(seq=count + 1 + len(recorded), role=role, created_at_ms=clock(),
+                             written=written, event=dict(type="text_delta", text=text)))
+
+    def said_since(asked):
+        """As the store works it out from the events."""
+        return any(e["role"] == "user" and e["written"] > asked["created_ms"] for e in recorded)
+
+    def handler(route):
+        url = route.request.url
+        path = url.split("?")[0]
+        if path.endswith("/zephyr/follow"):
+            body = route.request.post_data_json
+            follows.append(body)
+            if hold["follow"]:
+                return held_follows.append(route)
+            record("user", body["prompt"], clock() - body.get("waited_ms", 0))
+        if path.endswith("/api/status"):
+            for one in waiting_decisions:
+                if one["status"] == "assumed":
+                    one["said_since"] = said_since(one)
+            if hold["lists"]:
+                return held_lists.append((route, [dict(one) for one in waiting_decisions]))
+        if path.endswith("/zephyr/events"):
+            after = int(url.split("after=")[1].split("&")[0]) if "after=" in url else -1
+            return route.fulfill(json=dict(events=[e for e in events + recorded if e["seq"] > after], truncated=False))
+        respond(route)
+
+    with sync_playwright() as p:
+        browser = launch(p)
+        page = browser.new_page(viewport={"width": 1360, "height": 860}, reduced_motion="reduce")
+        page.set_default_timeout(5000)
+        keep_errors(page, problems)
+        page.route("**/*", handler)
+        page.goto(PRIVATE_LINK)
+        expect(page.locator(".run-title")).to_have_text("Zephyr")
+        card = lambda id: page.locator(f'#run-decisions .decision[data-decision="{id}"]')
+
+        def news(**change):
+            runs[1].update(updated_at_ms=runs[1]["updated_at_ms"] + 1, **change)
+            with page.expect_response(lambda r: r.url.endswith("/api/status")):
+                refresh(page)
+            page.wait_for_timeout(200)
+
+        def watch(id):
+            """A card that comes back is gone again with the next list, so only a watcher sees it."""
+            page.evaluate("""id => {
+                window.cameBack = false;
+                new MutationObserver(() => {
+                    if (document.querySelector(`#run-decisions [data-decision="${id}"]`)) window.cameBack = true;
+                }).observe(document.getElementById('run-decisions'), { childList: true });
+            }""", id)
+
+        def send(text):
+            page.fill("#main-input", text)
+            page.press("#main-input", "Enter")
+            page.wait_for_timeout(150)
+
+        # Written before the question, and it waits until the agent is free.
+        send("Go on")
+        expect(page.locator("#timeline .msg-user", has_text="Go on").locator(".msg-wait")).to_be_visible()
+        ask(21, "assumed")
+        ask(22, "open")
+        news()
+        expect(card(21)).to_be_visible()
+        news(status="completed")
+        assert [f["prompt"] for f in follows] == ["Go on"], follows
+        news()
+        expect(page.locator("#timeline .msg-user", has_text="Go on").locator(".msg-wait")).to_have_count(0)
+        expect(card(21)).to_be_visible()
+
+        # What Dingo and the agents say is not from the user.
+        record("system", "[answer to question #7] Which days?", clock())
+        record("system", "[subagent notification] Terra (0a1b) finished with status completed.", clock())
+        record("alpha", "Terra is done.", clock())
+        news(status="completed")
+        expect(card(21)).to_be_visible()
+
+        # Refused words did not arrive, so the question comes back with them.
+        hold["follow"] = True
+        send("Use another one")
+        expect(card(21)).to_have_count(0)
+        held_follows.pop().fulfill(status=400, json=dict(error="Your text was not sent.", not_sent=True))
+        expect(page.locator("#main-input")).to_have_value("Use another one")
+        expect(card(21)).to_be_visible()
+
+        # The card goes with the message, and stays away while a list from before it still arrives.
+        send("No, take Turkish")
+        expect(card(21)).to_have_count(0)
+        expect(card(22)).to_be_visible()
+        watch(21)
+        news()
+        expect(card(21)).to_have_count(0)
+        hold.update(follow=False, lists=True)
+        refresh(page)
+        page.wait_for_timeout(200)
+        record("user", "No, take Turkish", clock())
+        held_follows.pop().fulfill(json=dict(ok=True))
+        runs[1].update(updated_at_ms=runs[1]["updated_at_ms"] + 1, status="completed")
+        page.evaluate("document.getElementById('refresh-btn').click()")
+        page.wait_for_timeout(700)
+        expect(page.locator("#timeline .msg-user", has_text="No, take Turkish")).to_have_count(1)
+        hold["lists"] = False
+        while held_lists:
+            route, rows = held_lists.pop(0)
+            route.fulfill(json=dict(daemon_running=True, cwd="/work/dingo", permission_mode="auto", git_hash="629a8a8",
+                                    pending_approvals=[], waiting_decisions=rows))
+        page.wait_for_timeout(200)
+        assert not page.evaluate("cameBack")
+        expect(card(21)).to_have_count(0)
+        expect(card(22)).to_be_visible()
+
+        # Not after a reload, and not after a look at another session.
+        page.reload()
+        expect(page.locator(".run-title")).to_have_text("Zephyr")
+        expect(card(22)).to_be_visible()
+        expect(card(21)).to_have_count(0)
+        page.locator('.run-row[data-run-id="vega"], .run-row').filter(has_text="Vega").first.click()
+        expect(page.locator(".run-title")).to_have_text("Vega")
+        page.locator(".run-row").filter(has_text="Zephyr").first.click()
+        expect(card(22)).to_be_visible()
+        expect(card(21)).to_have_count(0)
+
+        # Nobody has answered it, so it can still be changed where such questions wait.
+        assert not [path for path, _ in posts if "/api/decisions/" in path], posts
+        page.click("#tab-waiting")
+        group = page.locator(".waiting-group").filter(has=page.locator("h2", has_text="Still open to change"))
+        group.get_by_role("button", name="Look again").click()
+        late = page.locator('#waiting-list .decision[data-decision="21"]')
+        expect(late.get_by_role("button", name="Keep it")).to_be_visible()
+        late.locator('.choice[data-option="tr"]').click()
+        late.get_by_role("button", name="Change it").click()
+        expect(late).to_have_count(0)
+        assert last_post("/api/decisions/21")[1]["options"] == ["tr"]
+        to_chat(page)
+
+        # "Keep it" takes the card away for good, also when an older list comes after the answer.
+        ask(23, "assumed")
+        news()
+        expect(card(23)).to_be_visible()
+        hold["lists"] = True
+        refresh(page)
+        page.wait_for_timeout(200)
+        assert held_lists
+        hold["lists"] = False
+        card(23).get_by_role("button", name="Keep it").click()
+        expect(card(23)).to_have_count(0)
+        assert last_post("/api/decisions/23")[1] == dict(action="accept")
+        watch(23)
+        while held_lists:
+            route, rows = held_lists.pop(0)
+            route.fulfill(json=dict(daemon_running=True, cwd="/work/dingo", permission_mode="auto", git_hash="629a8a8",
+                                    pending_approvals=[], waiting_decisions=rows))
+        page.wait_for_timeout(200)
+        assert not page.evaluate("cameBack")
+        expect(card(23)).to_have_count(0)
+        browser.close()
+    waiting_decisions.clear()
+    runs[:] = saved
+    forget_requests()
+    assert not problems, problems
+
+
 def test_sent_message_when_the_answer_fails():
     """A lost answer never sends a message twice, never holds up the next one, and a stop never hides one."""
     saved, count, problems = [dict(r) for r in runs], len(events), []

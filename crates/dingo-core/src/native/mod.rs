@@ -524,11 +524,10 @@ fn heard() -> Vec<String> {
         return Vec::new();
     };
     let messages = crate::inbox::take_from_user(&ctx.data_dir, &ctx.run_id);
-    let texts: Vec<String> = messages.into_iter().map(|message| message.body).collect();
-    for text in &texts {
-        crate::adapter::show_as_the_users(&ctx, text);
+    for message in &messages {
+        crate::adapter::show_as_the_users(&ctx, message);
     }
-    texts
+    messages.into_iter().map(|message| message.body).collect()
 }
 
 struct Session {

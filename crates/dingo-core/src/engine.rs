@@ -4774,10 +4774,7 @@ pub fn continue_run(
     }
     let mut user_follow_up = follow_up.text().to_owned();
     for message in &late {
-        let event = AgentEvent::TextDelta {
-            text: message.body.clone(),
-        };
-        store.append_event(&run.id, seq, "user", &event)?;
+        store.append_written(&run.id, seq, &message.body, Some(message.created_at_ms))?;
         seq += 1;
         user_follow_up = format!("{user_follow_up}\n\n{}", message.body)
             .trim()
@@ -6221,6 +6218,19 @@ mod tests {
         assert_eq!(first.session_id.as_deref(), Some("sess-provider-1"));
         assert_eq!(first.status, RunStatus::Completed);
 
+        // A question between the time the message was written and the time it arrives.
+        let ask = |now: i64| {
+            let question = serde_json::json!({"title":"Which language?","recommended":"en","reversible":true,
+                "options":[{"id":"en","label":"English"},{"id":"tr","label":"Turkish"}]});
+            let mut features = crate::features::Features::default();
+            let change = serde_json::json!({"id":crate::features::QUESTIONS,"options":{"no_answer":"continue"}});
+            (features.change(&serde_json::from_value(change).unwrap())).unwrap();
+            (store.decision_tool(&first.id, "ask_user", question, &features, now)).unwrap();
+        };
+        let written = now_ms() - 60_000;
+        ask(written - 1);
+        ask(written + 1);
+
         let second = continue_run(
             &store,
             &first.id,
@@ -6228,7 +6238,7 @@ mod tests {
             None,
             &ContinueOptions {
                 data_dir: data_dir.0.clone(),
-                follow_up_prompt: "Continue".into(),
+                follow_up_prompt: UserText::from("Continue").written_at(Some(written)),
                 watchdog: None,
                 max_retries: 0,
                 max_tool_calls: 80,
@@ -6262,6 +6272,10 @@ mod tests {
         assert_eq!(events[6].role, "user");
         let seqs: Vec<i64> = events.iter().map(|e| e.seq).collect();
         assert_eq!(seqs, (0..11).collect::<Vec<i64>>());
+        // Newest first: the later question was not there yet when the user wrote.
+        let asked = store.waiting_decisions().unwrap();
+        let said: Vec<_> = asked.iter().map(|one| &one["said_since"]).collect();
+        assert_eq!(said, [false, true]);
     }
 
     #[test]

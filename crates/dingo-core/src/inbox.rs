@@ -230,6 +230,18 @@ pub fn enqueue_from_user(
 pub const FROM_USER: &str = "steer-";
 /// The same for what the lead of a subagent wrote, which takes the same way.
 pub(crate) const FROM_LEAD: &str = "steer-lead-";
+/// How the text of such a message begins, also in the chat of the subagent.
+pub(crate) const LEAD_SAYS: &str = "From the agent that gave you this task:\n";
+
+/// Whether something the user wrote after `since_ms` still waits for the run.
+pub(crate) fn holds_word_of_the_user(data_dir: &Path, run_id: &str, since_ms: i64) -> bool {
+    let is_later = |message: &InboxMessage| {
+        message.id.contains(FROM_USER)
+            && !message.id.contains(FROM_LEAD)
+            && message.created_at_ms > since_ms
+    };
+    load_inbox(data_dir, run_id).is_ok_and(|state| state.messages.iter().any(is_later))
+}
 
 /// Removes and returns what the user wrote to a working agent, oldest first.
 pub(crate) fn take_from_user(data_dir: &Path, run_id: &str) -> Vec<InboxMessage> {

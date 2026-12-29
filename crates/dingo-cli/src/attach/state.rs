@@ -243,11 +243,40 @@ pub(crate) struct Unconfirmed {
     /// `None` for a new session.
     pub(crate) run_id: Option<String>,
     /// As the chat shows it, and as the queue would send it again.
-    pub(crate) text: String,
+    pub(crate) message: Waiting,
     /// The session whose message box had it, or `None` for the box of a new one.
     pub(crate) box_of: Option<String>,
     /// What stood in that box, with the command.
     pub(crate) typed: String,
+}
+
+/// A message that waits for its session to be free, and when the person wrote it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Waiting {
+    pub(crate) text: String,
+    pub(crate) written_ms: i64,
+}
+
+impl Waiting {
+    pub(crate) fn now(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            written_ms: dingo_core::store::now_ms(),
+        }
+    }
+
+    fn kept(&self) -> serde_json::Value {
+        serde_json::json!({"text": self.text, "written_ms": self.written_ms})
+    }
+
+    /// Reads [`Self::kept`]. An older build kept only the text.
+    fn read(kept: &serde_json::Value) -> Option<Self> {
+        let text = kept.as_str().or_else(|| kept["text"].as_str())?;
+        Some(Self {
+            text: text.to_owned(),
+            written_ms: kept["written_ms"].as_i64().unwrap_or(0),
+        })
+    }
 }
 
 const MAX_UNCONFIRMED: usize = 32;
@@ -315,7 +344,7 @@ pub(crate) struct AttachState {
     /// The next message asks for a plan and forbids changes.
     pub(crate) plan_first: bool,
     /// Messages waiting for the running turn of their session to end.
-    pub(crate) queued: HashMap<String, VecDeque<String>>,
+    pub(crate) queued: HashMap<String, VecDeque<Waiting>>,
     /// When the turn that runs now was started, as far as this window saw it.
     pub(crate) turn_started: HashMap<String, Instant>,
     /// Ctrl+C was pressed once with nothing to stop.
@@ -580,7 +609,16 @@ impl AttachState {
         self.unconfirmed.push_back(Unconfirmed {
             req_id,
             run_id,
-            text: text.to_owned(),
+            message: Waiting {
+                text: text.to_owned(),
+                written_ms: match req {
+                    ClientRequest::FollowOnce {
+                        written_ms: Some(ms),
+                        ..
+                    } => *ms,
+                    _ => dingo_core::store::now_ms(),
+                },
+            },
             box_of,
             typed,
         });
@@ -838,23 +876,27 @@ impl AttachState {
         self.queued
             .entry(run_id.to_owned())
             .or_default()
-            .push_back(text);
+            .push_back(Waiting::now(text));
         self.persist_queue();
     }
 
     /// Takes the newest waiting message of the open session back into the message box.
     pub(crate) fn unqueue_message(&mut self) -> Option<String> {
         let run_id = self.selected_run_id()?;
-        let text = self.queued.get_mut(&run_id)?.pop_back();
+        let text = self.queued.get_mut(&run_id)?.pop_back()?.text;
         self.queued.retain(|_, waiting| !waiting.is_empty());
         self.persist_queue();
-        text
+        Some(text)
     }
 
     fn persist_queue(&self) {
         if let Some(ref data_dir) = self.data_dir {
-            let mut kept = self.queued.clone();
-            kept.retain(|run_id, _| self.may_be_kept(run_id));
+            let kept: HashMap<&String, Vec<_>> = self
+                .queued
+                .iter()
+                .filter(|(run_id, _)| self.may_be_kept(run_id))
+                .map(|(run_id, waiting)| (run_id, waiting.iter().map(Waiting::kept).collect()))
+                .collect();
             theme::update_ui_state(data_dir, QUEUE_KEY, serde_json::json!(kept));
         }
     }
@@ -864,14 +906,14 @@ impl AttachState {
         if self.active_run_ids.contains(run_id) {
             return;
         }
-        let Some(text) = self.queued.get_mut(run_id).and_then(VecDeque::pop_front) else {
+        let Some(message) = self.queued.get_mut(run_id).and_then(VecDeque::pop_front) else {
             return;
         };
-        if !send_follow(self, run_id, &text, writer) {
+        if !send_follow(self, run_id, &message, writer) {
             self.queued
                 .entry(run_id.to_owned())
                 .or_default()
-                .push_front(text);
+                .push_front(message);
         }
         self.queued.retain(|_, waiting| !waiting.is_empty());
         self.persist_queue();
@@ -888,14 +930,14 @@ impl AttachState {
             return;
         }
         if let Some(entries) = sent.run_id.as_ref().and_then(|id| self.buffers.get_mut(id)) {
-            let shown = ChatEntry::User(sent.text.clone());
+            let shown = ChatEntry::User(sent.message.text.clone());
             if let Some(idx) = entries.iter().rposition(|entry| *entry == shown) {
                 entries.remove(idx);
             }
         }
         if let Some(run_id) = waits_for {
             let waiting = self.queued.entry(run_id.clone()).or_default();
-            waiting.push_front(sent.text);
+            waiting.push_front(sent.message);
             self.persist_queue();
             return;
         }
@@ -1075,8 +1117,14 @@ impl AttachState {
         self.preferred_run_id = load_last_selected_run(&data_dir, &self.project_root);
         self.queued = theme::read_ui_state(&data_dir)
             .get(QUEUE_KEY)
-            .and_then(|value| serde_json::from_value(value.clone()).ok())
-            .unwrap_or_default();
+            .and_then(serde_json::Value::as_object)
+            .into_iter()
+            .flatten()
+            .map(|(run_id, kept)| {
+                let kept = kept.as_array().into_iter().flatten();
+                (run_id.clone(), kept.filter_map(Waiting::read).collect())
+            })
+            .collect();
         let drafts: HashMap<String, String> = theme::read_ui_state(&data_dir)
             .get(DRAFTS_KEY)
             .and_then(|value| serde_json::from_value(value.clone()).ok())

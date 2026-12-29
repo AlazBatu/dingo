@@ -1311,7 +1311,9 @@ fn follow(state: &mut AttachState, run_id: String, prompt: String, writer: &mut 
     };
     if state.active_run_ids.contains(&run_id) {
         state.queue_message(&run_id, message);
-    } else if !send_follow(state, &run_id, &message, writer) && state.input_buf.is_empty() {
+    } else if !send_follow(state, &run_id, &Waiting::now(message), writer)
+        && state.input_buf.is_empty()
+    {
         // The person just wrote it in this box, so it goes back there.
         state.input_buf.set_text(prompt);
         state.plan_first = plan;
@@ -1323,9 +1325,10 @@ fn follow(state: &mut AttachState, run_id: String, prompt: String, writer: &mut 
 pub(crate) fn send_follow(
     state: &mut AttachState,
     run_id: &str,
-    prompt: &str,
+    message: &Waiting,
     writer: &mut LocalStream,
 ) -> bool {
+    let prompt = message.text.as_str();
     let no_review = strip_directives(prompt).1
         || state.run(run_id).is_some_and(|run| {
             matches!(
@@ -1346,6 +1349,7 @@ pub(crate) fn send_follow(
             message_id: message_id.clone(),
             prompt: expanded.into(),
             no_review,
+            written_ms: Some(message.written_ms),
         },
         Some(run_id),
         prompt,

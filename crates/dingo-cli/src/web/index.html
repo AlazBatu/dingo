@@ -3643,10 +3643,12 @@
       var run = getRun(id);
       return !!run && run.status === 'running' && queueFor(id, false).every(function (item) { return item.steer || item.status === 'refused'; });
     }
+    /* How long ago the words were written. Dingo has to know when a message had to wait. */
+    function waited(item) { return Math.max(0, Date.now() - (item.created_at || Date.now())); }
     function addWhileItWorks(dest, item) {
       item.steer = true;
       startSending(dest, item);
-      apiPost('/api/runs/' + encodeURIComponent(dest) + '/steer', { id: 'steer-' + item.id, body: item.text, wake_on_restart: true, only_while_working: true })
+      apiPost('/api/runs/' + encodeURIComponent(dest) + '/steer', { id: 'steer-' + item.id, body: item.text, waited_ms: waited(item), wake_on_restart: true, only_while_working: true })
         .then(function (r) {
           if (r.working === false) {
             item.steer = false;
@@ -4164,6 +4166,7 @@
           if (item.status !== 'taken' || ACTIVE_STATUSES[run.status] || run.status === 'waiting' || !read || Date.now() - read < 30000) return true;
         }
         item.done = true;
+        arrived[run.id] = Math.max(arrived[run.id] || 0, item.created_at || 0);
         if (item.status !== 'sending') dropSent(run.id, item);
         return false;
       });
@@ -4199,7 +4202,7 @@
     function drawTimeline() { renderTimeline(document.getElementById('timeline'), state.events, state.evFilter); }
     function drawSideTimeline() { renderTimeline(document.getElementById('subagent-timeline'), state.subEvents, 'all'); }
     function drawSent() {
-      if (state.selectedId || starting) { drawTimeline(); drawProof(); }
+      if (state.selectedId || starting) { drawTimeline(); drawProof(); renderRunDecisions(); }
       if (state.subRun && state.subRun === state.mapSelectedId && state.subRun !== state.selectedId) drawSideTimeline();
     }
 
@@ -4331,6 +4334,7 @@
       apiPost('/api/runs/' + encodeURIComponent(dest) + '/follow', {
         message_id: item.id,
         prompt: item.text,
+        waited_ms: waited(item),
         no_review: !!item.no_review
       }).then(function (r) {
         if (r && r.left > 0) rememberPrivateLeft(dest, r.left);
@@ -4725,8 +4729,9 @@
         state.pendingApprovals = st.pending_approvals || [];
         state.backgroundRuns = st.background_runs || [];
         renderBackgroundWork();
-        var decisionsChanged = JSON.stringify(state.decisions) !== JSON.stringify(st.waiting_decisions || []);
-        state.decisions = st.waiting_decisions || [];
+        var before = JSON.stringify(state.decisions);
+        state.decisions = (st.waiting_decisions || []).filter(function (d) { return !settled[d.id]; });
+        var decisionsChanged = before !== JSON.stringify(state.decisions);
         renderWaiting();
         renderRunDecisions();
         var pill = document.getElementById('conn-pill');
@@ -4873,6 +4878,19 @@
        Decisions: what an agent asked, and what it decided without asking
        ------------------------------------------------------------------- */
     var decisionDrafts = {};
+    /* Answered in this page. A list that was asked for before the answer still has them. */
+    var settled = {};
+    /* When the newest message that has arrived in a session was written. */
+    var arrived = {};
+    /* The agent went on without an answer, and so did the user: they have written to the session
+       since. The question then waits only under "Needs you". That is no answer, because they may
+       have said the opposite. */
+    function wentOnAfter(d) {
+      return d.status === 'assumed' && (d.said_since || (arrived[d.run_id] || 0) > d.created_ms ||
+        (takenStore[d.run_id] || []).concat(queueFor(d.run_id, false)).some(function (item) {
+          return item.status !== 'refused' && item.created_at > d.created_ms;
+        }));
+    }
     function openQuestions(runId) {
       return state.decisions.filter(function (d) { return d.status === 'open' && (!runId || d.run_id === runId); });
     }
@@ -4886,6 +4904,7 @@
       node.querySelectorAll('button').forEach(function (b) { b.disabled = true; });
       return apiPost('/api/decisions/' + d.id, reply).then(function () {
         delete decisionDrafts[d.id];
+        settled[d.id] = true;
         state.decisions = state.decisions.filter(function (x) { return x.id !== d.id; });
         var run = getRun(d.run_id), stopped = run && (run.status === 'failed' || run.status === 'cancelled');
         toast(stopped && reply.action === 'answer' ? 'Saved. This session has stopped and gets it with your next message.' : done, 'success');
@@ -5202,7 +5221,7 @@
     function renderRunDecisions() {
       renderBackgroundWork();
       var host = document.getElementById('run-decisions');
-      var mine = state.decisions.filter(function (d) { return d.run_id === state.selectedId; });
+      var mine = state.decisions.filter(function (d) { return d.run_id === state.selectedId && !(d.kind === 'question' && wentOnAfter(d)); });
       host.hidden = !mine.length;
       redraw(host, JSON.stringify([state.selectedId, mine.map(function (d) { return [d.id, d.status]; })]), function () {
         var asked = mine.filter(function (d) { return d.kind === 'question'; }).map(function (d) { return buildQuestion(d, 'chat'); });

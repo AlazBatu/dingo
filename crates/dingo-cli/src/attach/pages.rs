@@ -532,9 +532,12 @@ pub(crate) fn decided_rows(value: &Value) -> Vec<PageRow> {
     let now = dingo_core::store::now_ms();
     list(value, "decisions")
         .iter()
-        .filter(|item| item["kind"] == "assumption")
+        .filter(|item| item["kind"] == "assumption" || item["status"] == "assumed")
         .map(|item| {
             let body = &item["body"];
+            if item["kind"] == "question" {
+                return assumed_question_row(item, now);
+            }
             let (decided, instead) = (string(body, "decided"), string(body, "instead"));
             let age = short_age(item["created_ms"].as_i64().unwrap_or(now), now);
             let who = match (body["by"].as_str(), body["found_by"].as_str()) {
@@ -551,6 +554,28 @@ pub(crate) fn decided_rows(value: &Value) -> Vec<PageRow> {
                 .data(body)
         })
         .collect()
+}
+
+/// A question nobody answered, so its agent took its own advice.
+fn assumed_question_row(item: &Value, now: i64) -> PageRow {
+    let body = &item["body"];
+    let title = string(body, "title");
+    let label = |option: &Value| string(option, "label");
+    let options = list(body, "options");
+    let taken = options.iter().find(|o| o["id"] == body["recommended"]);
+    let who = string(&item["owner"], "name");
+    let age = short_age(item["created_ms"].as_i64().unwrap_or(now), now);
+    let mut text = format!(
+        "{title}\n\n{}\n\n{who} went on with “{}”.\n\n## The options\n",
+        string(body, "detail"),
+        taken.map(label).unwrap_or_default()
+    );
+    for option in options {
+        text.push_str(&format!("\n- {}", label(option)));
+    }
+    PageRow::new(item["id"].to_string(), title, format!("{who}, {age}"))
+        .text(text)
+        .data(body)
 }
 
 fn routine_rows(value: &Value) -> Vec<PageRow> {

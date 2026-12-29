@@ -1644,8 +1644,22 @@ impl SqliteStore {
         seq: i64,
         message: &Accepted,
     ) -> Result<(), StoreError> {
-        let text = message.text().to_owned();
-        self.append_event(run_id, seq, "user", &AgentEvent::TextDelta { text })
+        self.append_written(run_id, seq, message.text(), message.written_ms())
+    }
+
+    /// The same for text that has been accepted before. `written_ms` is when the user wrote it,
+    /// which is earlier than now for a message that had to wait.
+    pub(crate) fn append_written(
+        &self,
+        run_id: &str,
+        _seq: i64,
+        text: &str,
+        written_ms: Option<i64>,
+    ) -> Result<(), StoreError> {
+        let text = text.to_owned();
+        let conn = self.lock_conn()?;
+        let event = AgentEvent::TextDelta { text };
+        insert_event_conn(&conn, run_id, "user", &event, written_ms)
     }
 
     /// Preserve raw events for audit, but atomically advance the active transcript and set
@@ -3243,7 +3257,25 @@ fn append_event_conn(
     role: &str,
     event: &AgentEvent,
 ) -> Result<(), StoreError> {
-    let payload_json = serde_json::to_string(event)?;
+    insert_event_conn(conn, run_id, role, event, None)
+}
+
+/// `written_ms` goes into the payload beside the event, which is read without it.
+fn insert_event_conn(
+    conn: &Connection,
+    run_id: &str,
+    role: &str,
+    event: &AgentEvent,
+    written_ms: Option<i64>,
+) -> Result<(), StoreError> {
+    let payload_json = match written_ms {
+        None => serde_json::to_string(event)?,
+        Some(ms) => {
+            let mut payload = serde_json::to_value(event)?;
+            payload["written_ms"] = ms.into();
+            payload.to_string()
+        }
+    };
     let created_at_ms = now_ms();
     conn.execute(
         r#"

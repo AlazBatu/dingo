@@ -302,6 +302,7 @@ fn follow_once_retry_with_same_message_id_after_response_loss_is_idempotent() {
             message_id: "msg-1".to_owned(),
             prompt: "first follow-up".into(),
             no_review: true,
+            written_ms: None,
         },
     );
     let prior = client1.ping_sync("sync-1");
@@ -327,6 +328,7 @@ fn follow_once_retry_with_same_message_id_after_response_loss_is_idempotent() {
             message_id: "msg-1".to_owned(),
             prompt: "first follow-up".into(),
             no_review: true,
+            written_ms: None,
         },
     );
     let retry_replies = client2.ping_sync("sync-2");
@@ -382,6 +384,7 @@ fn follow_once_with_distinct_message_id_proceeds_normally() {
             message_id: "msg-alpha".to_owned(),
             prompt: "turn alpha".into(),
             no_review: true,
+            written_ms: None,
         },
     );
     let first = h.observer.wait_for_run_completed("run-idem-2");
@@ -395,6 +398,7 @@ fn follow_once_with_distinct_message_id_proceeds_normally() {
             message_id: "msg-beta".to_owned(),
             prompt: "turn beta".into(),
             no_review: true,
+            written_ms: None,
         },
     );
     let second = h.observer.wait_for_run_completed("run-idem-2");
@@ -430,6 +434,7 @@ fn rejected_follow_once_releases_receipt_for_same_message_id_retry() {
             message_id: "msg-retry".to_owned(),
             prompt: "retryable turn".into(),
             no_review: true,
+            written_ms: None,
         },
     );
     let err_env = client.read_envelope();
@@ -457,6 +462,7 @@ fn rejected_follow_once_releases_receipt_for_same_message_id_retry() {
             message_id: "msg-retry".to_owned(),
             prompt: "retryable turn".into(),
             no_review: true,
+            written_ms: None,
         },
     );
     let retry_prior = client.ping_sync("sync-ok");
@@ -479,6 +485,7 @@ fn rejected_follow_once_releases_receipt_for_same_message_id_retry() {
             message_id: "msg-retry".to_owned(),
             prompt: "retryable turn".into(),
             no_review: true,
+            written_ms: None,
         },
     );
     let replay_prior = client.ping_sync("sync-replay");

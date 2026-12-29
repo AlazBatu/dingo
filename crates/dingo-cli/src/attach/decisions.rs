@@ -13,6 +13,9 @@ pub(crate) struct Decision {
     owner: String,
     /// Nobody answered, and the agent went on with its own advice.
     pub(crate) assumed: bool,
+    created_ms: i64,
+    /// The person has written to the session since.
+    said_since: bool,
     due_ms: Option<i64>,
     body: Value,
 }
@@ -68,6 +71,8 @@ impl Decision {
                     run_id: row["run_id"].as_str()?.to_owned(),
                     owner: one_line(&row["owner"]["name"]),
                     assumed: row["status"] == "assumed",
+                    created_ms: row["created_ms"].as_i64().unwrap_or(0),
+                    said_since: row["said_since"] == true,
                     due_ms: row["due_ms"].as_i64(),
                     body: row["body"].clone(),
                 };
@@ -165,15 +170,31 @@ impl AttachState {
                 .is_some_and(|run| self.session_of(&run.id) == self.session_of(run_id))
     }
 
+    /// Whether the person went on writing in the session after `question`. What this window still
+    /// holds or has just sent counts too, because Dingo learns of it later.
+    fn went_on_after(&self, question: &Decision) -> bool {
+        let run_id = &question.run_id;
+        let waiting = self.queued.get(run_id).into_iter().flatten();
+        let sent = self.unconfirmed.iter();
+        let sent = sent.filter(|sent| sent.run_id.as_ref() == Some(run_id));
+        question.said_since
+            || waiting
+                .chain(sent.map(|sent| &sent.message))
+                .any(|message| message.written_ms > question.created_ms)
+    }
+
     /// Questions this window shows, those of the open session first. One that no longer holds
-    /// its agent up stays in its own session.
+    /// its agent up stays in its own session until the person writes there again, and then only
+    /// on the page of what agents decided.
     fn shown_questions(&self) -> Vec<&Decision> {
         let all = &self.questions;
         let (mut own, others): (Vec<_>, Vec<_>) = all
             .list
             .iter()
             .partition(|question| self.is_open_session(&question.run_id));
-        own.retain(|question| !question.assumed || !all.later.contains(&question.id));
+        own.retain(|question| {
+            !question.assumed || !(all.later.contains(&question.id) || self.went_on_after(question))
+        });
         let others = others
             .into_iter()
             .filter(|question| !question.assumed && !all.later.contains(&question.id));
