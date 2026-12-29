@@ -17,7 +17,7 @@ use std::process::Command;
 
 use crate::adapter::{AdapterError, ProviderId};
 use crate::engine::EngineError;
-use crate::private_workspace::{find, Error, Found};
+use crate::private_workspace::{find, Brought, Error, Found, PrivateWorkspaces};
 use crate::sandbox::{enter_private_folders, global_sandbox, PrivateFolders, SandboxGuard};
 
 /// The one agent that a private session can have for now. The others start a server that works
@@ -28,10 +28,11 @@ pub(crate) const AGENT: ProviderId = ProviderId::CLAUDE;
 pub(crate) const NO_PICTURES: &str = "a private session gets no pictures or attached files, since nothing can hide the names in them. The agent only got your text.";
 
 /// Where a run works. While this lives, the real files of a private session are closed for all that
-/// this thread starts.
+/// this thread starts, and no other process reads results from the copy.
 pub(crate) struct Place {
     session: Option<String>,
     _closed: Option<SandboxGuard>,
+    _turn: Option<std::fs::File>,
 }
 
 /// What wants to start.
@@ -52,13 +53,17 @@ impl Place {
             return Ok(Self {
                 session: None,
                 _closed: None,
+                _turn: None,
             });
         };
         start.check()?;
+        let turn = PrivateWorkspaces::new(&found.data).begin_turn(&found.session);
+        let turn = turn.map_err(refused)?;
         let closed = close(&found, start).map_err(|_| refused(Error::CannotClose))?;
         Ok(Self {
             session: Some(found.session),
             _closed: Some(enter_private_folders(closed)),
+            _turn: Some(turn),
         })
     }
 
@@ -68,11 +73,30 @@ impl Place {
         Self {
             session: None,
             _closed: None,
+            _turn: None,
         }
     }
 
     pub fn is_private(&self) -> bool {
         self.session.is_some()
+    }
+
+    /// Brings what the agent made in this turn back to the folder of the user. Call it when the
+    /// turn is over and before anybody sees that. Gives what the user has to hear, without a name:
+    /// the names of the files are only for the eyes of the user, see
+    /// [`View::turns`](crate::private_view::View::turns).
+    pub fn bring_results(&self, data_dir: &Path, run_id: &str, last_seq: i64) -> Option<String> {
+        let session = self.session.as_deref()?;
+        crate::adapter::kept::end_work(run_id);
+        let turn = PrivateWorkspaces::new(data_dir).end_turn(session, run_id, last_seq);
+        let why = match turn.map(|turn| turn.brought) {
+            Ok(Brought::Back(_)) => return None,
+            Ok(Brought::Missing { why }) => why,
+            Err(err) => err.to_string(),
+        };
+        Some(format!(
+            "the results of this turn are not in your folder yet. {why} The next turn brings them, or `dingo results {run_id}`"
+        ))
     }
 
     /// Whether `exec_dir` belongs to the same session as the project, or both to none.
@@ -158,6 +182,10 @@ fn records(found: &Found, run_id: &str) -> (Vec<PathBuf>, Vec<PathBuf>) {
             "debug",
         ];
         closed.extend(OF_ALL_PROJECTS.map(|name| claude.join(name)));
+    }
+    // The app keeps its page there, and an older one kept in it what the user had typed.
+    if let Some(home) = crate::config::user_home_dir() {
+        closed.push(home.join("Library/WebKit"));
     }
     // Output of commands that ran in the real folder. Claude makes the folder around it anew, so
     // only this part can be closed.
@@ -303,4 +331,4 @@ pub(crate) fn without_pictures(text: &str) -> (String, bool) {
 }
 
 #[cfg(all(test, target_os = "macos"))]
-mod tests;
+pub(crate) mod tests;

@@ -6,6 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use dingo_mask::{unmask, Existing, Rules, Vault};
+use serde::{Deserialize, Serialize};
 
 use super::files::{self, Entry};
 use super::record::{Record, ResultFolder, Returned};
@@ -18,7 +19,7 @@ const UNFINISHED: &str = " (yarım)";
 const NEW: &str = ".dingo-yeni";
 
 /// What came back from the copy. It has real names of files.
-#[derive(Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Results {
     /// The folder with the results of the session, when it has some.
     pub folder: Option<PathBuf>,

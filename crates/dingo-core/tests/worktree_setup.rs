@@ -121,7 +121,7 @@ impl Project {
             data_dir: self.data.clone(),
             parent_run_id: parent.map(|run| run.id.clone()),
             role_name: "hunter".to_owned(),
-            prompt: "The task".to_owned(),
+            prompt: "The task".into(),
             provider: ProviderId::OPENCODE,
             watchdog: None,
             merge_policy: MergePolicy::ManualApproval,

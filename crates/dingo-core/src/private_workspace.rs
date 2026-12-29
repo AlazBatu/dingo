@@ -19,12 +19,13 @@
 //! 3. [`PrivateWorkspaces::locked`] before everything that starts in a folder. An error means that
 //!    nothing may start. The folders go to
 //!    [`PrivateFolders::close`](crate::sandbox::PrivateFolders::close).
-//! 4. [`PrivateWorkspaces::results`] after each turn, when the agent has stopped.
+//! 4. [`PrivateWorkspaces::results`] after each turn, when the agent has stopped. The engine does it
+//!    itself, and keeps what came of it for [`turns`](PrivateWorkspaces::turns).
 //! 5. [`PrivateWorkspaces::delete`] with the session.
 //!
 //! # Real names
 //!
-//! [`Prepared`], [`Results`] and [`Lock`] have real names in them. They are for the eyes of the
+//! [`Prepared`], [`Results`], [`Turn`] and [`Lock`] have real names in them. They are for the eyes of the
 //! user: do not log them, and do not give them to an agent. Their `Debug` output and every [`Error`]
 //! have none.
 
@@ -34,31 +35,39 @@ mod record;
 mod results;
 #[cfg(test)]
 mod tests;
+mod turns;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Duration;
 
+use dingo_mask::chat::{self, Edit, Masked};
 use dingo_mask::columns::{Column, Columns, Table};
 use dingo_mask::names::List;
-use dingo_mask::{Existing, Vault};
+use dingo_mask::{Existing, Rules, Vault};
 
 pub use dingo_mask::{columns, names, KeySource, Report};
 pub use record::Stage;
 pub use results::Results;
+pub use turns::{Brought, Turn};
 
 use crate::config::{resolve_data_dir, user_home_dir};
+use crate::process::{lock_file_shared, try_lock_file_exclusive};
 use crate::sandbox::PrivateFolders;
+use crate::store::SqliteStore;
 pub(crate) use files::resolve;
 use files::{private_folder, Hashes};
 use questions::Questions;
 use record::Record;
 
-const COPIES: &str = "private";
+pub(crate) const COPIES: &str = "private";
 const SECRETS: &str = "private-vault";
+/// At the end of the name of the file that a turn holds, see [`PrivateWorkspaces::begin_turn`].
+const TURN: &str = "turn.lock";
 /// The folder for the results, inside the real folder.
 pub const RESULTS: &str = "Dingo sonuçları";
 
@@ -85,6 +94,8 @@ pub enum Error {
     OtherFolder,
     #[error("Dingo is still working on the files of this session.")]
     Busy,
+    #[error("This private session already has a chat. Its masked copy stays as it is.")]
+    Started,
     #[error("This folder belongs to a private session, but Dingo has no record of it. Nothing may start here.")]
     NoRecord,
     #[error("The record of this private session is damaged. Nothing may start here.")]
@@ -105,10 +116,24 @@ pub enum Error {
     NoTable,
     #[error("Something else is in the place of a folder that Dingo needs.")]
     Place,
+    #[error("The agent still works in this session. Wait until it is done, or stop it.")]
+    Working,
+    /// It says itself what to do.
+    #[error("{0}")]
+    UnclearEdit(dingo_mask::Error),
     #[error("Masking failed: {0}")]
-    Mask(#[from] dingo_mask::Error),
+    Mask(dingo_mask::Error),
     #[error("Dingo could not read or write a file: {0}")]
     Io(#[from] io::Error),
+}
+
+impl From<dingo_mask::Error> for Error {
+    fn from(why: dingo_mask::Error) -> Self {
+        match why {
+            dingo_mask::Error::Unclear(_) => Self::UnclearEdit(why),
+            _ => Self::Mask(why),
+        }
+    }
 }
 
 /// The private sessions of one data folder.
@@ -235,21 +260,29 @@ impl fmt::Debug for Prepared {
 
 impl PrivateWorkspaces {
     /// Keeps the keys of the vaults in the key store of the system.
+    /// Unless this process has named another place with [`with_keys`](Self::with_keys).
     pub fn new(data_dir: &Path) -> Self {
-        Self::with_keys(data_dir, KeySource::System)
+        let chosen = chosen_keys().get(data_dir).cloned();
+        Self {
+            data: data_dir.to_owned(),
+            keys: chosen.unwrap_or(KeySource::System),
+        }
     }
 
-    /// The same with another place for the key, for tests. A key file may not lie near the vaults.
+    /// The same with another place for the key, for tests. This process then uses it everywhere for
+    /// this data folder. A key file may not lie near the vaults.
     pub fn with_keys(data_dir: &Path, keys: KeySource) -> Self {
+        chosen_keys().insert(data_dir.to_owned(), keys.clone());
         Self {
             data: data_dir.to_owned(),
             keys,
         }
     }
 
-    /// Makes the masked copy of `folder` for `session`, from the start each time: an older copy of
-    /// the session goes, with everything an agent did in it. Without an `Ok` there is no copy that
-    /// [`locked`](Self::locked) lets an agent use.
+    /// Makes the masked copy of `folder` for `session`, from the start each time while the session
+    /// has not started a chat: an older copy of the session goes, with everything an agent did in
+    /// it. Once a chat was accepted, the copy stays and this refuses. Without an `Ok` there is no
+    /// copy that [`locked`](Self::locked) lets an agent use.
     pub fn prepare(&self, session: &str, folder: &Path) -> Result<Prepared> {
         if !cfg!(target_os = "macos") {
             return Err(Error::NotMac);
@@ -257,11 +290,44 @@ impl PrivateWorkspaces {
         let folder = self.check_folder(folder)?;
         let path = self.record_path(session)?;
         let _busy = Busy::with(&path)?;
-        self.check_key(&folder)?;
+        self.prepare_while_busy(session, &folder)
+    }
+
+    /// Same as [`prepare`](Self::prepare), for the start of the first chat. Keeps the session locked
+    /// for a start until the returned [`StartLock`] drops, and refuses when a chat already exists.
+    pub fn prepare_to_start(&self, session: &str, folder: &Path) -> Result<(Prepared, StartLock)> {
+        if !cfg!(target_os = "macos") {
+            return Err(Error::NotMac);
+        }
+        let folder = self.check_folder(folder)?;
+        let path = self.record_path(session)?;
+        let _busy = Busy::with(&path)?;
+        let prepared = self.prepare_while_busy(session, &folder)?;
+        let starting = Starting::with(&path)?;
+        Ok((
+            prepared,
+            StartLock {
+                _starting: starting,
+                record: path,
+                started: self.started_path(session)?,
+                session: session.to_owned(),
+            },
+        ))
+    }
+
+    fn prepare_while_busy(&self, session: &str, folder: &Path) -> Result<Prepared> {
+        let path = self.record_path(session)?;
+        if Starting::is_held(&path) {
+            return Err(Error::Busy);
+        }
+        self.check_key(folder)?;
         let old = Record::find(&path, session)?;
         let is_new = old.is_none();
-        if old.is_some_and(|old| old.folder != folder) {
+        if old.is_some_and(|old| old.folder != *folder) {
             return Err(Error::OtherFolder);
+        }
+        if self.has_chat(session)? {
+            return Err(Error::Started);
         }
         for place in ["", "folders", "sessions", "staging"] {
             private_folder(&self.data.join(SECRETS).join(place))?;
@@ -269,7 +335,7 @@ impl PrivateWorkspaces {
         private_folder(&self.data.join(COPIES))?;
 
         // From here on the session is locked, until the copy is finished.
-        let mut record = Record::new(session, &folder)?;
+        let mut record = Record::new(session, folder)?;
         record.save(&path)?;
         step();
         self.clear(session)?;
@@ -284,6 +350,31 @@ impl PrivateWorkspaces {
             let _ = files::remove(&path);
         }
         made
+    }
+
+    /// Whether `session` already has a chat or a start that was accepted. Then its masked copy must
+    /// not be replaced or deleted.
+    pub fn has_chat(&self, session: &str) -> Result<bool> {
+        if files::is_there(&self.started_path(session)?) {
+            return Ok(true);
+        }
+        let database = self.data.join("state.db");
+        if !database.is_file() {
+            return Ok(false);
+        }
+        let store = SqliteStore::open(&database)
+            .map_err(|err| Error::Io(io::Error::other(err.to_string())))?;
+        let roots = store
+            .project_roots()
+            .map_err(|err| Error::Io(io::Error::other(err.to_string())))?;
+        for root in roots {
+            match self.session_at(&root) {
+                Ok(Some(found)) if found == session => return Ok(true),
+                Ok(_) => {}
+                Err(why) => return Err(why),
+            }
+        }
+        Ok(false)
     }
 
     fn make_copy(&self, session: &str, record: &mut Record) -> Result<Prepared> {
@@ -365,10 +456,107 @@ impl PrivateWorkspaces {
         })
     }
 
+    /// The session that `work_dir` lies in, also when it can no longer be used. The path alone says
+    /// it, so this is no leave to start anything there. An error means that it leads to the copies
+    /// and nobody can say to which. A broken path elsewhere belongs to no session.
+    pub fn session_at(&self, work_dir: &Path) -> Result<Option<String>> {
+        let below = match self.below(COPIES, work_dir) {
+            Err(_) if !files::leads_into(work_dir, &self.data.join(COPIES)) => return Ok(None),
+            below => below?,
+        };
+        let first = |path: &PathBuf| Some(path.components().next()?.as_os_str().to_owned());
+        let session = below.real.as_ref().and_then(first);
+        // As in `locked`: the data folder itself can be reached through a link.
+        if below.written.is_some() && below.written.as_ref().and_then(first) != session {
+            return Err(Error::Unclear);
+        }
+        let Some(session) = session else {
+            return Ok(None);
+        };
+        let session = session.into_string().map_err(|_| Error::BadSession)?;
+        self.record_path(&session)?;
+        Ok(Some(session))
+    }
+
+    /// Gives `texts` of the user the pseudonyms of the copy, or none of them. The vault is opened
+    /// once for all.
+    pub(crate) fn mask(&self, session: &str, texts: &[&str]) -> Result<Vec<Masked>> {
+        self.with_vault(session, |rules, vault| {
+            let masked = texts.iter().map(|text| chat::mask(text, rules, vault));
+            masked.collect()
+        })
+    }
+
+    /// The same for a file of the copy that the user has changed.
+    pub(crate) fn mask_edit(&self, session: &str, edit: &Edit<'_>) -> Result<Masked> {
+        self.with_vault(session, |rules, vault| chat::mask_edit(edit, rules, vault))
+    }
+
+    fn with_vault<T>(
+        &self,
+        session: &str,
+        mask: impl FnOnce(&Rules, &mut Vault) -> dingo_mask::Result<T>,
+    ) -> Result<T> {
+        let record = Record::read(&self.record_path(session)?, session)?;
+        let rules = Rules::parse(&record.rules)?;
+        let vault = self.vault_folder(&record.vault).join("vault");
+        let mut vault = Vault::open_to_write(&vault, &self.keys)?;
+        Ok(mask(&rules, &mut vault)?)
+    }
+
+    /// Where the vault of `session` lies.
+    pub(crate) fn vault_path(&self, session: &str) -> Result<PathBuf> {
+        let record = Record::read(&self.record_path(session)?, session)?;
+        Ok(self.vault_folder(&record.vault).join("vault"))
+    }
+
+    /// Opens the vault at `path` to read it.
+    pub(crate) fn read_vault(&self, path: &Path) -> Result<Vault> {
+        Ok(Vault::open(path, &self.keys)?)
+    }
+
+    /// The file in the copy of `session` whose path inside of it looks like `shown` with the real
+    /// names, as `turn_back` gives them.
+    pub(crate) fn file_shown_as(
+        &self,
+        session: &str,
+        shown: &Path,
+        turn_back: impl Fn(&str) -> String,
+    ) -> Option<PathBuf> {
+        let work = self.work(session);
+        let real = files::resolve(&work).ok()?;
+        let inside = shown.strip_prefix(&work).or(shown.strip_prefix(&real));
+        let shown = inside.unwrap_or(shown);
+        let mut files = files::walk(&work, None).ok()?.into_iter();
+        let found = files.find(|file| Path::new(&turn_back(&file.name)) == shown)?;
+        Some(found.path)
+    }
+
     /// How far `session` is, or nothing when it is no private session.
     pub fn stage(&self, session: &str) -> Result<Option<Stage>> {
         let record = Record::find(&self.record_path(session)?, session)?;
         Ok(record.map(|record| record.stage))
+    }
+
+    /// The real folder of `session`.
+    pub(crate) fn folder(&self, session: &str) -> Result<PathBuf> {
+        let record = Record::read(&self.record_path(session)?, session)?;
+        Ok(record.folder)
+    }
+
+    /// Whether parts of `session` remain after its record is gone: its copy, its staging folder,
+    /// its turns or the marks of a turn or a start. An interrupted delete can be finished from
+    /// these.
+    pub fn has_leftovers(&self, session: &str) -> Result<bool> {
+        let path = self.record_path(session)?;
+        let parts = [
+            self.data.join(COPIES).join(session),
+            self.staging(session),
+            self.turns_path(session)?,
+            path.with_extension(TURN),
+            self.started_path(session)?,
+        ];
+        Ok(parts.iter().any(|part| files::is_there(part)))
     }
 
     /// Deletes the copy and the record of `session`. The results, the vault and the answers stay.
@@ -376,10 +564,75 @@ impl PrivateWorkspaces {
     pub fn delete(&self, session: &str) -> Result<()> {
         let path = self.record_path(session)?;
         let _busy = Busy::with(&path)?;
+        if Starting::is_held(&path) {
+            return Err(Error::Busy);
+        }
+        self.delete_while_busy(session, &path)
+    }
+
+    /// Deletes a prepared session that has no chat yet. Also finishes a delete whose record was
+    /// removed before its copy. Refuses while a chat or a start protects the copy, and when
+    /// neither a record nor a leftover exists.
+    pub fn delete_prepared(&self, session: &str) -> Result<()> {
+        let path = self.record_path(session)?;
+        let _busy = Busy::with(&path)?;
+        if Starting::is_held(&path) {
+            return Err(Error::Busy);
+        }
+        let known = Record::find(&path, session)?.is_some();
+        if !known && !self.has_leftovers(session)? {
+            return Err(Error::NoRecord);
+        }
+        if self.has_chat(session)? {
+            return Err(Error::Started);
+        }
+        self.delete_while_busy(session, &path)
+    }
+
+    fn delete_while_busy(&self, session: &str, path: &Path) -> Result<()> {
         // First, so that nothing starts in the rest of a copy.
-        files::remove(&path)?;
+        files::remove(path)?;
         step();
+        files::remove(&self.turns_path(session)?)?;
+        files::remove(&path.with_extension(TURN))?;
+        files::remove(&self.started_path(session)?)?;
         self.clear(session)
+    }
+
+    /// While the file is open, a turn works in the copy of `session`, for every process. Several can,
+    /// since a fork has the same copy. Waits while somebody reads the results.
+    pub(crate) fn begin_turn(&self, session: &str) -> Result<fs::File> {
+        let file = self.turn_file(session)?;
+        lock_file_shared(&file)?;
+        Ok(file)
+    }
+
+    /// While the file is open, no turn begins in the copy of `session`. An error when one works
+    /// there.
+    pub(crate) fn stop_turns(&self, session: &str) -> Result<fs::File> {
+        let file = self.turn_file(session)?;
+        // A turn says that it is over a moment before it lets go.
+        for _ in 0..20 {
+            if try_lock_file_exclusive(&file)? {
+                return Ok(file);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Err(Error::Working)
+    }
+
+    fn turn_file(&self, session: &str) -> Result<fs::File> {
+        let record = self.record_path(session)?;
+        if !files::is_there(&record) {
+            return Err(Error::NoRecord);
+        }
+        let path = record.with_extension(TURN);
+        let mut options = fs::OpenOptions::new();
+        Ok(options
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path)?)
     }
 
     /// Deletes the copy and what a call was working on.
@@ -469,6 +722,11 @@ impl PrivateWorkspaces {
         Ok(sessions.join(format!("{session}.json")))
     }
 
+    /// Says that a first chat of `session` was accepted, even before its run is on record.
+    fn started_path(&self, session: &str) -> Result<PathBuf> {
+        Ok(self.record_path(session)?.with_extension("started"))
+    }
+
     fn vault_folder(&self, vault: &str) -> PathBuf {
         self.data.join(SECRETS).join("folders").join(vault)
     }
@@ -486,6 +744,31 @@ impl PrivateWorkspaces {
             }
         }
         Ok(Vault::open_to_write(&path, &self.keys)?)
+    }
+}
+
+/// Keeps the first start of a session apart from every other call, and records once it was
+/// accepted.
+pub struct StartLock {
+    _starting: Starting,
+    record: PathBuf,
+    started: PathBuf,
+    session: String,
+}
+
+impl StartLock {
+    /// Keeps the copy from now on, before the start is sent. A lost answer, a timeout or a crash
+    /// then leaves the copy protected instead of free for another start or a delete.
+    pub fn mark_started(&self) -> Result<()> {
+        Record::read(&self.record, &self.session)?;
+        Ok(crate::trust::write_atomic(&self.started, &[])?)
+    }
+
+    /// Takes the protection of [`mark_started`](Self::mark_started) back, only when the start
+    /// was definitely refused or never left Dingo. A run on record keeps the session protected.
+    pub fn clear_started(&self) -> Result<()> {
+        Record::read(&self.record, &self.session)?;
+        Ok(files::remove(&self.started)?)
     }
 }
 
@@ -526,6 +809,12 @@ fn originals(source: &Path, questions: &Questions) -> Result<Hashes> {
     Ok(hashes)
 }
 
+/// The places for keys that this process has named, by data folder.
+fn chosen_keys() -> std::sync::MutexGuard<'static, BTreeMap<PathBuf, KeySource>> {
+    static CHOSEN: Mutex<BTreeMap<PathBuf, KeySource>> = Mutex::new(BTreeMap::new());
+    CHOSEN.lock().unwrap_or_else(|err| err.into_inner())
+}
+
 /// Keeps a second call of this process away from a session while one works on its files.
 struct Busy(PathBuf);
 
@@ -543,6 +832,31 @@ impl Drop for Busy {
     fn drop(&mut self) {
         let mut busy = BUSY.lock().unwrap_or_else(|err| err.into_inner());
         busy.remove(&self.0);
+    }
+}
+
+/// Keeps a session locked from the preparation before its first start until the daemon answers.
+struct Starting(PathBuf);
+
+static STARTING: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+impl Starting {
+    fn with(record: &Path) -> Result<Self> {
+        let mut starting = STARTING.lock().unwrap_or_else(|err| err.into_inner());
+        let is_free = starting.insert(record.to_owned());
+        is_free.then(|| Self(record.to_owned())).ok_or(Error::Busy)
+    }
+
+    fn is_held(record: &Path) -> bool {
+        let starting = STARTING.lock().unwrap_or_else(|err| err.into_inner());
+        starting.contains(record)
+    }
+}
+
+impl Drop for Starting {
+    fn drop(&mut self) {
+        let mut starting = STARTING.lock().unwrap_or_else(|err| err.into_inner());
+        starting.remove(&self.0);
     }
 }
 

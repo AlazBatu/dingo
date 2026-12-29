@@ -52,9 +52,7 @@ impl SqliteStore {
             run.trigger.as_deref(),
             Some("bot_chat" | "room_chat" | "routine_chat")
         );
-        if !is_bot_chat {
-            rev.check_project(&run.project_root)?;
-        }
+        rev.check_workspace(self.data_dir(), &run.project_root, is_bot_chat)?;
         run.bot_revision_id = Some(rev.id);
         let is_home =
             crate::config::user_home_dir().is_some_and(|home| canonical_project_key(&home) == key);
@@ -88,12 +86,11 @@ impl SqliteStore {
             return Ok(None);
         };
         let revision = self.bot_snapshot(id, if first { run.bot_revision_id } else { None })?;
-        if !matches!(
+        let is_bot_chat = matches!(
             run.trigger.as_deref(),
             Some("bot_chat" | "room_chat" | "routine_chat")
-        ) {
-            revision.check_project(&run.project_root)?;
-        }
+        );
+        revision.check_workspace(self.data_dir(), &run.project_root, is_bot_chat)?;
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
@@ -136,6 +133,10 @@ impl SqliteStore {
         };
         Ok(rows.filter(is_open).take(limit).collect::<Result<_, _>>()?)
     }
+}
+
+fn private_workspace_refused() -> StoreError {
+    StoreError::InvalidData("private workspace is not usable".into())
 }
 
 /// Formats a concise read-only awareness index of recent sessions run under this bot profile.
@@ -193,9 +194,46 @@ fn without_pictures(line: &str) -> String {
 
 impl Revision {
     pub fn check_project(&self, root: &Path) -> Result<(), StoreError> {
+        match crate::private_workspace::find(None, root) {
+            Ok(Some(found)) => self.check_private_real(&found),
+            Ok(None) => self.check_project_root(root),
+            Err(_) => Err(private_workspace_refused()),
+        }
+    }
+
+    pub(crate) fn check_workspace(
+        &self,
+        data_dir: Option<&Path>,
+        root: &Path,
+        allow_chat_workspace: bool,
+    ) -> Result<(), StoreError> {
+        match crate::private_workspace::find(data_dir, root) {
+            Ok(None) if allow_chat_workspace => Ok(()),
+            Ok(Some(found)) => self.check_private_real(&found),
+            Ok(None) => self.check_project_root(root),
+            Err(_) => Err(private_workspace_refused()),
+        }
+    }
+
+    fn check_private_real(
+        &self,
+        found: &crate::private_workspace::Found,
+    ) -> Result<(), StoreError> {
         if self.profile.archived {
             return Err(StoreError::InvalidData("archived bot".into()));
         }
+        let real = found.closed.first().ok_or_else(private_workspace_refused)?;
+        self.check_project_linked(real)
+    }
+
+    fn check_project_root(&self, root: &Path) -> Result<(), StoreError> {
+        if self.profile.archived {
+            return Err(StoreError::InvalidData("archived bot".into()));
+        }
+        self.check_project_linked(root)
+    }
+
+    fn check_project_linked(&self, root: &Path) -> Result<(), StoreError> {
         if !self.profile.projects.is_empty()
             && !self
                 .profile

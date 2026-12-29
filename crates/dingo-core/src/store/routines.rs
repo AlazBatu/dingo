@@ -187,7 +187,8 @@ impl SqliteStore {
             return Err(err("Bot archived"));
         }
         if let Some(root) = &project {
-            bot.check_project(root)?
+            bot.check_project(root)?;
+            self.refuse_to_keep(root, "A routine")?;
         }
         let project = project.map(|p| plain_path(p).to_string_lossy().into_owned());
         let conn = self.lock_conn()?;

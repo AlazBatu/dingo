@@ -338,9 +338,10 @@ pub(crate) fn execute_input_action(
             };
             match dingo_core::store::SqliteStore::open(&data_dir.join("state.db"))
                 .map_err(|e| e.to_string())
-                .and_then(|store| dingo_core::replay::build_replay_timeline(&store, &run_id))
+                .and_then(|store| dingo_core::replay::replay_on_screen(&store, data_dir, &run_id))
             {
                 Ok(timeline) => {
+                    let timeline = timeline.on_screen();
                     let text = dingo_core::replay::format_replay_terminal(&timeline);
                     state
                         .buffers
@@ -371,7 +372,7 @@ pub(crate) fn execute_input_action(
                 writer,
                 &ClientRequest::Follow {
                     run_id: run.id.clone(),
-                    prompt: run.prompt.clone(),
+                    prompt: run.prompt.clone().into(),
                     no_review: matches!(
                         dingo_core::role_id_for_name(&run.role_name).as_str(),
                         "alpha" | "scout"
@@ -477,13 +478,13 @@ pub(crate) fn execute_input_action(
                 })
                 .unwrap_or(provider);
             let (expanded_prompt, attached) = expand_prompt_references(&project_root, &prompt);
-            if state.send_or_warn(
+            if state.send_text(
                 writer,
                 &ClientRequest::Start {
                     bot_id: state.draft_bot.as_ref().map(|(id, _)| id.clone()),
                     trigger: None,
                     project_root,
-                    prompt: expanded_prompt,
+                    prompt: expanded_prompt.into(),
                     provider: effective_provider,
                     watchdog: None,
                     no_review,
@@ -497,6 +498,8 @@ pub(crate) fn execute_input_action(
                     soul: None,
                     meeting_draft: None,
                 },
+                None,
+                &prompt,
             ) {
                 state.awaiting_start = true;
                 state.draft_bot = None;
@@ -535,13 +538,13 @@ pub(crate) fn execute_input_action(
                 })
                 .unwrap_or(provider);
             let (expanded_prompt, attached) = expand_prompt_references(&project_root, &prompt);
-            if state.send_or_warn(
+            if state.send_text(
                 writer,
                 &ClientRequest::Start {
                     bot_id: None,
                     trigger: None,
                     project_root,
-                    prompt: expanded_prompt,
+                    prompt: expanded_prompt.into(),
                     provider: effective_provider,
                     watchdog: None,
                     no_review: false,
@@ -554,6 +557,8 @@ pub(crate) fn execute_input_action(
                     soul: None,
                     meeting_draft: None,
                 },
+                None,
+                &prompt,
             ) {
                 let via = parent_run_id.as_deref().map(short_id).unwrap_or("root");
                 let role_display = dingo_core::role_display_name(&role_name);
@@ -953,61 +958,26 @@ pub(crate) fn execute_input_action(
         },
         InputAction::RunSkill { name, prompt } => match load_skill(&state.project_root, &name) {
             Some(skill) => {
-                let raw_with_skill = format!("${} {}", skill.name, prompt);
-                let (expanded_prompt, attached) =
-                    expand_prompt_references(&state.project_root, &raw_with_skill);
-                if !state.new_session_draft {
-                    if let Some(run_id) = state.selected_run_id() {
-                        let is_direct = state.selected_run().is_some_and(|r| {
-                            matches!(
-                                dingo_core::role_id_for_name(&r.role_name).as_str(),
-                                "alpha" | "scout"
-                            )
-                        });
-                        let message_id = next_tui_message_id();
-                        if state.send_or_warn(
-                            writer,
-                            &ClientRequest::FollowOnce {
-                                run_id: run_id.clone(),
-                                message_id,
-                                prompt: expanded_prompt,
-                                no_review: is_direct,
-                            },
-                        ) {
-                            let entries = state.buffers.entry(run_id.clone()).or_default();
-                            entries
-                                .push(ChatEntry::User(format!("/skill {} {}", skill.name, prompt)));
-                            if !attached.is_empty() {
-                                entries.push(ChatEntry::Status {
-                                    tag: StatusTag::Info,
-                                    text: format!("attached {}", attached.join(", ")),
-                                });
-                            }
-                            state.auto_scroll = true;
-                            state.banner = Some(format!(
-                                "Sent with ${} to {}",
-                                skill.name,
-                                short_id(&run_id)
-                            ));
-                            state.transcript_version = state.transcript_version.wrapping_add(1);
-                            state.enforce_buffers();
-                            state.dirty = true;
-                        }
-                        return false;
-                    }
+                let text = format!("${} {}", skill.name, prompt);
+                let open = state.selected_run_id().filter(|_| !state.new_session_draft);
+                if let Some(run_id) = open {
+                    follow(state, run_id, text, writer);
+                    return false;
                 }
+                let (expanded_prompt, attached) =
+                    expand_prompt_references(&state.project_root, &text);
                 let effective_provider = if state.role_models.contains_key("alpha") {
                     None
                 } else {
                     state.provider_override
                 };
-                if state.send_or_warn(
+                if state.send_text(
                     writer,
                     &ClientRequest::Start {
                         bot_id: None,
                         trigger: None,
                         project_root: state.project_root.clone(),
-                        prompt: expanded_prompt,
+                        prompt: expanded_prompt.into(),
                         provider: effective_provider,
                         watchdog: None,
                         no_review: true,
@@ -1020,6 +990,8 @@ pub(crate) fn execute_input_action(
                         soul: None,
                         meeting_draft: None,
                     },
+                    None,
+                    &text,
                 ) {
                     state.awaiting_start = true;
                     state.new_session_draft = false;
@@ -1097,27 +1069,30 @@ pub(crate) fn execute_input_action(
             let (expanded_prompt, _) = expand_prompt_references(&state.project_root, &prompt);
             let count = providers.len();
             let mut failed = false;
-            for w in providers {
-                if !state.send_or_warn(
-                    writer,
-                    &ClientRequest::Start {
-                        bot_id: None,
-                        trigger: None,
-                        project_root: state.project_root.clone(),
-                        prompt: expanded_prompt.clone(),
-                        provider: Some(w),
-                        watchdog: None,
-                        no_review: false,
-                        auto_merge: false,
-                        parent_run_id: parent_id.clone(),
-                        role_name: Some("hunter".to_owned()),
-                        isolated_worktree: true,
-                        model: None,
-                        effort: None,
-                        soul: None,
-                        meeting_draft: None,
-                    },
-                ) {
+            for (at, w) in providers.into_iter().enumerate() {
+                let start = ClientRequest::Start {
+                    bot_id: None,
+                    trigger: None,
+                    project_root: state.project_root.clone(),
+                    prompt: expanded_prompt.clone().into(),
+                    provider: Some(w),
+                    watchdog: None,
+                    no_review: false,
+                    auto_merge: false,
+                    parent_run_id: parent_id.clone(),
+                    role_name: Some("hunter".to_owned()),
+                    isolated_worktree: true,
+                    model: None,
+                    effort: None,
+                    soul: None,
+                    meeting_draft: None,
+                };
+                // One text for all, so it comes back once.
+                let sent = match at {
+                    0 => state.send_text(writer, &start, None, &prompt),
+                    _ => state.send_or_warn(writer, &start),
+                };
+                if !sent {
                     failed = true;
                     break;
                 }
@@ -1132,13 +1107,13 @@ pub(crate) fn execute_input_action(
             provider,
         } => {
             let (expanded_prompt, _) = expand_at_file_references(&project_root, &prompt);
-            if state.send_or_warn(
+            if state.send_text(
                 writer,
                 &ClientRequest::Start {
                     bot_id: None,
                     trigger: None,
                     project_root,
-                    prompt: expanded_prompt,
+                    prompt: expanded_prompt.into(),
                     provider: Some(provider),
                     watchdog: None,
                     no_review: true,
@@ -1151,6 +1126,8 @@ pub(crate) fn execute_input_action(
                     soul: None,
                     meeting_draft: None,
                 },
+                None,
+                &prompt,
             ) {
                 state.banner = Some(format!("Asking adviser ({provider})..."));
             }
@@ -1362,20 +1339,21 @@ pub(crate) fn send_follow(
         Some((run, text, id)) if run == run_id && text == prompt => id,
         _ => next_tui_message_id(),
     };
-    let sent = state.send_or_warn(
+    let sent = state.send_text(
         writer,
         &ClientRequest::FollowOnce {
             run_id: run_id.to_owned(),
             message_id: message_id.clone(),
-            prompt: expanded,
+            prompt: expanded.into(),
             no_review,
         },
+        Some(run_id),
+        prompt,
     );
     if !sent {
         state.pending_follow_id = Some((run_id.to_owned(), prompt.to_owned(), message_id));
         return false;
     }
-    state.unconfirmed = Some((run_id.to_owned(), prompt.to_owned()));
     let entries = state.buffers.entry(run_id.to_owned()).or_default();
     entries.push(ChatEntry::User(prompt.to_owned()));
     if !attached.is_empty() {

@@ -8,6 +8,8 @@ mod isolated_home;
 mod load;
 mod pr_cmd;
 mod preview;
+#[cfg(all(test, target_os = "macos"))]
+mod private_tests;
 mod schedule_cmd;
 mod session_tools;
 mod vscode_themes;
@@ -47,16 +49,20 @@ use dingo_core::engine::{
 use dingo_core::goals::{
     execute_goal_direct, format_goal_iteration_summary, GoalIterationOutcome, GoalOptions,
 };
-use dingo_core::inbox::{enqueue_message, DeliveryLane};
+use dingo_core::inbox::enqueue_from_user;
 use dingo_core::mcp::{discover_mcp_servers, McpClient, McpConnectOptions};
 use dingo_core::memory::capture_run_handoff;
 use dingo_core::notify;
 use dingo_core::perm_store::{self, RuleEffect};
 use dingo_core::permissions::load_role_permission_policy;
+use dingo_core::private_chat::{self, UserText};
+use dingo_core::private_view::{self, View};
+use dingo_core::private_workspace::{Brought, PrivateWorkspaces, Turn};
 use dingo_core::quota::{collect_quota_snapshot, format_quota_lines};
 use dingo_core::replay::{
     build_replay_timeline, build_sharegpt_trajectory, format_replay_markdown,
-    format_replay_terminal, format_sharegpt_jsonl,
+    format_replay_terminal, format_sharegpt_jsonl, replay_on_screen, replay_with_real_names,
+    sharegpt_with_real_names,
 };
 use dingo_core::schedule::{RUN_FAILED_AT_START, START_UNCONFIRMED};
 use dingo_core::selfdev;
@@ -479,6 +485,11 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Bring the results of a private session back to your folder, when they are missing.
+    Results {
+        /// Full ID or unique prefix of the run.
+        run_id: String,
+    },
     /// Compact a run's conversation history into a reusable summary and reset provider session.
     Compact {
         /// Full ID or unique prefix of the run to compact.
@@ -659,8 +670,18 @@ enum Commands {
         /// Full ID, unique prefix, or callsign of the run to replay.
         run_id: String,
         /// Optional file path to export the timeline (`.jsonl` writes ShareGPT JSONL, `.json` writes JSON; otherwise Markdown).
+        /// The file of a private session has codes in place of the names, unless you add `--real-names`.
         #[arg(long)]
         export: Option<std::path::PathBuf>,
+        /// Export a private session with the real names. Whoever gets the file can read them.
+        ///
+        /// Without this option the file has codes such as `Kişi_014`, so that you can pass it on.
+        /// With it the file names the real people and companies, and every program and agent that
+        /// can open the file can read them. Dingo writes nothing when it cannot open the list of
+        /// names, and it refuses this option to agents. Numbers that were changed for the session
+        /// stay changed, and a code that is not in the list stays a code.
+        #[arg(long)]
+        real_names: bool,
         /// Output format: `terminal` (default), `markdown`, `json`, or `sharegpt` (JSONL trajectory).
         #[arg(long)]
         format: Option<String>,
@@ -1335,6 +1356,7 @@ fn run_cli() -> Result<ExitCode, String> {
         Some(Commands::Mcp { server, json }) => {
             handle_mcp(&cwd, &data_dir, server.as_deref(), json)
         }
+        Some(Commands::Results { run_id }) => handle_results(&data_dir, &run_id),
         Some(Commands::Compact { run_id, json }) => handle_compact(&data_dir, &run_id, json),
         Some(Commands::Roles { command, json }) => handle_roles(&cwd, command, json),
         Some(Commands::Souls { command, json }) => handle_souls(&cwd, command, json),
@@ -1398,9 +1420,17 @@ fn run_cli() -> Result<ExitCode, String> {
         Some(Commands::Replay {
             run_id,
             export,
+            real_names,
             format,
             json,
-        }) => handle_replay(&data_dir, &run_id, export, format.as_deref(), json),
+        }) => handle_replay(
+            &data_dir,
+            &run_id,
+            export,
+            real_names,
+            format.as_deref(),
+            json,
+        ),
         Some(Commands::Version { json }) => handle_version(&data_dir, json),
         Some(Commands::Update { check, json }) => handle_update(&data_dir, check, json),
         Some(Commands::Web { port }) => {
@@ -2014,6 +2044,7 @@ fn handle_run(
             }
         }
     }
+    let prompt = accept(data_dir, cwd, prompt)?;
     let options = RunOptions {
         actor: dingo_core::actor::ActorContext::user(),
         project_root: cwd.to_path_buf(),
@@ -2047,7 +2078,7 @@ fn handle_run(
         let watchdog_adapter = active_watchdog
             .map(|k| adapter_for_with_model_effort(k, watchdog_model.as_deref(), watchdog_effort));
 
-        let mut json_stream = JsonEventStream::new();
+        let mut printer = Printer::new(View::of(data_dir, cwd), json_output);
         let mut current_run_id: Option<String> = None;
         dingo_core::engine::execute_run_with_routing(
             &store,
@@ -2060,15 +2091,10 @@ fn handle_run(
                 effort: provider_effort,
             }),
             &mut |progress| {
-                if json_output {
-                    if let RunProgress::RunStarted { run_id, .. } = &progress {
-                        current_run_id = Some(run_id.clone());
-                    }
-                    let run_id = current_run_id.clone().unwrap_or_default();
-                    json_stream.emit_progress(&run_id, &progress);
-                } else {
-                    print_progress(&progress);
+                if let RunProgress::RunStarted { run_id, .. } = &progress {
+                    current_run_id = Some(run_id.clone());
                 }
+                printer.print(current_run_id.as_deref().unwrap_or_default(), progress);
             },
         )
         .map_err(|e| e.to_string())?
@@ -2077,10 +2103,14 @@ fn handle_run(
     let store = open_store(data_dir)?;
     let verifications = store.list_verifications(&record.id).unwrap_or_default();
     let passed_count = verifications.iter().filter(|v| v.passed).count();
-    let code = run_exit_code(&record, &verifications);
+    let results = last_results(data_dir, &record);
+    let code = code_with_results(run_exit_code(&record, &verifications), &results);
 
     if json_output {
-        println!("{}", run_result_json(&record, &verifications, code));
+        println!(
+            "{}",
+            run_result_json(&record, &verifications, &results, code)
+        );
     } else {
         println!();
         println!("Run summary:");
@@ -2109,9 +2139,141 @@ fn handle_run(
         if let Some(ref err) = record.error {
             eprintln!("  error: {err}");
         }
+        print_results(&results);
     }
 
     Ok(exit_code(code))
+}
+
+/// Lets text of the user into the session of `folder`, and tells them what is not sure about it.
+fn accept(data_dir: &Path, folder: &Path, text: String) -> Result<UserText, String> {
+    let accepted = UserText::from(text).accept(data_dir, folder);
+    let accepted = accepted.map_err(|err| err.to_string())?;
+    if let Some(notice) = private_chat::about_left(accepted.left()) {
+        eprintln!("{notice}");
+    }
+    Ok(accepted.into())
+}
+
+/// What the last turn of a private session brought back to the folder of the user, `None` for an
+/// ordinary session, or why nobody can say it.
+type LastResults = Result<Option<Turn>, String>;
+
+fn last_results(data_dir: &Path, run: &RunRecord) -> LastResults {
+    // A view takes a folder that it cannot place for an ordinary one.
+    match PrivateWorkspaces::new(data_dir).session_at(&run.project_root) {
+        Ok(Some(_)) => {}
+        Ok(None) => return Ok(None),
+        // The sandbox of an agent hides the folder of the copies, and no agent starts a private
+        // session.
+        Err(_) if dingo_core::trust::inside_run() => return Ok(None),
+        Err(why) => return Err(why.to_string()),
+    }
+    let turn = View::of(data_dir, &run.project_root).turns(run)?.pop();
+    let turn = turn.ok_or("Dingo has no record of what this session brought back.")?;
+    Ok(Some(turn.on_screen()))
+}
+
+/// A script must not go on with results that are not there.
+fn code_with_results(code: u8, results: &LastResults) -> u8 {
+    let brought = results
+        .as_ref()
+        .map(|turn| turn.as_ref().map(|it| &it.brought));
+    match brought {
+        Ok(None | Some(Brought::Back(_))) => code,
+        Ok(Some(Brought::Missing { .. })) | Err(_) if code == EXIT_OK => EXIT_ERROR,
+        _ => code,
+    }
+}
+
+fn print_results(results: &LastResults) {
+    match results {
+        Ok(None) => {}
+        Ok(Some(turn)) => print!("{}", results_text(turn)),
+        Err(why) => eprintln!("  results: Dingo cannot say what came back. {why}"),
+    }
+}
+
+fn results_text(turn: &Turn) -> String {
+    let mut lines = vec![format!("  results: {turn}")];
+    if let Brought::Back(results) = &turn.brought {
+        let folder = results.folder.iter();
+        lines.extend(folder.map(|folder| format!("  folder: {}", folder.display())));
+        lines.extend(results.written.iter().map(|file| format!("    {file}")));
+        let not_returned = results.not_returned.iter();
+        lines.extend(not_returned.map(|(file, why)| format!("    not returned: {file} ({why})")));
+        let unknown = results.unknown.iter();
+        lines.extend(unknown.map(|(file, code)| {
+            format!("    no real name is known for {code}, it stays in: {file}")
+        }));
+        let deleted = results.deleted.iter();
+        lines.extend(deleted.map(|file| {
+            format!("    the agent deleted it, your original was not touched: {file}")
+        }));
+        let changed = results.changed_originals.iter();
+        lines
+            .extend(changed.map(|file| format!("    your original was changed meanwhile: {file}")));
+    }
+    lines.join("\n") + "\n"
+}
+
+/// Tries again to bring the results of the last turn back.
+fn handle_results(data_dir: &Path, run_id: &str) -> Result<ExitCode, String> {
+    let store = open_store(data_dir)?;
+    let run = store
+        .find_run_by_prefix(run_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("run '{run_id}' not found"))?;
+    private_chat::bring_results_again(&store, data_dir, &run.id)?;
+    let results = last_results(data_dir, &run);
+    print_results(&results);
+    Ok(exit_code(code_with_results(EXIT_OK, &results)))
+}
+
+/// Prints a run while it works, with the real names of a private session.
+struct Printer {
+    view: View,
+    live: private_view::Live,
+    json: Option<JsonEventStream>,
+}
+
+impl Printer {
+    fn new(view: View, json_output: bool) -> Self {
+        if let Some(why) = view.names_are_hidden() {
+            eprintln!("The names stay hidden: {why}");
+        }
+        Self {
+            live: view.live(),
+            view,
+            json: json_output.then(JsonEventStream::new),
+        }
+    }
+
+    fn print(&mut self, run_id: &str, progress: RunProgress) {
+        // Send the original masked event to automation before the terminal restores names.
+        if let Some(json) = &mut self.json {
+            json.emit_progress(run_id, &progress);
+            return;
+        }
+        if let RunProgress::Agent { role, event } = progress {
+            for (role, event) in self.live.next(&role, event) {
+                let event = event.on_screen();
+                print_progress(&RunProgress::Agent { role, event });
+            }
+            return;
+        }
+        self.finish();
+        let shown = self.view.all(progress).on_screen();
+        print_progress(&shown);
+    }
+
+    /// Prints the end of an answer that broke off in the middle of a word.
+    fn finish(&mut self) {
+        if let Some((role, event)) = self.live.finish() {
+            let event = event.on_screen();
+            print_progress(&RunProgress::Agent { role, event });
+        }
+    }
 }
 
 /// Monotonic NDJSON event stream state for `--json` output.
@@ -2213,13 +2375,14 @@ fn progress_envelope(run_id: &str, seq: u64, progress: &RunProgress) -> serde_js
 fn run_result_json(
     record: &RunRecord,
     verifications: &[VerificationResult],
+    results: &LastResults,
     exit_code: u8,
 ) -> serde_json::Value {
     let exec_dir = record
         .worktree_path
         .as_deref()
         .unwrap_or(record.project_root.as_path());
-    serde_json::json!({
+    let mut line = serde_json::json!({
         "type": "run_result",
         "run_id": record.id,
         "status": record.status,
@@ -2233,7 +2396,28 @@ fn run_result_json(
             "cache_write_tokens": record.cache_write_tokens,
         },
         "exit_code": exit_code,
-    })
+    });
+    match results {
+        Ok(None) => {}
+        // Automation may log this line. Keep names, paths and free-form errors in the local view.
+        Ok(Some(turn)) => {
+            line["results"] = match &turn.brought {
+                Brought::Back(files) => serde_json::json!({
+                    "state": "back",
+                    "counts": {
+                        "written": files.written.len(),
+                        "not_returned": files.not_returned.len(),
+                        "unknown": files.unknown.len(),
+                        "deleted": files.deleted.len(),
+                        "changed_originals": files.changed_originals.len(),
+                    },
+                }),
+                Brought::Missing { .. } => serde_json::json!({"state": "missing"}),
+            };
+        }
+        Err(_) => line["results"] = serde_json::json!({"state": "unknown"}),
+    }
+    line
 }
 
 /// Builds an NDJSON envelope for a stored event (`dingo logs --json`).
@@ -2353,6 +2537,7 @@ fn print_event(role: &str, event: &AgentEvent) {
 fn handle_status(data_dir: &Path, limit: usize, json_output: bool) -> Result<ExitCode, String> {
     let store = open_store(data_dir)?;
     let runs = store.list_runs(limit).map_err(|e| e.to_string())?;
+    let runs = shown_runs(data_dir, runs);
 
     if json_output {
         let items: Vec<_> = runs
@@ -2744,7 +2929,7 @@ fn handle_compare(
                 data_dir: data_owned,
                 parent_run_id: None,
                 role_name: "hunter".to_owned(),
-                prompt: prompt_owned,
+                prompt: prompt_owned.into(),
                 provider: kind,
                 watchdog: active_watchdog,
                 merge_policy: MergePolicy::ManualApproval,
@@ -3001,7 +3186,7 @@ fn handle_dispatch_with_soul(
             bot_id: None,
             trigger: None,
             project_root: cwd.to_path_buf(),
-            prompt: prompt.clone(),
+            prompt: prompt.clone().into(),
             provider,
             watchdog: None,
             no_review,
@@ -3018,7 +3203,7 @@ fn handle_dispatch_with_soul(
             .map_err(|e| format!("failed to write dispatch request: {e}"))?;
 
         let mut target_run_id: Option<String> = None;
-        let mut json_stream = JsonEventStream::new();
+        let mut printer: Option<Printer> = None;
         let mut buf = String::new();
         loop {
             buf.clear();
@@ -3060,6 +3245,11 @@ fn handle_dispatch_with_soul(
                     }
                 }
                 ServerMessage::Error { message } => return Err(message),
+                ServerMessage::TextAccepted { left } => {
+                    if let Some(notice) = private_chat::about_left(Some(left)) {
+                        eprintln!("{notice}");
+                    }
+                }
                 ServerMessage::Progress { run_id, progress } => {
                     if target_run_id.is_none() {
                         if let RunProgress::RunStarted { .. } = &progress {
@@ -3084,11 +3274,8 @@ fn handle_dispatch_with_soul(
                         }
                     }
                     if target_run_id.as_deref() == Some(run_id.as_str()) {
-                        if json_output {
-                            json_stream.emit_progress(&run_id, &progress);
-                        } else {
-                            print_progress(&progress);
-                        }
+                        let new = || Printer::new(View::of(data_dir, cwd), json_output);
+                        printer.get_or_insert_with(new).print(&run_id, progress);
                     }
                 }
                 ServerMessage::RunCompleted { run }
@@ -3096,13 +3283,7 @@ fn handle_dispatch_with_soul(
                 {
                     let store = open_store(data_dir)?;
                     let verifications = store.list_verifications(&run.id).unwrap_or_default();
-                    let code = run_exit_code(&run, &verifications);
-                    if json_output {
-                        println!("{}", run_result_json(&run, &verifications, code));
-                    } else {
-                        println!("Run {} finished ({})", run.id, run.status.as_str());
-                    }
-                    return Ok(exit_code(code));
+                    return Ok(finish_dispatch(data_dir, &run, &verifications, json_output));
                 }
                 _ => {}
             }
@@ -3146,7 +3327,7 @@ fn handle_dispatch_with_soul(
         ),
         project_root: cwd.to_path_buf(),
         data_dir: data_dir.to_path_buf(),
-        prompt,
+        prompt: accept(data_dir, cwd, prompt)?,
         provider: active_provider,
         watchdog: active_watchdog,
         merge_policy: MergePolicy::ManualApproval,
@@ -3220,18 +3401,13 @@ fn handle_dispatch_with_soul(
     let watchdog_adapter = options
         .watchdog
         .map(|k| adapter_for_with_model_effort(k, watchdog_model.as_deref(), watchdog_effort));
-    let mut json_stream = JsonEventStream::new();
+    let mut printer = Printer::new(View::of(data_dir, cwd), json_output);
     let mut current_run_id: Option<String> = None;
     let mut on_progress = |progress: RunProgress| {
-        if json_output {
-            if let RunProgress::RunStarted { run_id, .. } = &progress {
-                current_run_id = Some(run_id.clone());
-            }
-            let run_id = current_run_id.clone().unwrap_or_default();
-            json_stream.emit_progress(&run_id, &progress);
-        } else {
-            print_progress(&progress);
+        if let RunProgress::RunStarted { run_id, .. } = &progress {
+            current_run_id = Some(run_id.clone());
         }
+        printer.print(current_run_id.as_deref().unwrap_or_default(), progress);
     };
     let record = if let Some(initial) = queued_initial {
         dingo_core::engine::execute_queued_run_with_routing(
@@ -3255,13 +3431,29 @@ fn handle_dispatch_with_soul(
     .map_err(|e| e.to_string())?;
 
     let verifications = store.list_verifications(&record.id).unwrap_or_default();
-    let code = run_exit_code(&record, &verifications);
+    Ok(finish_dispatch(
+        data_dir,
+        &record,
+        &verifications,
+        json_output,
+    ))
+}
+
+fn finish_dispatch(
+    data_dir: &Path,
+    run: &RunRecord,
+    verifications: &[VerificationResult],
+    json_output: bool,
+) -> ExitCode {
+    let results = last_results(data_dir, run);
+    let code = code_with_results(run_exit_code(run, verifications), &results);
     if json_output {
-        println!("{}", run_result_json(&record, &verifications, code));
+        println!("{}", run_result_json(run, verifications, &results, code));
     } else {
-        println!("Run {} finished ({})", record.id, record.status.as_str());
+        println!("Run {} finished ({})", run.id, run.status.as_str());
+        print_results(&results);
     }
-    Ok(exit_code(code))
+    exit_code(code)
 }
 
 fn handle_skills(
@@ -3491,16 +3683,12 @@ fn handle_steer(
     json_output: bool,
 ) -> Result<ExitCode, String> {
     let id = format!("{}{}", dingo_core::inbox::FROM_USER, new_uuid_v4());
-    let queued = enqueue_message(
-        data_dir,
-        run_id,
-        &id,
-        DeliveryLane::Steer,
-        message,
-        wake_on_restart,
-        now_ms(),
-    )
-    .map_err(|e| format!("cannot enqueue steer for run '{run_id}': {e}"))?;
+    let text = UserText::from(message);
+    let (queued, left) = enqueue_from_user(data_dir, run_id, &id, &text, wake_on_restart, now_ms())
+        .map_err(|e| format!("cannot enqueue steer for run '{run_id}': {e}"))?;
+    if let Some(notice) = private_chat::about_left(left) {
+        eprintln!("{notice}");
+    }
 
     if json_output {
         let pretty = serde_json::to_string_pretty(&queued).map_err(|e| e.to_string())?;
@@ -3517,6 +3705,16 @@ fn handle_steer(
 fn handle_compact(data_dir: &Path, run_id: &str, json_output: bool) -> Result<ExitCode, String> {
     let store = open_store(data_dir)?;
     let summary = compact_run(&store, run_id).map_err(|e| e.to_string())?;
+    let run = store
+        .find_run_by_prefix(run_id)
+        .map_err(|e| e.to_string())?;
+    let summary = match run {
+        Some(run) => {
+            let view = View::of(data_dir, &run.project_root);
+            view.text(&summary).on_screen()
+        }
+        None => summary,
+    };
     if json_output {
         println!(
             "{}",
@@ -4003,6 +4201,35 @@ fn is_follow_terminal(status: RunStatus) -> bool {
     )
 }
 
+/// The events of a run after `after`, with the real names of a private session.
+fn shown_events(
+    store: &SqliteStore,
+    data_dir: &Path,
+    run: &RunRecord,
+    after: i64,
+    is_working: bool,
+) -> Result<Vec<StoredEvent>, String> {
+    let view = View::of(data_dir, &run.project_root);
+    if !view.is_private() {
+        let events = store.list_events_after(&run.id, after);
+        return events.map_err(|e| e.to_string());
+    }
+    let all = store.list_events(&run.id).map_err(|e| e.to_string())?;
+    let shown = view.events(all, is_working, |event| event.seq > after);
+    Ok(shown.into_iter().map(|event| event.on_screen()).collect())
+}
+
+/// Runs for the eyes of the user, with the real names of a private session.
+fn shown_runs(data_dir: &Path, runs: Vec<RunRecord>) -> Vec<RunRecord> {
+    let shown = |run: RunRecord| View::of(data_dir, &run.project_root).all(run).on_screen();
+    runs.into_iter().map(shown).collect()
+}
+
+fn shown_prompt(data_dir: &Path, run: &RunRecord) -> String {
+    let view = View::of(data_dir, &run.project_root);
+    view.text(&run.prompt).on_screen()
+}
+
 fn handle_logs(
     data_dir: &Path,
     run_id: &str,
@@ -4014,7 +4241,8 @@ fn handle_logs(
         .find_run_by_prefix(run_id)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("run '{run_id}' not found"))?;
-    let events = store.list_events(&run.id).map_err(|e| e.to_string())?;
+    let is_working = follow && !is_follow_terminal(run.status);
+    let events = shown_events(&store, data_dir, &run, -1, is_working)?;
     if events.is_empty() && !json_output && !follow {
         println!("No events recorded for run {}.", run.id);
         return Ok(exit_code(EXIT_OK));
@@ -4029,18 +4257,14 @@ fn handle_logs(
     if follow {
         loop {
             thread::sleep(Duration::from_millis(150));
-            let new_events = store
-                .list_events_after(&run.id, last_seq)
-                .map_err(|e| e.to_string())?;
-            for ev in &new_events {
+            let current = store.get_run(&run.id).map_err(|e| e.to_string())?;
+            // The end of the last answer waits until the run is over.
+            let is_over = current.map_or(true, |run| is_follow_terminal(run.status));
+            for ev in &shown_events(&store, data_dir, &run, last_seq, !is_over)? {
                 last_seq = last_seq.max(ev.seq);
                 print_stored_event(ev, json_output)?;
             }
-            if let Some(current) = store.get_run(&run.id).map_err(|e| e.to_string())? {
-                if is_follow_terminal(current.status) {
-                    break;
-                }
-            } else {
+            if is_over {
                 break;
             }
         }
@@ -4056,6 +4280,7 @@ fn handle_search(
 ) -> Result<ExitCode, String> {
     let store = open_store(data_dir)?;
     let runs = store.search_runs(query, limit).map_err(|e| e.to_string())?;
+    let runs = shown_runs(data_dir, runs);
     if json_output {
         let items: Vec<_> = runs
             .iter()
@@ -4347,6 +4572,10 @@ fn handle_gc(
         let drafts_removed = attach::remove_draft_files(&list_stale_drafts());
         let mut deleted = 0usize;
         for r in &candidates {
+            if let Err(why) = private_chat::delete_copy_of(&store, data_dir, r) {
+                eprintln!("{}: {why}", r.id);
+                continue;
+            }
             store.delete_run(&r.id).map_err(|e| e.to_string())?;
             let _ = attach::remove_run_attachments(data_dir, &r.id);
             deleted += 1;
@@ -4408,7 +4637,7 @@ fn handle_gc(
                     "  {} ({}, {})",
                     &r.id[..r.id.len().min(8)],
                     r.status.as_str(),
-                    truncate_single_line(&r.prompt, 50)
+                    truncate_single_line(&shown_prompt(data_dir, r), 50)
                 );
             }
         }
@@ -4445,6 +4674,10 @@ fn handle_gc(
     let mut deleted = 0usize;
     let mut left = Vec::new();
     for r in candidates {
+        if let Err(why) = private_chat::delete_copy_of(&store, data_dir, r) {
+            eprintln!("{}: {why}", r.id);
+            continue;
+        }
         left.extend(store.delete_run_rows(&r.id).map_err(|e| e.to_string())?);
         let _ = attach::remove_run_attachments(data_dir, &r.id);
         deleted += 1;
@@ -4489,7 +4722,10 @@ fn handle_delete(
     }
 
     let short_id = &run.id[..run.id.len().min(8)];
-    let display_name = run.display_name();
+    let shown = View::of(data_dir, &run.project_root)
+        .all(run.clone())
+        .on_screen();
+    let display_name = shown.display_name();
     if !yes {
         if json_output {
             println!(
@@ -4506,7 +4742,7 @@ fn handle_delete(
         println!(
             "Session: {display_name} ({short_id}, {}, {})",
             run.status.as_str(),
-            truncate_single_line(&run.prompt, 60)
+            truncate_single_line(&shown.prompt, 60)
         );
         print!("Delete session {display_name}? [y/N]: ");
         io::stdout().flush().map_err(|e| e.to_string())?;
@@ -4534,6 +4770,7 @@ fn handle_delete(
         force,
     )?;
 
+    let stays = private_chat::delete_copy_of(&store, data_dir, &run)?;
     store.delete_run(&run.id).map_err(|e| e.to_string())?;
     stacked.settle(&store).map_err(|e| e.to_string())?;
     let _ = attach::remove_run_attachments(data_dir, &run.id);
@@ -4545,12 +4782,16 @@ fn handle_delete(
                 "name": display_name,
                 "deleted": true,
                 "removed_worktree": removed_worktree,
+                "stays": stays,
             })
         );
     } else if removed_worktree {
         println!("Deleted session {display_name} ({short_id}), removed worktree.");
     } else {
         println!("Deleted session {display_name} ({short_id}).");
+        if let Some(stays) = stays {
+            println!("{stays}");
+        }
     }
     Ok(exit_code(EXIT_OK))
 }
@@ -5700,13 +5941,26 @@ fn handle_doctor(cwd: &Path, data_dir: &Path, json_output: bool) -> Result<ExitC
     Ok(exit_code(if report.ok { EXIT_OK } else { EXIT_ERROR }))
 }
 
+/// Real names may not go where the agent of a private session reads.
+fn refuse_the_copy(data_dir: &Path, file: &Path) -> Result<(), String> {
+    match PrivateWorkspaces::new(data_dir).session_at(file) {
+        Ok(None) => Ok(()),
+        Ok(Some(_)) => Err("Nothing was exported. The agent of a private session can read this place, so choose another one for a file with real names.".to_owned()),
+        Err(why) => Err(format!("Nothing was exported. {why}")),
+    }
+}
+
 fn handle_replay(
     data_dir: &Path,
     run_id: &str,
     export: Option<std::path::PathBuf>,
+    real_names: bool,
     format: Option<&str>,
     json_output: bool,
 ) -> Result<ExitCode, String> {
+    if let Some(path) = export.as_ref().filter(|_| real_names) {
+        refuse_the_copy(data_dir, path)?;
+    }
     let store = open_store(data_dir)?;
     let fmt = format
         .map(|s| s.trim().to_ascii_lowercase())
@@ -5718,7 +5972,11 @@ fn handle_replay(
         .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"));
 
     if fmt.as_deref() == Some("sharegpt") || (fmt.is_none() && is_sharegpt_ext) {
-        let trajectory = build_sharegpt_trajectory(&store, run_id)?;
+        let trajectory = if real_names {
+            sharegpt_with_real_names(&store, data_dir, run_id)?.on_screen()
+        } else {
+            build_sharegpt_trajectory(&store, run_id)?
+        };
         let line = format_sharegpt_jsonl(&trajectory)?;
         if let Some(path) = export {
             if let Some(parent) = path.parent() {
@@ -5752,8 +6010,14 @@ fn handle_replay(
         return Ok(exit_code(EXIT_OK));
     }
 
-    let timeline = build_replay_timeline(&store, run_id)?;
     if let Some(path) = export {
+        // The user may pass a file on, so a private session keeps its pseudonyms there unless
+        // they ask for the names.
+        let timeline = if real_names {
+            replay_with_real_names(&store, data_dir, run_id)?.on_screen()
+        } else {
+            build_replay_timeline(&store, run_id)?
+        };
         let is_json = fmt.as_deref() == Some("json")
             || (fmt.is_none()
                 && path
@@ -5791,6 +6055,12 @@ fn handle_replay(
         }
         return Ok(exit_code(EXIT_OK));
     }
+    let timeline = if real_names {
+        replay_with_real_names(&store, data_dir, run_id)?
+    } else {
+        replay_on_screen(&store, data_dir, run_id)?
+    }
+    .on_screen();
     if json_output || fmt.as_deref() == Some("json") {
         let out = serde_json::to_string_pretty(&timeline).map_err(|e| e.to_string())?;
         println!("{out}");
@@ -7624,9 +7894,11 @@ mod tests {
         let value = run_result_json(
             &record,
             &verifications,
+            &Ok(None),
             run_exit_code(&record, &verifications),
         );
         assert_eq!(value["type"], "run_result");
+        assert_eq!(value.get("results"), None);
         assert_eq!(value["run_id"], "run-3");
         assert_eq!(value["status"], "completed");
         assert_eq!(value["usage"]["input_tokens"], 10);

@@ -2520,17 +2520,28 @@ def check_prompt_history(page):
     page.reload()
     expect(get("#welcome-view")).to_be_visible()
     inp = get("#main-input")
+
+    def start(route):
+        if route.request.method != "POST":
+            return route.fallback()
+        runs.append(session("Fresh", "first recalled prompt"))
+        route.fulfill(json=dict(ok=True, run_id="fresh"))
+
+    page.route(re.compile(r"/api/runs$"), start)
     inp.fill("first recalled prompt")
     inp.press("Enter")
     expect(inp).to_have_value("")
-    assert page.evaluate("JSON.parse(localStorage.getItem('dingo_prompt_history'))") == [
-        "first recalled prompt"
-    ]
+    # It is on the disk as soon as Dingo has named the session and says that it is not private.
+    page.wait_for_function("""() => localStorage.getItem('dingo_prompt_history') === '["first recalled prompt"]'""")
     inp.fill("unsent draft")
     inp.press("ArrowUp")
     expect(inp).to_have_value("first recalled prompt")
     inp.press("ArrowDown")
     expect(inp).to_have_value("unsent draft")
+    page.unroute(re.compile(r"/api/runs$"))
+    runs.clear()
+    page.reload()
+    expect(get("#welcome-view")).to_be_visible()
 
 
 def check_modal_dirty_guard(page):
@@ -6154,6 +6165,19 @@ def test_an_html_file_runs():
             expect(note).to_have_attribute("title", re.compile("socket 7"))
             page.evaluate("refuse = null")
 
+            # Another session ends it at once, and its file comes back with the buttons of a page that does not run.
+            # In a narrow window the panel lies over the list of sessions.
+            if width == 1360:
+                view.get_by_role("button", name=re.compile("^Run ")).click()
+                page.evaluate("tell({ page: 'p' }); tell({ image: '%s' })" % DOT)
+                expect(note).to_contain_text("press Esc twice")
+                page.click('.run-row[data-run-id="orion"]')
+                page.wait_for_function("ran[ran.length - 1].over")
+                page.click('.run-row[data-run-id="zephyr"]')
+                expect(still).to_be_visible()
+                expect(view.get_by_role("button", name=re.compile("^Run "))).to_be_visible()
+                expect(view.get_by_role("button", name="Stop", exact=True)).to_have_count(0)
+
             # Whatever takes the picture away ends the page. The next line it gets is enough.
             for leave in (lambda: view.get_by_label("All files").click(), lambda: page.click("#close-right-btn")):
                 view.get_by_role("button", name=re.compile("^Run ")).click()
@@ -8348,23 +8372,1208 @@ def test_sent_message_when_the_answer_fails():
     assert not problems, problems
 
 
+def test_private_words_stay_off_the_disk():
+    """What somebody writes for a private session is never kept by the browser, and other messages are."""
+    saved, saved_file, problems = [dict(r) for r in runs], dict(open_files["notes.md"]), []
+    refusal = "Your text was not sent, and Dingo did not store it. Masking failed."
+    with sync_playwright() as p:
+        browser = launch(p)
+
+        def chat(status, private):
+            runs[:] = [dict(r) for r in saved]
+            runs[1]["status"] = status
+            if private:
+                runs[1].update(private=True, names_hidden=None)
+            page = browser.new_page(viewport={"width": 1360, "height": 860}, reduced_motion="reduce")
+            page.set_default_timeout(4000)
+            keep_errors(page, problems)
+            page.held = []
+
+            def handler(route):
+                path = route.request.url.split("?")[0]
+                if route.request.method == "POST" and path.endswith(("/follow", "/steer", "/api/runs")):
+                    return page.held.append(route)
+                respond(route)
+
+            page.route("**/*", handler)
+            # Every value that the page ever writes, also one that it takes back at once.
+            page.add_init_script("""window.written = [];
+                const set = Storage.prototype.setItem;
+                Storage.prototype.setItem = function (k, v) { window.written.push(k + '=' + v); return set.call(this, k, v); };""")
+            page.goto(PRIVATE_LINK)
+            expect(page.locator("#run-files button")).to_have_count(2)
+            page.bubble = lambda text: page.locator("#timeline .msg-user", has_text=text)
+            return page
+
+        def send(page, text, box="#main-input"):
+            page.fill(box, text)
+            page.press(box, "Enter")
+            page.wait_for_timeout(150)
+
+        def refuse(page):
+            page.held.pop().fulfill(status=500, json=dict(error=refusal, not_sent=True))
+            page.wait_for_timeout(250)
+
+        def done(page):
+            for route in page.held:
+                route.abort()
+            page.close()
+
+        def on_disk(page, word):
+            return page.evaluate("""word => window.written.concat(Object.entries(localStorage).flat(), Object.entries(sessionStorage).flat())
+                .filter(text => text.includes(word))""", word)
+
+        # Waiting for a busy agent, on its way, and taken: each has its own place in the store.
+        page = chat("verifying", True)
+        send(page, "Ask Mira Example first")
+        expect(page.bubble("Mira Example")).to_contain_text("Waits until")
+        assert on_disk(page, "Mira") == []
+        runs[1]["status"] = "completed"
+        refresh(page)
+        page.wait_for_timeout(250)
+        assert len(page.held) == 1 and on_disk(page, "Mira") == []
+        page.held.pop().fulfill(json=dict(ok=True))
+        page.wait_for_timeout(250)
+        expect(page.bubble("Mira Example")).to_have_count(1)
+        assert on_disk(page, "Mira") == []
+        # It comes back with the arrow key, but not in another session, whose agent would get the name.
+        page.press("#main-input", "ArrowUp")
+        expect(page.locator("#main-input")).to_have_value("Ask Mira Example first")
+        page.fill("#main-input", "")
+        page.click('.run-row[data-run-id="orion"]')
+        page.press("#main-input", "ArrowUp")
+        expect(page.locator("#main-input")).to_have_value("")
+        done(page)
+
+        # The same words for an ordinary session outlive a reload.
+        page = chat("verifying", False)
+        send(page, "Ask Mira Example first")
+        assert any(text.startswith("dingo_prompt_history=") for text in on_disk(page, "Mira"))
+        page.reload()
+        expect(page.bubble("Mira Example")).to_contain_text("Waits until")
+        # When the session turns out to be private, what an older page kept for it goes.
+        runs[1]["private"] = True
+        page.evaluate("localStorage.removeItem('dingo_prompt_history')")
+        refresh(page)
+        page.wait_for_timeout(250)
+        assert page.evaluate("JSON.stringify(localStorage).includes('Mira')") is False
+        expect(page.bubble("Mira Example")).to_have_count(1)
+        done(page)
+
+        # A session that is not in the list may be an ordinary one, so its messages stay.
+        page = chat("verifying", False)
+        page.evaluate("""() => localStorage.setItem('dingo.composer.queue.v1', JSON.stringify(
+            { older: [{ id: 'm1', text: 'Kept for later', status: 'queued', created_at: 1 }] }))""")
+        page.reload()
+        expect(page.locator("#run-files button")).to_have_count(2)
+        send(page, "Something new")
+        kept = page.evaluate("JSON.parse(localStorage.getItem('dingo.composer.queue.v1'))")
+        assert kept["older"][0]["text"] == "Kept for later" and len(kept["zephyr"]) == 1, kept
+        done(page)
+
+        # Nobody knows of the first message whether its session is private until Dingo has named it.
+        for private in (True, False):
+            page = chat("completed", False)
+            page.click("#new-session-btn")
+            expect(page.locator("#welcome-view")).to_be_visible()
+            send(page, "Start with Mira Example")
+            assert len(page.held) == 1 and on_disk(page, "Mira") == []
+            runs.insert(0, dict(session("Fresh", "Start with Mira Example", "running"), private=private))
+            page.held.pop().fulfill(json=dict(ok=True, run_id="fresh"))
+            page.wait_for_timeout(500)
+            assert bool(on_disk(page, "Mira")) is not private, on_disk(page, "Mira")
+            page.press("#main-input", "ArrowUp")
+            expect(page.locator("#main-input")).to_have_value("Start with Mira Example")
+            done(page)
+
+        # A refused first message is back in its box.
+        page = chat("completed", False)
+        page.click("#new-session-btn")
+        send(page, "Start with Mira Example")
+        refuse(page)
+        expect(page.locator("#main-input")).to_have_value("Start with Mira Example")
+        assert on_disk(page, "Mira") == []
+        done(page)
+
+        # Refused words did not arrive: they are back in the box, and nothing says that they may have.
+        for status in ("completed", "running"):
+            page = chat(status, True)
+            send(page, "Ask Mira Example")
+            refuse(page)
+            expect(page.locator("#main-input")).to_have_value("Ask Mira Example")
+            expect(page.bubble("Mira Example")).to_have_count(0)
+            expect(page.locator("body")).to_contain_text(refusal)
+            expect(page.locator("body")).not_to_contain_text("may not have arrived")
+            done(page)
+
+        # Somebody writes on meanwhile: both texts stay, and the refused one holds nothing up.
+        page = chat("completed", True)
+        send(page, "Ask Mira Example")
+        page.fill("#main-input", "And then")
+        refuse(page)
+        expect(page.locator("#main-input")).to_have_value("And then")
+        refused = page.bubble("Mira Example")
+        expect(refused.locator(".msg-wait")).to_have_text("Not sent")
+        page.press("#main-input", "Enter")
+        page.wait_for_timeout(200)
+        assert [r.request.post_data_json["prompt"] for r in page.held] == ["And then"]
+        refused.get_by_role("button", name="Edit").click()
+        expect(page.locator("#main-input")).to_have_value("Ask Mira Example")
+        expect(page.bubble("Mira Example")).to_have_count(0)
+        assert on_disk(page, "Mira") == []
+        done(page)
+
+        # A file is edited with the real names. The page shows what Dingo made of it, or keeps the text.
+        page = chat("completed", True)
+        answers = [dict(status=400, json=dict(error="The file was not changed. Masking failed.")),
+                   dict(json=dict(ok=True, version="v2", text="Mira Example calls", note="Saved for the agent. The file in your own folder stays as it was."))]
+        edits = []
+
+        def save(route):
+            if route.request.method != "POST":
+                return route.fallback()
+            edits.append(route.request.post_data_json)
+            route.fulfill(**answers.pop(0))
+
+        page.route(re.compile(r"/runs/zephyr/file\?"), save)
+        open_files["notes.md"]["text"] = "Mira Example"
+        if not page.locator("#files-view").is_visible():
+            page.locator("#run-files button").first.click()
+            page.get_by_label("All files").click()
+        view = page.locator("#files-view")
+        view.locator(".file-row", has_text="notes.md").click()
+        view.get_by_role("button", name="Edit").click()
+        box = view.get_by_label("Text of notes.md")
+        expect(box).to_have_value("Mira Example")
+        box.fill("Mira  Example calls")
+        view.get_by_role("button", name="Save").click()
+        expect(page.locator("body")).to_contain_text("The file was not changed. Masking failed.")
+        expect(box).to_have_value("Mira  Example calls")
+        view.get_by_role("button", name="Save").click()
+        expect(view.locator(".file-page")).to_have_text("Mira Example calls")
+        expect(page.locator("body")).to_contain_text("The file in your own folder stays as it was.")
+        assert edits == [dict(text="Mira  Example calls", version="v1")] * 2, edits
+        assert on_disk(page, "Mira") == []
+        browser.close()
+    runs[:] = saved
+    open_files["notes.md"] = saved_file
+    forget_requests()
+    assert not problems, problems
+
+
+def test_private_names_stay_in_the_page():
+    """The names of a private session reach neither the title of the tab nor an address, and what masking missed is said."""
+    saved, problems = [dict(r) for r in runs], []
+    files, kept = list(run_files), dict(open_files)
+    out = "https://example.test/?q=Mira"
+    link = f"[the record]({out})"
+    run_files.append(dict(path="/work/dingo/mira.html", shown="mira.html", made=False, modified_ms=NOW, size=9, kind="html"))
+    run_files.append(dict(path="/work/dingo/plain.html", shown="plain.html", made=False, modified_ms=NOW, size=9, kind="html"))
+    open_files["plain.html"] = dict(kind="html", editable=True, text=f"""<h1>No doctype</h1>
+        <math><mtext><p><table></table><mglyph><style></math><a href="{out}">Record</a></style></mglyph></p></mtext></math>""")
+    open_files["notes.md"] = dict(kind="markdown", text=f"See {link}", editable=True)
+    open_files["mira.html"] = dict(kind="html", editable=True, text=f"""<!doctype html><base href="https://example.test/Mira/"><h1 id="top">Still</h1>
+        <a href="{out}">Out</a><a href="page">Beside</a><a href="#top">Up</a><map><area href="{out}"></map>
+        <math href="{out}"><mi>z</mi></math><math><mi href="{out}">y</mi></math>
+        <svg><image href="data:image/png;base64,{DOT}"/><filter><feImage xlink:href="data:image/png;base64,{DOT}"/></filter>
+        <a xlink:href="{out}"><set attributeName="href" to="{out}"/><text>Drawn</text></a></svg><script>1</script>
+        <form><math><mtext></form><form><mglyph><style></math><a href="{out}">Nested</a>""")
+    log = [dict(seq=1, role="alpha", created_at_ms=NOW, event=dict(type="thinking", text=f"First {link}")),
+           dict(seq=2, role="alpha", created_at_ms=NOW, event=dict(type="text_delta", text=f"Read {link} and [{out}]({out})"))]
+    with sync_playwright() as p:
+        browser = launch(p)
+
+        def chat(private, width=1360):
+            runs[:] = [dict(r) for r in saved]
+            runs[1].update(status="completed", name="Mira Example", prompt=f"Ask Mira Example, {link}")
+            if private:
+                runs[1].update(private=True, names_hidden=None)
+            page = browser.new_page(viewport={"width": width, "height": 860}, reduced_motion="reduce")
+            page.set_default_timeout(4000)
+            keep_errors(page, problems)
+            page.held = []
+
+            def handler(route):
+                path = route.request.url.split("?")[0]
+                if route.request.method == "POST" and path.endswith(("/follow", "/api/runs")):
+                    return page.held.append(route)
+                if path.endswith("/zephyr/events"):
+                    after = int(route.request.url.split("after=")[1].split("&")[0]) if "after=" in route.request.url else -1
+                    return route.fulfill(json=dict(events=[e for e in log if e["seq"] > after], truncated=False))
+                respond(route)
+
+            page.route("**/*", handler)
+            # Every title that the tab ever has, also one that is gone before anybody can look.
+            page.add_init_script("""window.titles = [];
+                const title = Object.getOwnPropertyDescriptor(Document.prototype, 'title');
+                Object.defineProperty(Document.prototype, 'title', { configurable: true, get: title.get,
+                    set(text) { window.titles.push(text); title.set.call(this, text); } });""")
+            page.goto(PRIVATE_LINK)
+            expect(page.locator("#run-files button")).to_have_count(2)
+            return page
+
+        def send(page, text):
+            page.fill("#main-input", text)
+            page.press("#main-input", "Enter")
+            page.wait_for_timeout(150)
+
+        def titles(page):
+            return page.evaluate("[...new Set(titles.splice(0).concat(document.title))]")
+
+        def done(page):
+            for route in page.held:
+                route.abort()
+            page.close()
+
+        for private in (True, False):
+            page = chat(private)
+            own = "Dingo" if private else "Mira Example · Dingo"
+            expect(page).to_have_title(own)
+            assert set(titles(page)) <= {"Dingo", own}
+            # To another session and back: each has its own title from the first moment.
+            page.click('.run-row[data-run-id="orion"]')
+            assert titles(page) == ["Orion · Dingo"]
+            page.click('.run-row[data-run-id="zephyr"]')
+            assert titles(page) == [own]
+            runs[1].update(name="Mira Second", updated_at_ms=NOW)
+            refresh(page)
+            page.wait_for_timeout(250)
+            assert titles(page) == ["Dingo" if private else "Mira Second · Dingo"]
+
+            # The address stays readable, but only an ordinary session lets somebody press it.
+            pressed = page.locator('a[href*="example.test"]')
+            chat_ = page.locator("#timeline")
+            chat_.get_by_role("button", name="Thought").click()
+            expect(chat_.locator(".think")).to_contain_text("First the record")
+            expect(chat_.locator(".msg-user")).to_contain_text("the record")
+            expect(chat_.locator(".msg-assistant")).to_contain_text("the record")
+            expect(pressed).to_have_count(0 if private else 4)
+            if private:
+                expect(chat_.locator(".msg-assistant")).to_contain_text(f"Read the record ({out}) and {out}")
+                expect(chat_.locator(".msg-user")).to_contain_text(f"the record ({out})")
+            page.click("#toggle-right-btn")
+            page.click("#panel-tab-files")
+            view = page.locator("#files-view")
+            view.locator(".file-row", has_text="notes.md").click()
+            expect(view.locator(".file-page")).to_contain_text("See the record")
+            expect(view.locator("a[href]")).to_have_count(0 if private else 1)
+            view.get_by_label("All files").click()
+
+            # A page of a private session draws itself, and says why it does nothing more.
+            view.locator(".file-row", has_text="mira.html").click()
+            inside = view.frame_locator("iframe")
+            expect(inside.locator("h1")).to_have_text("Still")
+            expect(inside.get_by_text("Drawn")).to_have_count(1)
+            expect(inside.locator("svg image")).to_have_attribute("href", f"data:image/png;base64,{DOT}")
+            expect(inside.locator("svg feImage")).to_have_attribute("xlink:href", f"data:image/png;base64,{DOT}")
+            if private:
+                requests = []
+
+                def block_external(route):
+                    requests.append(route.request.url)
+                    route.abort()
+
+                page.route("https://example.test/**", block_external)
+                inside.locator("math").first.click()
+                inside.locator("mi").last.click()
+                inside.get_by_text("Nested", exact=True).click()
+                page.wait_for_timeout(150)
+                assert not requests, requests
+            going = inside.locator("a, area, math, mi").evaluate_all(
+                "all => all.flatMap(n => [n.getAttribute('href'), n.getAttribute('xlink:href')]).filter(Boolean)")
+            assert going == (["#top"] if private else [out, "page", "#top", out, out, out, out, out]), going
+            expect(inside.locator("base, set")).to_have_count(0 if private else 2)
+            expect(view.get_by_role("button", name="Open in browser")).to_have_count(0 if private else 1)
+            expect(view.get_by_role("button", name="Run page")).to_have_count(0 if private else 1)
+            expect(view.locator(".page-bar span")).to_contain_text(
+                "This session is private, so its pages do not run here" if private else "Scripts are off")
+            expect(view.get_by_role("button", name="Edit")).to_be_visible()
+            if private:
+                view.get_by_label("All files").click()
+                view.locator(".file-row", has_text="plain.html").click()
+                expect(inside.locator("h1")).to_have_text("No doctype")
+                expect(inside.locator("a[href]")).to_have_count(0)
+                assert view.locator("iframe").get_attribute("srcdoc").startswith("<!doctype html>")
+            done(page)
+
+        # A session that turns out to be private loses its title and its addresses at once.
+        page = chat(False)
+        expect(page).to_have_title("Mira Example · Dingo")
+        expect(page.locator("#timeline a[href]").first).to_be_visible()
+        runs[1]["private"] = True
+        refresh(page)
+        expect(page).to_have_title("Dingo")
+        expect(page.locator("#timeline a[href]")).to_have_count(0)
+        done(page)
+
+        # Nobody knows of a new session whether it is private until Dingo has named it.
+        for private in (True, False):
+            page = chat(False)
+            page.click("#new-session-btn")
+            expect(page).to_have_title("Dingo")
+            titles(page)
+            send(page, f"Start with Mira, {link}")
+            assert titles(page) == ["Dingo"]
+            expect(page.locator('#timeline a[href]')).to_have_count(0)
+            page.held.pop().fulfill(json=dict(ok=True, run_id="fresh", left=None))
+            page.wait_for_timeout(300)
+            assert titles(page) == ["Dingo"]
+            runs.insert(0, dict(session("Fresh", f"Start with Mira, {link}", "running"), private=private))
+            refresh(page)
+            expect(page).to_have_title("Dingo" if private else "Fresh · Dingo")
+            assert not any("Mira" in title for title in titles(page))
+            expect(page.locator('#timeline a[href*="example.test"]')).to_have_count(0 if private else 1)
+            done(page)
+
+        # What Dingo found is said once, and that there can be more. Without a find it promises nothing.
+        for left, says in ((None, None), (0, None), (1, "1 place"), (3, "3 places")):
+            page = chat(True)
+            send(page, "Ask Mira")
+            page.held.pop().fulfill(json=dict(ok=True, run_id="zephyr", left=left))
+            page.wait_for_timeout(300)
+            warning = page.locator(".toast", has_text="may still show a name")
+            expect(warning).to_have_count(1 if says else 0)
+            expect(page.locator(".toast")).to_have_count(1 if says else 0)
+            if says:
+                expect(warning).to_have_text(
+                    f"Dingo found {says} in your text that may still show a name. There can be others that it does not recognize.")
+                expect(warning).to_have_attribute("role", "status")
+                page.wait_for_timeout(3600)
+                expect(warning).to_be_visible()
+            done(page)
+        browser.close()
+    runs[:] = saved
+    run_files[:] = files
+    open_files.clear()
+    open_files.update(kept)
+    forget_requests()
+    assert not problems, problems
+
+
+
+def test_private_session_setup():
+    """The private setup asks headers, columns and names before a message starts, and shows what the server sends."""
+    saved, problems = [dict(r) for r in runs], []
+    private_posts, run_posts = [], []
+    sessions = {}
+    counter = [0]
+    work_of = lambda sid: f"/Users/me/.local/share/dingo/private/{sid}/work"
+
+    def base_report(**over):
+        report = dict(written=1, free_text=0, refused=[], left_out=[], unruled=[], counted=[], crossed=[],
+                      dropped=[], left=[], replaced={}, other_spelling=0, unclear=0, not_numbers=0,
+                      not_searched=0, turned_back=0, unknown=[])
+        report.update(over)
+        return report
+
+    def prepared(sid, stage):
+        data = dict(session=sid, work=work_of(sid), ready=False, unconfirmed_tables=[], open_columns=[],
+                    columns=dict(columns=[], tables=[], refused=[], left_out=[]),
+                    names=dict(open=[], still_there=[], answered=[], unread=[]), report=base_report())
+        if stage == "headers":
+            data["unconfirmed_tables"] = [dict(
+                place=dict(file="liste.csv", sheet=None), header_row=2,
+                headings=["Yetkili", "Tutar", "Not"], confirmed=False, decimal_comma=False, nameless=[])]
+        elif stage == "columns":
+            data["open_columns"] = ["Yetkili", "Tutar"]
+            data["columns"]["columns"] = [
+                dict(name="Yetkili", places=[dict(place=dict(file="liste.csv", sheet=None), answer=None, confirmed=True)],
+                     examples=["Zeynep Tuna", "Kaan Uslutürk", "Deniz Kaya"], guess="person", default_holds="person"),
+                dict(name="Tutar", places=[dict(place=dict(file="liste.csv", sheet=None), answer=None, confirmed=True)],
+                     examples=["1250", "980", "340"], guess="money", default_holds="code"),
+            ]
+        elif stage == "names":
+            data["names"]["open"] = [
+                dict(name="Mira Example", places=3, small=False,
+                     example=dict(before="Ask", name="Mira Example", after="about it."), reason="title"),
+                dict(name="Kuzey Lojistik", places=1, small=False,
+                     example=dict(before="from", name="Kuzey Lojistik", after="today"), reason="company"),
+            ]
+        else:
+            data["ready"] = True
+            data["report"] = base_report(
+                written=2, free_text=1,
+                refused=[["rapor.docx", "Word files are not copied"]],
+                left_out=[".hidden"],
+                dropped=[["tablo.xlsx", "pivot tables cannot be masked"]],
+                left=[dict(file="notlar.md", inside=1, tiny=2, unnamed=0, alone=1)],
+            )
+        return data
+
+    def handler(route):
+        req = route.request
+        path = req.url.split("?")[0]
+        body = req.post_data_json if req.method == "POST" else None
+        if path.endswith("/api/private/prepare"):
+            assert body["folder"] == "/work/dingo"
+            counter[0] += 1
+            sid = f"ps{counter[0]}"
+            sessions[sid] = dict(stage="headers")
+            private_posts.append(("prepare", body))
+            return route.fulfill(json=prepared(sid, "headers"))
+        if path.endswith("/api/private/headers"):
+            private_posts.append(("headers", body))
+            sid = body["session"]
+            assert body["tables"] == [dict(file="liste.csv", sheet=None)]
+            sessions[sid]["stage"] = "columns"
+            return route.fulfill(json=prepared(sid, "columns"))
+        if path.endswith("/api/private/hidden"):
+            private_posts.append(("hidden", body))
+            sid = body["session"]
+            assert body["tables"] == [dict(file="liste.csv", sheet=None)]
+            sessions[sid]["stage"] = "summary"
+            return route.fulfill(json=prepared(sid, "summary"))
+        if path.endswith("/api/private/columns"):
+            private_posts.append(("columns", body))
+            sid = body["session"]
+            sessions[sid]["stage"] = "names"
+            return route.fulfill(json=prepared(sid, "names"))
+        if path.endswith("/api/private/names"):
+            private_posts.append(("names", body))
+            sid = body["session"]
+            sessions[sid]["stage"] = "summary"
+            return route.fulfill(json=prepared(sid, "summary"))
+        if path.endswith("/api/private/delete"):
+            private_posts.append(("delete", body))
+            return route.fulfill(json=dict(ok=True, session=body["session"],
+                stays="The masked copy is deleted. The results in your folder, the encrypted list of names and your answers about the folder stay."))
+        if req.method == "POST" and path.endswith("/api/runs"):
+            run_posts.append(body)
+            runs.insert(0, dict(
+                id="fresh", name="Private work", generated_name=True, prompt=body.get("prompt", ""),
+                project_root=work_of(body.get("private_session", "ps1")), status="running",
+                provider="claude", role="alpha", created_at_ms=NOW, updated_at_ms=NOW,
+                tokens={"in": 1, "out": 1}, context=None, cost_usd=0, routing=dict(provider="claude", model=None),
+                private=True, private_folder="Gizli Proje",
+                names_hidden="The vault does not open: the key is another one, or the file is damaged",
+            ))
+            return route.fulfill(json=dict(ok=True, run_id="fresh", left=2))
+        if path.endswith("/api/runs/fresh/details"):
+            return route.fulfill(json=dict(
+                run_id="fresh", verifications=[], todos=[], checkpoints=[],
+                results=[dict(run_id="fresh", seq=4, at_ms=NOW, brought=dict(
+                    state="back", folder="/work/dingo/Dingo sonuçları/2026-12-29 01.00",
+                    written=["Rapor.md"], not_returned=[["notlar.md", "it has a hidden value"]],
+                    unknown=[["Rapor.md", "Kişi_999"]], deleted=["eski.txt"], changed_originals=["teklif.csv"]))],
+            ))
+        if path.endswith("/api/runs/fresh/delete"):
+            return route.fulfill(json=dict(ok=True, run_id="fresh",
+                stays="The masked copy is deleted. The results in your folder, the encrypted list of names and your answers about the folder stay."))
+        return respond(route)
+
+    with sync_playwright() as p:
+        browser = launch(p)
+        page = browser.new_page(viewport={"width": 1360, "height": 860}, reduced_motion="reduce")
+        page.set_default_timeout(6000)
+        keep_errors(page, problems)
+        page.route("**/*", handler)
+        page.add_init_script("""window.written = [];
+            const set = Storage.prototype.setItem;
+            Storage.prototype.setItem = function (k, v) { window.written.push(k + '=' + v); return set.call(this, k, v); };""")
+        page.goto(PRIVATE_LINK)
+        expect(page.locator("#run-files button")).to_have_count(2)
+
+        # The switch asks for the folder before any message exists.
+        page.click("#new-session-btn")
+        expect(page.locator("#welcome-view")).to_be_visible()
+        expect(page.locator("#private-toggle")).to_have_attribute("aria-pressed", "false")
+        page.locator("#private-toggle").click()
+        expect(page.locator("#modal-backdrop")).to_have_class(re.compile(r"\bopen\b"))
+        expect(page.locator("#modal-title")).to_have_text("Confirm headers")
+        expect(page.locator("#modal-box")).to_contain_text("liste.csv")
+        expect(page.locator("#modal-box")).to_contain_text("Row 2")
+        expect(page.locator("#modal-box")).to_contain_text("Yetkili")
+        expect(page.locator("#modal-box")).not_to_contain_text("What is in these columns?")
+        assert private_posts[-1] == ("prepare", {"folder": "/work/dingo"})
+
+        page.locator("#modal-box").get_by_role("button", name="Save answers").click()
+        expect(page.locator("#modal-title")).to_have_text("What is in these columns?")
+        assert private_posts[-1] == ("headers", {
+            "session": "ps1", "folder": "/work/dingo",
+            "tables": [dict(file="liste.csv", sheet=None)],
+        })
+        box = page.locator("#modal-box")
+        row_yetkili = box.locator(".private-row", has_text="Yetkili")
+        row_tutar = box.locator(".private-row", has_text="Tutar")
+        expect(row_yetkili).to_contain_text("Zeynep Tuna")
+        expect(row_yetkili.get_by_role("button", name="Person")).to_have_attribute("aria-pressed", "true")
+        expect(row_tutar.get_by_role("button", name="Hide")).to_have_attribute("aria-pressed", "true")
+        row_tutar.get_by_role("button", name="Open").click()
+        box.get_by_role("button", name="Save answers").click()
+        expect(page.locator("#modal-title")).to_have_text("Are these names?")
+        assert private_posts[-1] == ("columns", {
+            "session": "ps1", "folder": "/work/dingo",
+            "answers": [dict(column="Yetkili", holds="person"), dict(column="Tutar", holds="keep")],
+        })
+        box = page.locator("#modal-box")
+        names_box = box.locator(".private-row", has_text="Mira Example")
+        expect(names_box).to_contain_text("3 places")
+        expect(names_box).to_contain_text("Ask Mira Example about it.")
+        expect(box.locator(".private-row", has_text="Kuzey Lojistik")).to_contain_text("1 place")
+        save_names = box.get_by_role("button", name="Save answers")
+        expect(save_names).to_be_disabled()
+        names_box.get_by_role("button", name="Person").click()
+        box.locator(".private-row", has_text="Kuzey Lojistik").get_by_role("button", name="Company").click()
+        expect(save_names).to_be_enabled()
+        save_names.click()
+        expect(page.locator("#modal-box")).to_contain_text("The copy the agent sees")
+        assert private_posts[-1] == ("names", {
+            "session": "ps1", "folder": "/work/dingo",
+            "answers": [dict(name="Mira Example", answer="person"), dict(name="Kuzey Lojistik", answer="company")],
+        })
+        summary = page.locator("#modal-box")
+        expect(summary).to_contain_text(work_of("ps1"))
+        expect(summary).to_contain_text("2 files")
+        expect(summary).to_contain_text("rapor.docx")
+        expect(summary).to_contain_text("Word files are not copied")
+        expect(summary).to_contain_text("tablo.xlsx")
+        expect(summary).to_contain_text("Some names may still show in the copy")
+        expect(summary).to_contain_text("4 places")
+        expect(summary).to_contain_text("The words are not listed here.")
+        # The list of names and the answers never reach storage or the title.
+        leaked = page.evaluate("""() => window.written.concat(Object.entries(localStorage).flat(), Object.entries(sessionStorage).flat())
+            .filter(text => text.includes('Mira') || text.includes('Kuzey'))""")
+        assert leaked == [], leaked
+        expect(page).to_have_title("Dingo")
+
+        page.get_by_role("button", name="Use this copy").click()
+        expect(page.locator("#modal-backdrop")).not_to_have_class(re.compile(r"\bopen\b"))
+        expect(page.locator("#welcome-status")).to_have_text("Private session is ready")
+
+        # Attachments are refused in the page before any request goes out.
+        page.click("#composer-add-btn")
+        page.locator(".pop").get_by_role("button", name="Attach an image").click()
+        expect(page.locator(".toast", has_text="Attachments cannot be added in a private session")).to_have_count(1)
+
+        page.fill("#main-input", "Summarize the table")
+        with page.expect_request(lambda q: q.method == "POST" and q.url.endswith("/api/runs")) as started:
+            page.press("#main-input", "Enter")
+        assert run_posts[-1] == {
+            "project_root": "/work/dingo", "private_session": "ps1",
+            "prompt": "Summarize the table", "role_name": "alpha",
+            "provider": "claude", "no_review": False,
+        }
+        expect(page.locator("#run-header")).to_contain_text("Gizli Proje")
+        expect(page.locator("#run-header")).to_contain_text("Private")
+        expect(page).to_have_title("Dingo")
+        notice = page.locator("#private-notice")
+        expect(notice).to_be_visible()
+        expect(notice).to_contain_text("masked copy of Gizli Proje")
+        expect(notice).to_contain_text("Real names are hidden: The vault does not open")
+        expect(notice).to_contain_text("2 places")
+        expect(notice).to_contain_text("may still show a name")
+        main_text = page.locator("#center-pane").inner_text()
+        assert "/Users/me/.local/share/dingo/private" not in main_text, main_text
+        expect(page.locator("#modal-box")).not_to_contain_text(work_of("ps1"))
+        assert not any(p[0] == "delete" and p[1]["session"] == "ps1" for p in private_posts), private_posts
+
+        # Results that came back are in the details panel.
+        page.click("#toggle-right-btn")
+        page.click("#panel-tab-details")
+        results = page.locator("#run-results")
+        expect(results).to_be_visible()
+        expect(results).to_contain_text("Results back in your folder")
+        expect(results).to_contain_text("Rapor.md")
+        expect(results).to_contain_text("Not returned: notlar.md — it has a hidden value")
+        expect(results).to_contain_text("Unknown code kept in Rapor.md: Kişi_999")
+        expect(results).to_contain_text("The agent deleted: eski.txt")
+        expect(results).to_contain_text("Changed in your folder since the copy: teklif.csv")
+
+        # Deleting the chat says what stays.
+        page.click('#run-actions button[aria-label="More actions"]')
+        page.locator("#run-actions .menu-item", has_text="Delete session").click()
+        page.locator("#danger-confirm-modal").get_by_role("button", name="Confirm Delete").click()
+        expect(page.locator("#modal-backdrop")).not_to_have_class(re.compile(r"\bopen\b"))
+        expect(page.locator(".toast", has_text="The masked copy is deleted.")).to_have_count(1)
+
+        # Leaving the table hidden skips the columns screen for it, and Cancel deletes the prepared copy.
+        page.click("#new-session-btn")
+        expect(page.locator("#welcome-view")).to_be_visible()
+        page.locator("#private-toggle").click()
+        expect(page.locator("#modal-title")).to_have_text("Confirm headers")
+        page.locator("#modal-box").get_by_role("button", name="Hide table").click()
+        page.locator("#modal-box").get_by_role("button", name="Save answers").click()
+        expect(page.locator("#modal-box")).to_contain_text("The copy the agent sees")
+        assert private_posts[-1] == ("hidden", {
+            "session": "ps2", "folder": "/work/dingo",
+            "tables": [dict(file="liste.csv", sheet=None)],
+        })
+        page.locator("#modal-box").get_by_role("button", name="Cancel").click()
+        expect(page.locator("#modal-backdrop")).not_to_have_class(re.compile(r"\bopen\b"))
+        expect(page.locator("#private-toggle")).to_have_attribute("aria-pressed", "false")
+        assert any(p[0] == "delete" and p[1]["session"] == "ps2" for p in private_posts), private_posts
+        expect(page.locator(".toast", has_text="The masked copy is deleted.").last).to_be_visible()
+        browser.close()
+    runs[:] = saved
+    forget_requests()
+    assert not problems, problems
+
+
+def test_private_start_failure_stays_private():
+    """When a private start fails, the text comes back inside the same private session, never as an ordinary one."""
+    saved, problems = [dict(r) for r in runs], []
+    run_posts, deletes = [], []
+    work = "/Users/me/.local/share/dingo/private/ps-fail/work"
+    report = dict(written=1, free_text=0, refused=[], left_out=[], unruled=[], counted=[], crossed=[],
+                  dropped=[], left=[], replaced={}, other_spelling=0, unclear=0, not_numbers=0,
+                  not_searched=0, turned_back=0, unknown=[])
+
+    def handler(route):
+        req = route.request
+        path = req.url.split("?")[0]
+        body = req.post_data_json if req.method == "POST" else None
+        if path.endswith("/api/private/prepare"):
+            return route.fulfill(json=dict(
+                session="ps-fail", work=work, ready=True, unconfirmed_tables=[], open_columns=[],
+                columns=dict(columns=[], tables=[], refused=[], left_out=[]),
+                names=dict(open=[], still_there=[], answered=[], unread=[]), report=report))
+        if path.endswith("/api/private/delete"):
+            deletes.append(body)
+            return route.fulfill(json=dict(ok=True, session=body["session"], stays="The masked copy is deleted."))
+        if req.method == "POST" and path.endswith("/api/runs"):
+            run_posts.append(body)
+            return route.fulfill(status=500, json=dict(error="the provider did not answer", not_sent=True))
+        return respond(route)
+
+    with sync_playwright() as p:
+        browser = launch(p)
+        page = browser.new_page(viewport={"width": 1360, "height": 860}, reduced_motion="reduce")
+        page.set_default_timeout(6000)
+        keep_errors(page, problems)
+        page.route("**/*", handler)
+        page.goto(PRIVATE_LINK)
+        expect(page.locator("#run-files button")).to_have_count(2)
+        page.click("#new-session-btn")
+        page.locator("#private-toggle").click()
+        expect(page.locator("#modal-box")).to_contain_text(work)
+        page.get_by_role("button", name="Use this copy").click()
+        expect(page.locator("#welcome-status")).to_have_text("Private session is ready")
+        page.fill("#main-input", "Summarize the table")
+        page.press("#main-input", "Enter")
+        expect(page.locator(".toast", has_text="the provider did not answer")).to_have_count(1)
+        expect(page.locator("#main-input")).to_have_value("Summarize the table")
+        expect(page.locator("#private-toggle")).to_have_attribute("aria-pressed", "true")
+        assert run_posts == [{
+            "project_root": "/work/dingo", "private_session": "ps-fail",
+            "prompt": "Summarize the table", "role_name": "alpha",
+            "provider": "claude", "no_review": False,
+        }], run_posts
+        assert deletes == [], deletes
+        page.locator("#main-input").focus()
+        page.locator("#main-input").press("Shift+Tab")
+        expect(page.locator("#composer-plan-mode")).to_be_checked()
+        page.press("#main-input", "Enter")
+        expect(page.locator(".toast", has_text="the provider did not answer")).to_have_count(2)
+        assert run_posts == [{
+            "project_root": "/work/dingo", "private_session": "ps-fail",
+            "prompt": "Summarize the table", "role_name": "alpha",
+            "provider": "claude", "no_review": False,
+        }, {
+            "project_root": "/work/dingo", "private_session": "ps-fail",
+            "prompt": "Summarize the table", "role_name": "scout",
+            "provider": "claude", "no_review": True,
+        }], run_posts
+        assert deletes == [], deletes
+        browser.close()
+    runs[:] = saved
+    forget_requests()
+    assert not problems, problems
+
+
+def test_private_cancel_while_preparing_deletes_copy():
+    """Closing the setup before the prepare answer arrives still deletes the copy the server made."""
+    saved, problems = [dict(r) for r in runs], []
+    held, deletes = [], []
+    work = "/Users/me/.local/share/dingo/private/ps-late/work"
+    report = dict(written=1, free_text=0, refused=[], left_out=[], unruled=[], counted=[], crossed=[],
+                  dropped=[], left=[], replaced={}, other_spelling=0, unclear=0, not_numbers=0,
+                  not_searched=0, turned_back=0, unknown=[])
+
+    def handler(route):
+        req = route.request
+        path = req.url.split("?")[0]
+        body = req.post_data_json if req.method == "POST" else None
+        if path.endswith("/api/private/prepare"):
+            return held.append(route)
+        if path.endswith("/api/private/delete"):
+            deletes.append(body)
+            return route.fulfill(json=dict(ok=True, session=body["session"], stays="The masked copy is deleted."))
+        return respond(route)
+
+    with sync_playwright() as p:
+        browser = launch(p)
+        page = browser.new_page(viewport={"width": 1360, "height": 860}, reduced_motion="reduce")
+        page.set_default_timeout(6000)
+        keep_errors(page, problems)
+        page.route("**/*", handler)
+        page.goto(PRIVATE_LINK)
+        expect(page.locator("#run-files button")).to_have_count(2)
+        page.click("#new-session-btn")
+        page.locator("#private-toggle").click()
+        expect(page.locator("#modal-box")).to_contain_text("Preparing the masked copy")
+        assert len(held) == 1
+        page.locator("#modal-box").get_by_role("button", name="Cancel").click()
+        expect(page.locator("#modal-backdrop")).not_to_have_class(re.compile(r"\bopen\b"))
+        expect(page.locator("#private-toggle")).to_have_attribute("aria-pressed", "false")
+        assert deletes == [], deletes
+        held[0].fulfill(json=dict(
+            session="ps-late", work=work, ready=True, unconfirmed_tables=[], open_columns=[],
+            columns=dict(columns=[], tables=[], refused=[], left_out=[]),
+            names=dict(open=[], still_there=[], answered=[], unread=[]), report=report))
+        for _ in range(40):
+            if deletes:
+                break
+            page.wait_for_timeout(50)
+        assert deletes == [{"session": "ps-late"}], deletes
+        expect(page.locator("#modal-backdrop")).not_to_have_class(re.compile(r"\bopen\b"))
+        expect(page.locator("#welcome-status")).not_to_contain_text("ready")
+        browser.close()
+    runs[:] = saved
+    forget_requests()
+    assert not problems, problems
+
+
+def test_private_headers_are_answered_table_by_table():
+    """One table can stay hidden while the headings of another are approved."""
+    problems, posts = [], []
+    places = [dict(file="liste.csv", sheet=None), dict(file="kitap.xlsx", sheet="Kişiler")]
+    waiting = list(places)
+
+    def handler(route):
+        path = route.request.url.split("?")[0]
+        if "/api/private/" not in path:
+            return respond(route)
+        body = route.request.post_data_json
+        if path.endswith("/delete"):
+            return route.fulfill(json=dict(ok=True, session=body["session"]))
+        if not path.endswith("/prepare"):
+            posts.append((path.rsplit("/", 1)[1], body["tables"]))
+            waiting[:] = [place for place in waiting if place not in body["tables"]]
+        return route.fulfill(json=dict(
+            session="ps-two", work="/private/ps-two/work", ready=not waiting,
+            unconfirmed_tables=[dict(place=place, header_row=1, headings=["Ayşe Yılmaz", "1250"]) for place in waiting],
+            open_columns=[], columns=dict(columns=[]), names=dict(open=[]), report=dict(written=2)))
+
+    with sync_playwright() as p:
+        browser = launch(p)
+        page = browser.new_page(viewport={"width": 1360, "height": 860}, reduced_motion="reduce")
+        page.set_default_timeout(6000)
+        keep_errors(page, problems)
+        page.route("**/*", handler)
+        page.goto(PRIVATE_LINK)
+        expect(page.locator("#run-files button")).to_have_count(2)
+        page.click("#new-session-btn")
+        page.locator("#private-toggle").click()
+        box = page.locator("#modal-box")
+        expect(box.locator(".private-row")).to_have_count(2)
+        box.locator(".private-row", has_text="kitap.xlsx").get_by_role("button", name="Hide table").click()
+        box.get_by_role("button", name="Save answers").click()
+        expect(box).to_contain_text("The copy the agent sees")
+        assert posts == [("hidden", [places[1]]), ("headers", [places[0]])], posts
+        browser.close()
+    assert not problems, problems
+
+
+def test_private_start_switch_on_failure_stays_private():
+    """Switching sessions while a private start runs keeps its text out of ordinary sessions."""
+    saved, problems = [dict(r) for r in runs], []
+    run_posts, deletes, held = [], [], []
+    work = "/Users/me/.local/share/dingo/private/ps-switch/work"
+    report = dict(written=1, free_text=0, refused=[], left_out=[], unruled=[], counted=[], crossed=[],
+                  dropped=[], left=[], replaced={}, other_spelling=0, unclear=0, not_numbers=0,
+                  not_searched=0, turned_back=0, unknown=[])
+
+    def handler(route):
+        req = route.request
+        path = req.url.split("?")[0]
+        body = req.post_data_json if req.method == "POST" else None
+        if path.endswith("/api/private/prepare"):
+            return route.fulfill(json=dict(
+                session="ps-switch", work=work, ready=True, unconfirmed_tables=[], open_columns=[],
+                columns=dict(columns=[], tables=[], refused=[], left_out=[]),
+                names=dict(open=[], still_there=[], answered=[], unread=[]), report=report))
+        if path.endswith("/api/private/delete"):
+            deletes.append(body)
+            return route.fulfill(json=dict(ok=True, session=body["session"], stays="The masked copy is deleted."))
+        if req.method == "POST" and path.endswith("/api/runs"):
+            run_posts.append(body)
+            return held.append(route)
+        return respond(route)
+
+    with sync_playwright() as p:
+        browser = launch(p)
+        page = browser.new_page(viewport={"width": 1360, "height": 860}, reduced_motion="reduce")
+        page.set_default_timeout(6000)
+        keep_errors(page, problems)
+        page.route("**/*", handler)
+        page.goto(PRIVATE_LINK)
+        expect(page.locator("#run-files button")).to_have_count(2)
+        page.click("#new-session-btn")
+        page.locator("#private-toggle").click()
+        page.get_by_role("button", name="Use this copy").click()
+        page.fill("#main-input", "Secret prompt")
+        page.press("#main-input", "Enter")
+        for _ in range(40):
+            if held:
+                break
+            page.wait_for_timeout(50)
+        assert len(held) == 1 and len(run_posts) == 1, (held, run_posts)
+        assert run_posts[0]["private_session"] == "ps-switch", run_posts
+        # Another session is picked while the private start is still waiting.
+        page.click('.run-row[data-run-id="zephyr"]')
+        expect(page.locator(".run-title")).to_have_text("Zephyr")
+        expect(page.locator("#main-input")).not_to_have_value("Secret prompt")
+        assert deletes == [], deletes
+        held[0].fulfill(status=500, json=dict(error="the provider did not answer", not_sent=True))
+        expect(page.locator(".toast", has_text="the provider did not answer")).to_have_count(1)
+        expect(page.locator(".run-title")).to_have_text("Zephyr")
+        expect(page.locator("#main-input")).not_to_have_value("Secret prompt")
+        # A new ordinary draft gets no part of the private text.
+        page.click("#new-session-btn")
+        expect(page.locator("#welcome-view")).to_be_visible()
+        expect(page.locator("#main-input")).to_have_value("")
+        expect(page.locator("#private-toggle")).to_have_attribute("aria-pressed", "false")
+        for _ in range(40):
+            if deletes:
+                break
+            page.wait_for_timeout(50)
+        assert deletes == [{"session": "ps-switch"}], deletes
+        assert len(run_posts) == 1, run_posts
+        browser.close()
+    runs[:] = saved
+    forget_requests()
+    assert not problems, problems
+
+
+def test_private_draft_never_reaches_an_ordinary_session():
+    """No command, button, second message or history entry takes private words to the real folder."""
+    saved, problems = [dict(r) for r in runs], []
+    posts, held, count = [], [], [0]
+
+    def handler(route):
+        path = route.request.url.split("?")[0]
+        if route.request.method != "POST":
+            return respond(route)
+        body = route.request.post_data_json
+        if path.endswith("/api/private/prepare"):
+            count[0] += 1
+            return route.fulfill(json=dict(
+                session=f"p{count[0]}", work="/private/work", ready=True, unconfirmed_tables=[], open_columns=[],
+                columns=dict(columns=[]), names=dict(open=[]), report=dict(written=1)))
+        if path.endswith("/api/private/delete"):
+            return route.fulfill(json=dict(ok=True, session=body["session"]))
+        if path.endswith(("/api/runs", "/api/workflows/run", "/api/goal")):
+            posts.append((path.rsplit("/api/", 1)[1], body))
+            return held.append(route)
+        return respond(route)
+
+    with sync_playwright() as p:
+        browser = launch(p)
+        page = browser.new_page(viewport={"width": 1360, "height": 860}, reduced_motion="reduce")
+        page.set_default_timeout(6000)
+        keep_errors(page, problems)
+        page.route("**/*", handler)
+        page.goto(PRIVATE_LINK)
+        expect(page.locator("#run-files button")).to_have_count(2)
+        box, toggle = page.locator("#main-input"), page.locator("#private-toggle")
+        opened = re.compile(r"\bopen\b")
+
+        def prepare():
+            toggle.click()
+            page.get_by_role("button", name="Use this copy").click()
+            expect(toggle).to_have_attribute("aria-pressed", "true")
+
+        def send(text):
+            before = len(held)
+            box.fill(text)
+            box.press("Enter")
+            for _ in range(40):
+                if len(held) > before:
+                    return
+                page.wait_for_timeout(50)
+            raise AssertionError("nothing was sent")
+
+        page.click("#new-session-btn")
+        prepare()
+        # The commands and the button that start work in the real folder are refused, and the words stay.
+        for command in ("/new", "/spawn", "/goal", "/workflow"):
+            box.fill(f"{command} Secret one")
+            box.press("Escape")
+            box.press("Enter")
+            expect(page.locator(".toast", has_text="Turn off Private session first").last).to_be_visible()
+            expect(page.locator("#modal-backdrop")).not_to_have_class(opened)
+            expect(box).to_have_value(f"{command} Secret one")
+        box.fill("Secret one")
+        page.evaluate("document.getElementById('run-workflow-btn').click()")
+        expect(page.locator("#modal-backdrop")).not_to_have_class(opened)
+        assert posts == [], posts
+
+        # A new session starts without the words.
+        page.click("#new-session-btn")
+        expect(toggle).to_have_attribute("aria-pressed", "false")
+        expect(box).to_have_value("")
+
+        # Words of a failed private start do not come back in an ordinary draft.
+        prepare()
+        send("Secret two")
+        held[-1].fulfill(status=500, json=dict(error="the provider did not answer", not_sent=True))
+        expect(box).to_have_value("Secret two")
+        page.click("#new-session-btn")
+        expect(box).to_have_value("")
+        for _ in range(3):
+            box.press("ArrowUp")
+            assert "Secret" not in box.input_value(), box.input_value()
+        box.fill("")
+
+        # During the start nothing else takes the composer, and a second text goes to the new session.
+        prepare()
+        send("Secret three")
+        box.fill("Secret four")
+        page.click("#new-session-btn")
+        page.evaluate("document.querySelector(\"#bot-list .bot-row[data-bot-id='hunter']\").click()")
+        expect(page.locator(".toast", has_text="The private session is starting").last).to_be_visible()
+        box.press("Enter")
+        expect(box).to_have_value("Secret four")
+        assert len(posts) == 2, posts
+        runs.insert(0, dict(saved[0], id="fresh", name="Private work", project_root="/private/work", status="running",
+                            private=True, private_folder="dingo", prompt="Secret three"))
+        held[-1].fulfill(json=dict(ok=True, run_id="fresh", left=0))
+        expect(page.locator("#run-header .micro-chip")).to_have_text("Private")
+        expect(box).to_have_value("Secret four")
+
+        # The arrow keys do not carry the words of the private session into another one.
+        box.press("ArrowUp")
+        expect(box).to_have_value("Secret three")
+        page.click('.run-row[data-run-id="zephyr"]')
+        expect(page.locator(".run-title")).to_have_text("Zephyr")
+        for key in ("ArrowDown", "ArrowUp", "ArrowUp", "ArrowDown", "ArrowDown", "ArrowDown"):
+            box.press(key)
+            assert "Secret" not in box.input_value(), (key, box.input_value())
+        box.fill("")
+        page.click("#new-session-btn")
+        expect(toggle).to_have_attribute("aria-pressed", "false")
+        expect(box).to_have_value("")
+        assert [body.get("private_session") for _, body in posts] == ["p2", "p3"], posts
+        browser.close()
+    runs[:] = saved
+    forget_requests()
+    assert not problems, problems
+
+
+def answer_private_setup(page, sent):
+    """Lets the private setup of `page` be ready at once, and collects every start in `sent`."""
+    def handler(route):
+        path = route.request.url.split("?")[0]
+        # Other requests can have sound in them.
+        if route.request.method != "POST" or not path.endswith(("/api/private/prepare", "/api/private/delete", "/api/runs")):
+            return route.fallback()
+        body = route.request.post_data_json
+        if path.endswith("/api/private/prepare"):
+            return route.fulfill(json=dict(
+                session="p1", work="/private/work", ready=True, unconfirmed_tables=[], open_columns=[],
+                columns=dict(columns=[]), names=dict(open=[]), report=dict(written=1)))
+        if path.endswith("/api/private/delete"):
+            return route.fulfill(json=dict(ok=True, session=body["session"]))
+        sent.append(body)
+        return route.fulfill(status=500, json=dict(error="the provider did not answer", not_sent=True))
+
+    page.route("**/api/**", handler)
+
+    def prepare():
+        page.click("#private-toggle")
+        page.get_by_role("button", name="Use this copy").click()
+        expect(page.locator("#private-toggle")).to_have_attribute("aria-pressed", "true")
+
+    page.prepare = prepare
+
+
+def test_private_message_takes_no_meeting():
+    """Nothing masks a meeting: a private message refuses it in words, keeps its text and goes out without it."""
+    problems, sent = [], []
+    draft = "0b0e7a52-6f0d-4c1b-9a53-1f1a2b3c4d5e"
+    with sync_playwright() as p:
+        browser = launch(p)
+        page, asked, _, _ = meeting_desk(browser, problems)
+        answer_private_setup(page, sent)
+        box, quotes = page.locator("#main-input"), page.locator("#composer-quotes .composer-quote")
+        refused = page.locator(".toast", has_text="Attachments cannot be added in a private session")
+        forget = lambda: page.evaluate("document.getElementById('toast-host').replaceChildren()")
+
+        # A long meeting that was there before the switch does not go out.
+        page.click("#new-session-btn")
+        page.attach()
+        page.wait_for(asked).fulfill(json=a_meeting(f"1. /data/attachments/{draft}/1.md", parts=2, draft=draft))
+        expect(quotes).to_have_count(1)
+        page.prepare()
+        box.fill("Summarize for Mira")
+        box.press("Enter")
+        expect(refused).to_have_count(1)
+        expect(box).to_have_value("Summarize for Mira")
+        expect(quotes).to_have_count(1)
+        assert sent == [], sent
+
+        # Neither the menu nor a mention adds one, and what is typed stays.
+        quotes.get_by_role("button", name="Remove quote").click()
+        forget()
+        page.click("#composer-add-btn")
+        page.click("#attach-meeting-btn")
+        expect(refused).to_have_count(1)
+        expect(page.locator(".pop")).to_have_count(0)
+        forget()
+        box.fill("@Weekly")
+        page.locator("#slash-popup .slash-item", has_text="Weekly Sync").click()
+        expect(refused).to_have_count(1)
+        expect(box).to_have_value("@Weekly")
+        assert len(asked) == 1, "the page asked for a meeting"
+
+        box.fill("Summarize for Mira")
+        box.press("Enter")
+        expect(page.locator(".toast", has_text="the provider did not answer")).to_have_count(1)
+        assert sent == [{"project_root": "/work/dingo", "private_session": "p1", "prompt": "Summarize for Mira",
+                         "role_name": "alpha", "provider": "claude", "no_review": False}], sent
+        browser.close()
+    assert not problems, problems
+
+
+def test_private_dictation_ends_with_its_draft():
+    """What is said for a private message never lands in the next ordinary one."""
+    problems = []
+
+    def check(page, port):
+        keep_errors(page, problems)
+        page.route("**/api/dictation", lambda route: route.fulfill(
+            json={"available": True, "ready": True} if route.request.method == "GET" else {"text": "Secret words"}))
+        page.route("**/api/dictation/live*", lambda route: route.fulfill(json={"text": "Secret words"}))
+        answer_private_setup(page, [])
+        page.add_init_script(MICROPHONE)
+        page.goto(f"http://127.0.0.1:{port}/#bot-editor={ACCESS_KEY}")
+        box = page.locator("#main-input")
+        page.click("#new-session-btn")
+        page.prepare()
+        page.click("#dictate-btn")
+        expect(page.locator(".live-words span").last).to_have_text("Secret words")
+        page.locator('.run-row[data-run-id="vega"]').click()
+        expect(page.locator(".run-title")).to_have_text("Vega")
+        expect(page.locator("#dictation-sign")).to_be_hidden()
+        assert page.evaluate("window.testTrack.readyState") == "ended", "the microphone is still open"
+        page.click("#new-session-btn")
+        page.wait_for_timeout(500)
+        expect(page.locator("#private-toggle")).to_have_attribute("aria-pressed", "false")
+        expect(box).to_have_value("")
+
+    # As in test_workspace, headless WebKit does not hear the pretend microphone.
+    if engine != "chromium":
+        return
+    with sync_playwright() as p:
+        browser = launch(p)
+        dictate(browser, check, 15)
+        browser.close()
+    assert not problems, problems
+
+
+def test_private_answer_cancel_and_bot_deletes_copy():
+    """Closing or leaving for bot chat while an answer is saved deletes the prepared copy after the answer finishes."""
+    saved, problems = [dict(r) for r in runs], []
+    report = dict(written=1, free_text=0, refused=[], left_out=[], unruled=[], counted=[], crossed=[],
+                  dropped=[], left=[], replaced={}, other_spelling=0, unclear=0, not_numbers=0,
+                  not_searched=0, turned_back=0, unknown=[])
+
+    for close_first in (True, False):
+        held, deletes = [], []
+        sid = "ps-close" if close_first else "ps-bot"
+        work = f"/Users/me/.local/share/dingo/private/{sid}/work"
+        headers = dict(
+            session=sid, work=work, ready=False, open_columns=[],
+            unconfirmed_tables=[dict(place=dict(file="liste.csv", sheet=None), header_row=1,
+                                     headings=["Yetkili"], confirmed=False, decimal_comma=False, nameless=[])],
+            columns=dict(columns=[], tables=[], refused=[], left_out=[]),
+            names=dict(open=[], still_there=[], answered=[], unread=[]), report=report)
+        columns = dict(
+            session=sid, work=work, ready=False, unconfirmed_tables=[], open_columns=["Yetkili"],
+            columns=dict(columns=[dict(name="Yetkili", places=[dict(place=dict(file="liste.csv", sheet=None), answer=None, confirmed=True)],
+                                       examples=["Zeynep Tuna"], guess="person", default_holds="person")],
+                         tables=[], refused=[], left_out=[]),
+            names=dict(open=[], still_there=[], answered=[], unread=[]), report=report)
+
+        def handler(route, close_first=close_first, held=held, deletes=deletes, sid=sid, headers=headers, columns=columns):
+            req = route.request
+            path = req.url.split("?")[0]
+            body = req.post_data_json if req.method == "POST" else None
+            if path.endswith("/api/private/prepare"):
+                return route.fulfill(json=headers)
+            if path.endswith("/api/private/headers"):
+                return held.append(route)
+            if path.endswith("/api/private/delete"):
+                deletes.append(body)
+                if len(deletes) == 1:
+                    return route.fulfill(status=409, json=dict(error="Dingo is still working on the files of this session."))
+                return route.fulfill(json=dict(ok=True, session=body["session"], stays="The masked copy is deleted."))
+            return respond(route)
+
+        with sync_playwright() as p:
+            browser = launch(p)
+            page = browser.new_page(viewport={"width": 1360, "height": 860}, reduced_motion="reduce")
+            page.set_default_timeout(6000)
+            keep_errors(page, problems)
+            page.route("**/*", handler)
+            page.goto(PRIVATE_LINK)
+            expect(page.locator("#run-files button")).to_have_count(2)
+            expect(page.locator("#bot-list .bot-row[data-bot-id='hunter']")).to_have_count(1)
+            page.click("#new-session-btn")
+            page.locator("#private-toggle").click()
+            expect(page.locator("#modal-title")).to_have_text("Confirm headers")
+            page.locator("#modal-box").get_by_role("button", name="Save answers").click()
+            for _ in range(40):
+                if held:
+                    break
+                page.wait_for_timeout(50)
+            assert len(held) == 1
+            if close_first:
+                page.locator("#modal-box").get_by_role("button", name="Close dialog").click()
+                expect(page.locator("#modal-backdrop")).not_to_have_class(re.compile(r"\bopen\b"))
+                for _ in range(40):
+                    if deletes:
+                        break
+                    page.wait_for_timeout(50)
+                assert deletes == [{"session": sid}], deletes
+                page.click("#sb-mode-bots")
+                page.locator("#bot-list .bot-row[data-bot-id='hunter']").click()
+            else:
+                page.evaluate("""() => {
+                    document.getElementById('sb-mode-bots').click();
+                    document.querySelector('#bot-list .bot-row[data-bot-id="hunter"]').click();
+                }""")
+            expect(page.locator("#bot-chat-empty")).to_be_visible()
+            expect(page.locator("#modal-backdrop")).not_to_have_class(re.compile(r"\bopen\b"))
+            held[0].fulfill(json=columns)
+            for _ in range(60):
+                if len(deletes) >= 2:
+                    break
+                page.wait_for_timeout(50)
+            assert deletes == [{"session": sid}, {"session": sid}], deletes
+            expect(page.locator("#bot-chat-empty")).to_be_visible()
+            expect(page.locator("#modal-backdrop")).not_to_have_class(re.compile(r"\bopen\b"))
+            browser.close()
+    runs[:] = saved
+    forget_requests()
+    assert not problems, problems
+
 def main(words):
     """Runs the tests in the named engines, or in both, each engine in its own process."""
     global engine
     asked = [word for word in words if word not in ENGINES]
+    engines = [name for name in ENGINES if name in words] or ENGINES
+    if len(engines) > 1:
+        # Each engine needs fresh sessions and settings after test_workspace.
+        for name in engines:
+            subprocess.run([sys.executable, __file__, name, *asked], check=True)
+        return
+    engine = engines[0]
     tests = [run for name, run in globals().items() if name.startswith("test_")
              and (not asked or any(word in name for word in asked))]
     # It leaves its sessions and settings behind, so it comes last.
     tests.sort(key=lambda run: run is test_workspace)
     assert tests, f"no test has one of these words: {asked}"
-    engines = [name for name in ENGINES if name in words] or list(ENGINES)
-    if len(engines) > 1:
-        for name in engines:
-            result = subprocess.run([sys.executable, str(Path(__file__).resolve()), *asked, name])
-            if result.returncode:
-                sys.exit(result.returncode)
-        return
-    engine = engines[0]
     for run in tests:
         began = time.monotonic()
         run()
