@@ -7130,6 +7130,11 @@ Keep everything else in these files as it is, then check the result."""], follow
     assert not problems, problems
 
 
+# Chromium does a turn of the wheel bit by bit, and a busy computer does any of it late.
+STANDS_STILL = """async s => { for (let at, still = 0; still < 10; still = s.scrollTop === at ? still + 1 : 0) {
+    at = s.scrollTop; await new Promise(requestAnimationFrame); } }"""
+
+
 def drawn(page):
     """Waits until the page has drawn what changed. It puts a moved text back right before it draws, and a
     busy computer can need longer for that than any fixed time."""
@@ -7863,11 +7868,13 @@ def test_long_chat():
         for step in (1500, 90, 6000, 400, 9000):
             page.mouse.wheel(0, -step)
             page.wait_for_timeout(250)
+            scroller.evaluate(STANDS_STILL)
             seen = page.evaluate(eye)
             assert seen, f"nothing in view after {step}"
             say("News for the end. " * 20)
             refresh(page)
             page.wait_for_timeout(250)
+            drawn(page)
             now = page.evaluate(same)
             assert now[0] == seen[0] and abs(now[1] - seen[1]) <= 1, (step, seen, now)
         give_up = time.monotonic() + 40
@@ -7881,8 +7888,7 @@ def test_long_chat():
         assert page.evaluate("document.querySelectorAll('#timeline *').length") <= many * 1.5
 
         # Chromium can still have a turn of the wheel to do, which would come after the button.
-        scroller.evaluate("""async s => { for (let at, still = 0; still < 10; still = s.scrollTop === at ? still + 1 : 0) {
-            at = s.scrollTop; await new Promise(requestAnimationFrame); } }""")
+        scroller.evaluate(STANDS_STILL)
         page.click("#jump-latest-btn")
         expect(get("#timeline")).to_contain_text("News for the end.")
         assert scroller.evaluate("s => s.scrollTop") == 0
