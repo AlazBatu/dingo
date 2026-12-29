@@ -22392,7 +22392,7 @@
       dialog.appendChild(connections);
 
       var voiceNote = el('div', 'onboarding-row');
-      var voiceText = el('span', 'settings-section-sub', 'Optional on-device voice for dictation, meeting notes, and read aloud. Nothing downloads unless you choose to install.');
+      var voiceText = el('span', 'settings-section-sub', 'Optional on-device voice for dictation and reading replies aloud. Nothing downloads unless you choose to install.');
       var voiceBtn = el('button', 'btn-secondary', 'Configure voice packs');
       voiceBtn.type = 'button';
       voiceBtn.addEventListener('click', function () {
@@ -23999,7 +23999,8 @@
         if (dictation === job) {
           cancelDictation();
           toast(error.name === 'NotAllowedError' ? 'Allow microphone access for Dingo in the system settings' :
-            error.name === 'NotFoundError' ? 'No microphone is connected. Connect one and try again.' :
+            // Without a microphone, WebKitGTK says that it cannot meet the wish for one channel.
+            error.name === 'NotFoundError' || error.name === 'OverconstrainedError' ? 'No microphone is connected. Connect one and try again.' :
             'Could not start microphone', 'error');
         }
       }
@@ -24252,7 +24253,7 @@
         var emptyLang = el('div', 'settings-row');
         emptyLang.appendChild(el('span', 'settings-row-desc', canDictate
           ? 'No speech language installed yet.'
-          : 'Dictation needs the Dingo app for macOS or Windows.'));
+          : 'Dictation needs the Dingo desktop app.'));
         langCard.appendChild(emptyLang);
       }
 

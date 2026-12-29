@@ -2934,22 +2934,30 @@ def check_settings_and_mcp(page):
     get("#voice-add-lang-btn").click()
 
     # The command line version has no speech engine: no language to download for nothing.
-    def without_speech_engine(route):
-        route.fulfill(json={"dictation_available": False, "meetings_supported": False, "packs": [
+    speech_engine = [False]
+
+    def without_meetings(route):
+        route.fulfill(json={"dictation_available": speech_engine[0], "meetings_supported": False, "packs": [
             {"id": "tinyasr-en", "name": "English", "category": "stt", "description": "English.", "languages": ["en"],
              "size": "32 MB", "status": "not_installed", "error": None},
             {"id": "supertonic-3", "name": "Read replies aloud", "category": "feature", "description": "Listen.",
              "languages": ["en"], "size": "385 MB", "status": "not_installed", "error": None},
         ]})
 
-    page.route("**/api/voice-packs", without_speech_engine)
+    page.route("**/api/voice-packs", without_meetings)
     get("#settings-voice-host").get_by_role("button", name="Refresh").click()
-    expect(get("#settings-voice-host")).to_contain_text("Dictation needs the Dingo app for macOS or Windows.")
+    expect(get("#settings-voice-host")).to_contain_text("Dictation needs the Dingo desktop app.")
     expect(get("#settings-voice-host")).to_contain_text("Read replies aloud")
     expect(get("#settings-voice-host")).not_to_contain_text("meeting")
     expect(get("#voice-add-lang-btn")).to_have_count(0)
     expect(get("#voice-install-detected")).to_have_count(0)
-    page.unroute("**/api/voice-packs", without_speech_engine)
+    # The app on Linux has one, but no meetings.
+    speech_engine[0] = True
+    get("#settings-voice-host").get_by_role("button", name="Refresh").click()
+    expect(get("#voice-add-lang-btn")).to_be_visible()
+    expect(get("#settings-voice-host")).not_to_contain_text("desktop app")
+    expect(get("#settings-voice-host")).not_to_contain_text("meeting")
+    page.unroute("**/api/voice-packs", without_meetings)
     get("#settings-voice-host").get_by_role("button", name="Refresh").click()
     expect(get("#voice-add-lang-btn")).to_be_visible()
 
@@ -4824,6 +4832,17 @@ def check_dictation_draft(page, port):
     mic.click()
     expect(page.locator("#dictate-status")).to_be_hidden()
     expect(mic).to_have_attribute("aria-label", "Dictate message")
+
+    # Without a microphone the page says so. The second name comes from the web view on Linux.
+    for name in ("NotFoundError", "OverconstrainedError"):
+        page.evaluate("""(name) => {
+            navigator.mediaDevices.getUserMedia = () => Promise.reject(new DOMException('', name));
+        }""", name)
+        mic.click()
+        toast = page.locator(".toast", has_text="No microphone is connected.")
+        expect(toast).to_be_visible()
+        expect(mic).to_have_attribute("aria-label", "Dictate message")
+        page.evaluate("document.querySelectorAll('.toast').forEach((toast) => toast.remove())")
     page.evaluate("navigator.mediaDevices.getUserMedia = window.answered")
 
     # Dictation also works inside Rooms composer without auto-sending.

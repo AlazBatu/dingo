@@ -15,6 +15,9 @@ libc = "=0.2.191"
 serde_json = "=1.0.157"
 tauri = { version = "=2.13.0", features = [] }
 
+# The one Tauri uses, to reach a setting of the web view that Tauri has no option for.
+[target.'cfg(target_os = "linux")'.dependencies]
+webkit2gtk = "=3.1.0"
 
 [profile.release]
 strip = true

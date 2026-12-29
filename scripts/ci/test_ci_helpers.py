@@ -23,6 +23,7 @@ if str(CI_DIR) not in sys.path:
 import check_web_ui  # noqa: E402
 import package_artifacts as pa  # noqa: E402
 import probe_meeting_capture as recorder  # noqa: E402
+import probe_microphone as microphone  # noqa: E402
 import smoke  # noqa: E402
 
 try:
@@ -236,6 +237,24 @@ class WorkflowTests(unittest.TestCase):
         probe = "scripts/ci/probe_meeting_capture.py"
         self.assertIn(probe, " ".join(job_runs(package)))
         self.assertIn(probe, " ".join(job_runs(self.ci["jobs"]["desktop"])))
+
+    def test_every_app_ships_dictation_and_its_license(self):
+        def bundle(name):
+            return json.loads((ROOT / "desktop" / name).read_text(encoding="utf-8"))["bundle"]
+
+        for system in ("macos", "windows", "linux"):
+            with self.subTest(system):
+                # Tauri replaces a list of the shared file with the one of the system.
+                merged = {**bundle("tauri.conf.json"), **bundle(f"tauri.{system}.conf.json")}
+                self.assertIn("binaries/dictation-tinyasr", merged["externalBin"])
+                self.assertIn("tinyasr-helper/LICENSE", merged["resources"])
+        runs = " ".join(job_runs(self.package["jobs"]["package"]))
+        self.assertEqual(runs.count("scripts/ci/probe_voice.py"), 3)
+        # The .deb uses the GStreamer of the system, the AppImage brings its own.
+        self.assertEqual(runs.count("scripts/ci/probe_microphone.py"), 2)
+        linux = bundle("tauri.linux.conf.json")["linux"]
+        self.assertIn("gstreamer1.0-plugins-good", linux["deb"]["depends"])
+        self.assertTrue(linux["appimage"]["bundleMediaFramework"])
 
     def test_package_uploads_checksums_and_signing_summary(self):
         joined = " ".join(walk_strings(self.package))
@@ -608,6 +627,12 @@ class SmokeHelperTests(unittest.TestCase):
             (0, 4, {"mic": (3, 0)}),
         ):
             self.assertTrue(recorder.problems(check, bad, recordings), (check, bad, recordings))
+
+    def test_microphone_probe_accepts_only_its_own_tone(self):
+        good = {"peak": 0.5, "tone": 441.0, "webrtc": False}
+        self.assertEqual(microphone.problems(good), [])
+        for said in (None, {"error": "TypeError"}, {**good, "peak": 0.0}, {**good, "tone": 220.0}, {**good, "webrtc": True}):
+            self.assertTrue(microphone.problems(said), said)
 
     def test_parse_suites_and_missing_binary(self):
         self.assertEqual(smoke.parse_suites("all"), smoke.ALL_SUITES)

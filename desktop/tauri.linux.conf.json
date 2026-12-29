@@ -3,7 +3,11 @@
     "targets": ["deb", "appimage"],
     "linux": {
       "deb": {
-        "section": "devel"
+        "section": "devel",
+        "depends": ["gstreamer1.0-plugins-base", "gstreamer1.0-plugins-good"]
+      },
+      "appimage": {
+        "bundleMediaFramework": true
       }
     }
   }
