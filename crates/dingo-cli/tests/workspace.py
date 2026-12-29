@@ -7130,6 +7130,13 @@ Keep everything else in these files as it is, then check the result."""], follow
     assert not problems, problems
 
 
+def drawn(page):
+    """Waits until the page has drawn what changed. It puts a moved text back right before it draws, and a
+    busy computer can need longer for that than any fixed time."""
+    page.wait_for_timeout(60)
+    page.evaluate("new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))")
+
+
 def test_chat_stays_at_the_end():
     """Whoever reads the end of a chat stays there, whoever has scrolled up is not moved."""
     was, saved = list(events), [dict(r) for r in runs]
@@ -7242,7 +7249,7 @@ def test_chat_stays_at_the_end():
             assert gap > 4, gap
             for name, step in [s for s in steps if s[1] not in (result_line, writing_while_it_works)]:
                 step()
-                page.wait_for_timeout(60)
+                drawn(page)
                 now = page.evaluate(where, "chat-scroll")[0]
                 assert now == top, f"{name} moved the reader who had scrolled {up} from {top} to {now}"
             expect(page.locator("#jump-latest-btn")).to_be_visible()
@@ -7251,10 +7258,10 @@ def test_chat_stays_at_the_end():
             return [...document.querySelectorAll('#timeline .msg-body p')].find(n => n.getBoundingClientRect().top > s.top + 20); }""")
         before = line.evaluate("n => n.getBoundingClientRect().top")
         page.evaluate("document.querySelector('#timeline .msg-user .bubble').style.paddingBottom = '90px'")
-        page.wait_for_timeout(60)
+        drawn(page)
         assert abs(line.evaluate("n => n.getBoundingClientRect().top") - before) <= 1
         page.click("#jump-latest-btn")
-        page.wait_for_timeout(60)
+        drawn(page)
         assert page.evaluate(where, "chat-scroll")[1] <= 1
         expect(page.locator("#jump-latest-btn")).to_be_hidden()
 
