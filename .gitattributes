@@ -1,0 +1,2 @@
+# Tests compare these byte by byte. Git for Windows would change their line endings.
+crates/dingo-mask/tests/data/** -text

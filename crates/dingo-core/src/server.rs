@@ -8035,6 +8035,8 @@ mod tests {
 
     fn test_git(dir: &Path, args: &[&str]) -> String {
         let output = std::process::Command::new("git")
+            // A merge makes a commit too, and a new computer does not know who that is.
+            .args(["-c", "user.name=dingo", "-c", "user.email=dingo@local"])
             .args(args)
             .current_dir(dir)
             .output()

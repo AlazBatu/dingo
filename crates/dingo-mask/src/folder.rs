@@ -109,7 +109,7 @@ fn mask_with(
     existing: Existing,
     ready: impl FnOnce(&mut Masker<'_>),
 ) -> Result<Report> {
-    check(source, target, vault, existing)?;
+    let target = &check(source, target, vault, existing)?;
     let walk = Walk::of(source)?;
     let mut masker = Masker::new(vault);
     for (number, file) in walk.files.iter().enumerate() {
@@ -199,7 +199,7 @@ pub fn unmask(
     vault: &Vault,
     existing: Existing,
 ) -> Result<Report> {
-    check(source, target, vault, existing)?;
+    let target = &check(source, target, vault, existing)?;
     let walk = Walk::of(source)?;
     let rules = &rules.for_unmasking();
     let mut report = Report {
@@ -512,7 +512,8 @@ fn write(
     files::replace(&path.join(name), bytes).map_err(failed)
 }
 
-fn check(source: &Path, target: &Path, vault: &Vault, existing: Existing) -> Result<()> {
+/// Gives the full path of `target`.
+fn check(source: &Path, target: &Path, vault: &Vault, existing: Existing) -> Result<PathBuf> {
     let source = fs::canonicalize(source)
         .ok()
         .filter(|source| source.is_dir())
@@ -544,10 +545,11 @@ fn check(source: &Path, target: &Path, vault: &Vault, existing: Existing) -> Res
             "the key file is inside one of the folders; keep it where no agent reads",
         ));
     }
-    Ok(())
+    Ok(target)
 }
 
-/// The path without links, also when its last parts do not exist yet.
+/// The path without links, also when its last parts do not exist yet. Windows takes a name that
+/// ends in a space or a dot only in such a path.
 fn resolve(path: &Path) -> Result<PathBuf> {
     let path = std::path::absolute(path)?;
     let mut missing = Vec::new();
@@ -564,7 +566,8 @@ fn resolve(path: &Path) -> Result<PathBuf> {
 impl Walk {
     fn of(source: &Path) -> Result<Self> {
         let mut walk = Self::default();
-        walk.add(source, &[])?;
+        // See [`resolve`] for why it is the full path.
+        walk.add(&fs::canonicalize(source)?, &[])?;
         Ok(walk)
     }
 

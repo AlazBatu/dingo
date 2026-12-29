@@ -103,6 +103,22 @@ fn csv_and_text_come_back_byte_for_byte_and_the_copy_has_no_real_value() {
     }
 }
 
+/// Windows opens a folder with such a name only by its full path.
+#[test]
+fn a_folder_whose_name_ends_in_a_space_or_a_dot_comes_back() {
+    let desk = Desk::new(RULES);
+    desk.write("real/0.csv", SALES);
+    desk.write(
+        "real/Ayşe Yılmaz /Örnek Ltd./not.txt",
+        "Ayşe Yılmaz geldi.\n",
+    );
+    desk.mask();
+    desk.unmask();
+    assert_eq!(desk.files("back"), desk.files("real"));
+    let masked = desk.files("masked").concat();
+    assert!(!masked.contains("Yılmaz"), "{masked}");
+}
+
 #[test]
 fn a_column_without_a_rule_is_hidden_and_reported() {
     let desk = Desk::new(RULES);
