@@ -5859,7 +5859,8 @@ def test_readable_text():
         browser = launch(p)
         for theme in ("dark", "light"):
             page = browser.new_page(viewport={"width": 1360, "height": 860})
-            page.set_default_timeout(5000)
+            # The computers of GitHub draw slowly, and a click waits for two drawn frames.
+            page.set_default_timeout(20000)
             page.add_init_script(f"localStorage.setItem('dingo.theme', '{theme}')")
             page.clock.set_fixed_time(ROUTINE_NOW)
             page.route("**/*", respond)
