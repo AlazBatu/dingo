@@ -4805,7 +4805,8 @@ pub fn continue_run(
     let effective_prompt = match (run.session_id.is_none(), run.compacted_context.as_deref()) {
         (true, Some(digest)) if !digest.trim().is_empty() => format!(
             "Compacted context from earlier turns:\n{}\n\n{}",
-            digest.trim(),
+            // The mark would send the picture again, as if it came with this message.
+            digest.trim().replace("[image: ", "[earlier image: "),
             prompt_body
         ),
         _ => prompt_body,
@@ -7142,7 +7143,7 @@ mod tests {
                 data_dir: data_dir.0.clone(),
                 parent_run_id: None,
                 role_name: "alpha".to_owned(),
-                prompt: "Build auth".into(),
+                prompt: "[image: /old.png] Build auth".into(),
                 provider: ProviderId::CLAUDE,
                 watchdog: None,
                 merge_policy: MergePolicy::ManualApproval,
@@ -7178,7 +7179,7 @@ mod tests {
             None,
             &ContinueOptions {
                 data_dir: data_dir.0.clone(),
-                follow_up_prompt: "Add rate limiting".into(),
+                follow_up_prompt: "[image: /new.png] Add rate limiting".into(),
                 watchdog: None,
                 max_retries: 0,
                 max_tool_calls: 80,
@@ -7200,6 +7201,10 @@ mod tests {
         assert!(prompts[1].contains("Compacted context from earlier turns:"));
         assert!(prompts[1].contains("Implemented auth handler."));
         assert!(prompts[1].contains("Add rate limiting"));
+        // Only the picture of this message goes along, and the old one can still be found.
+        assert_eq!(prompts[1].matches("[image: ").count(), 1);
+        assert!(prompts[1].contains("[image: /new.png]"));
+        assert!(prompts[1].contains("/old.png"));
     }
 
     #[test]
