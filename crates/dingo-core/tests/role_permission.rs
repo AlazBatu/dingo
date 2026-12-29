@@ -173,6 +173,7 @@ fn follow_up() -> ClientRequest {
         message_id: "m1".to_owned(),
         prompt: "now fix it".into(),
         no_review: true,
+        written_ms: None,
     }
 }
 

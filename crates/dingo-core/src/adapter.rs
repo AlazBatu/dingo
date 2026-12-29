@@ -1394,15 +1394,16 @@ fn start_cli(
 }
 
 /// Puts what the user wrote to a working agent into the chat.
-pub(crate) fn show_as_the_users(ctx: &crate::tools::ToolRunContext, text: &str) {
+pub(crate) fn show_as_the_users(
+    ctx: &crate::tools::ToolRunContext,
+    message: &crate::inbox::InboxMessage,
+) {
     let Ok(store) = crate::store::SqliteStore::open(&ctx.data_dir.join("state.db")) else {
         return;
     };
-    let event = AgentEvent::TextDelta {
-        text: text.to_owned(),
-    };
     if let Ok(seq) = store.next_event_seq(&ctx.run_id) {
-        let _ = store.append_event(&ctx.run_id, seq, "user", &event);
+        let written = Some(message.created_at_ms);
+        let _ = store.append_written(&ctx.run_id, seq, &message.body, written);
     }
 }
 
@@ -1414,9 +1415,8 @@ fn pass_on_what_the_user_adds(turn: &mut dyn live::Dialog) {
     };
     for message in crate::inbox::take_from_user(&ctx.data_dir, &ctx.run_id) {
         if turn.add(&message.body) {
-            show_as_the_users(&ctx, &message.body);
+            show_as_the_users(&ctx, &message);
         } else {
-            let now = crate::clock::now_ms();
             let _ = crate::inbox::enqueue_message_with_status(
                 &ctx.data_dir,
                 &ctx.run_id,
@@ -1424,7 +1424,7 @@ fn pass_on_what_the_user_adds(turn: &mut dyn live::Dialog) {
                 crate::inbox::DeliveryLane::Steer,
                 &message.body,
                 true,
-                now,
+                message.created_at_ms,
             );
         }
     }

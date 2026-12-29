@@ -2821,7 +2821,7 @@ fn tool_message_subagent(input: &Value) -> Result<String, String> {
         &run.id,
         &format!("{}{}", crate::inbox::FROM_LEAD, Uuid::new_v4()),
         crate::inbox::DeliveryLane::Steer,
-        &format!("From the agent that gave you this task:\n{message}"),
+        &format!("{}{message}", crate::inbox::LEAD_SAYS),
         true,
         crate::store::now_ms(),
     )

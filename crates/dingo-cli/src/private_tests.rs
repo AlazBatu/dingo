@@ -17,7 +17,7 @@ use dingo_core::store::{RunRecord, SqliteStore};
 use dingo_core::tools::{enter_run_context, ToolRunContext};
 use serde_json::{json, Value};
 
-use crate::attach::{send_follow, AttachState, Names};
+use crate::attach::{send_follow, AttachState, Names, Waiting};
 use crate::web::local_request;
 
 const PERSON: &str = "Ayşe Karaduman";
@@ -590,7 +590,12 @@ fn the_terminal_keeps_what_was_typed_and_writes_none_of_it_to_the_disk() {
 
     state.input_buf.clear();
     state.active_run_ids.clear();
-    assert!(send_follow(&mut state, "run-1", PERSON, &mut writer));
+    assert!(send_follow(
+        &mut state,
+        "run-1",
+        &Waiting::now(PERSON),
+        &mut writer
+    ));
     let sent = BufReader::new(reader).lines().map(Result::unwrap);
     let sent = sent.map(|line| serde_json::from_str::<Value>(&line).unwrap());
     let id = { sent }.find_map(|sent| sent["req_id"].as_str().map(str::to_owned));

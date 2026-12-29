@@ -3460,7 +3460,10 @@ fn what_agents_decided_can_be_read_and_corrected() {
     );
     state.open_page(PageKind::Decided);
     let answer = serde_json::json!({"decisions":[
-        {"id":1,"kind":"question","body":{"title":"Which days?"}},
+        {"id":1,"kind":"question","status":"open","body":{"title":"Which days?"}},
+        {"id":3,"kind":"question","status":"assumed","created_ms":1,"owner":{"name":"Vega"},
+         "body":{"title":"Which language?","recommended":"en",
+                 "options":[{"id":"en","label":"English"},{"id":"tr","label":"Turkish"}]}},
         {"id":2,"kind":"assumption","created_ms":1,"owner":{"name":"Vega"},
          "body":{"decided":"Reports use A4","instead":"Use Letter","by":"Hunter"}}
     ]});
@@ -3471,6 +3474,12 @@ fn what_agents_decided_can_be_read_and_corrected() {
         "{shown}"
     );
     assert!(!shown.contains("Which days?"), "{shown}");
+    assert!(shown.contains("Which language?"), "{shown}");
+    press(&mut state, &mut writer, KeyCode::Enter);
+    let shown = screen(&mut state, 100, 30);
+    assert!(shown.contains("Vega went on with “English”"), "{shown}");
+    press(&mut state, &mut writer, KeyCode::Esc);
+    press(&mut state, &mut writer, KeyCode::Down);
     press(&mut state, &mut writer, KeyCode::Char('c'));
     let shown = screen(&mut state, 100, 30);
     assert!(shown.contains("Use Letter"), "{shown}");
@@ -3620,7 +3629,7 @@ fn a_waiting_message_survives_a_broken_connection_and_a_refusal() {
     type_text(&mut state, &mut writer, "my draft");
     drop(reader);
     state.send_next_queued("r1", &mut writer);
-    assert_eq!(state.queued["r1"], ["do not lose me"]);
+    assert_eq!(state.queued["r1"][0].text, "do not lose me");
     assert_eq!(state.input_buf.as_str(), "my draft");
 
     let (mut writer, mut reader) = approval_pair();
@@ -3635,7 +3644,7 @@ fn a_waiting_message_survives_a_broken_connection_and_a_refusal() {
         Some(&id),
         "run 'r1' is already active",
     );
-    assert_eq!(state.queued["r1"], ["do not lose me"]);
+    assert_eq!(state.queued["r1"][0].text, "do not lose me");
     let sent = ChatEntry::User("do not lose me".to_owned());
     assert!(!state.buffers["r1"].contains(&sent));
 }
@@ -3743,6 +3752,31 @@ fn a_draft_outlives_a_command_and_a_restart() {
     next.persist_drafts();
     let kept = fs::read_to_string(dir.join("ui-state.json")).unwrap();
     assert!(!kept.contains("sk-secret"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_waiting_message_outlives_a_restart_with_the_time_it_was_written() {
+    let dir = unique_temp_dir("attach-queue");
+    let busy = || run_with("r1", "Fix it", RunStatus::Running);
+    let (state, _writer, _reader) = window(vec![busy()]);
+    let mut state = state.with_data_dir(dir.clone());
+    state.queue_message("r1", "go on".to_owned());
+    let next = || {
+        AttachState::new(PathBuf::from("/tmp/project"), ProviderId::CLAUDE)
+            .with_data_dir(dir.clone())
+    };
+    assert_eq!(next().queued, state.queued);
+
+    // An older build kept only the text.
+    let path = dir.join("ui-state.json");
+    let mut kept: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    kept["__queued_messages"] = serde_json::json!({"r1": ["old one"]});
+    fs::write(&path, kept.to_string()).unwrap();
+    let old = next();
+    assert_eq!(old.queued["r1"][0].text, "old one");
+    assert_eq!(old.queued["r1"][0].written_ms, 0);
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -3858,6 +3892,42 @@ fn without_an_answer_the_card_says_what_happens() {
     assert!(shown.contains("went on with “In the database”. You can still change it."));
     assert!(shown.contains("Keep it"), "{shown}");
     assert_eq!(reply(&state), serde_json::json!({"action": "accept"}));
+}
+
+#[test]
+fn an_assumed_question_leaves_the_chat_when_the_person_writes_on() {
+    let (mut state, mut writer, mut reader) = two_sessions();
+    let now = dingo_core::store::now_ms();
+    let row = |status: &str, created_ms: i64, said_since: bool| {
+        let mut row = question_row(1, "r1", status);
+        row["created_ms"] = created_ms.into();
+        row["said_since"] = said_since.into();
+        vec![row]
+    };
+    load(&mut state, row("assumed", now - 1000, false));
+    assert!(state.front().is_some());
+    // Dingo has found a later message, also one of another window.
+    load(&mut state, row("assumed", now - 1000, true));
+    assert!(state.front().is_none());
+    load(&mut state, row("open", now - 1000, true));
+    assert!(state.front().is_some(), "its agent waits");
+
+    // The message waits here for the agent, then it is on its way.
+    load(&mut state, row("assumed", now - 1000, false));
+    state.queue_message("r1", "the other way".to_owned());
+    assert!(state.front().is_none());
+    load(&mut state, row("assumed", now + 60_000, false));
+    assert!(state.front().is_some(), "written before the question");
+    let written = state.queued["r1"][0].written_ms;
+    state.send_next_queued("r1", &mut writer);
+    assert!(state.front().is_some());
+    let sent = actions(&mut reader);
+    assert!(
+        matches!(&sent[..], [ClientRequest::FollowOnce { written_ms, .. }] if *written_ms == Some(written)),
+        "{sent:?}"
+    );
+    load(&mut state, row("assumed", now - 1000, false));
+    assert!(state.front().is_none());
 }
 
 #[test]

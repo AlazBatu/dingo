@@ -200,6 +200,9 @@ pub enum ClientRequest {
         message_id: String,
         prompt: UserText,
         no_review: bool,
+        /// When the user wrote it, for a message that waited until the agent was free.
+        #[serde(default)]
+        written_ms: Option<i64>,
     },
     Follow {
         run_id: String,
@@ -1774,7 +1777,9 @@ fn handle_client(
                 message_id,
                 prompt,
                 no_review,
+                written_ms,
             } => {
+                let prompt = prompt.written_at(written_ms);
                 let result = (|| -> Result<Option<u64>, String> {
                     let db =
                         SqliteStore::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;

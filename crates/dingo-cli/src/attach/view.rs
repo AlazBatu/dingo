@@ -527,7 +527,11 @@ fn queue_rows(state: &AttachState, selected: Option<&str>, width: u16) -> Vec<Li
                 text("┆ ", Ink::Accent),
                 text("Next  ", Ink::Mute),
                 text(
-                    message.split_whitespace().collect::<Vec<_>>().join(" "),
+                    message
+                        .text
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" "),
                     Ink::Soft,
                 ),
             ],

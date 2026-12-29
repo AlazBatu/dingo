@@ -627,7 +627,48 @@ impl SqliteStore {
             "status IN ('open','assumed') AND ?1='' ORDER BY status='assumed', kind='assumption', CASE status WHEN 'open' THEN id ELSE -id END LIMIT 200",
             "",
         )?;
-        Ok(rows.iter().map(Row::json).collect())
+        rows.iter()
+            .map(|row| {
+                let mut json = row.json();
+                if row.kind == "question" && row.status == "assumed" {
+                    json["said_since"] = self.said_since(&row.run_id, row.created_ms)?.into();
+                }
+                Ok(json)
+            })
+            .collect()
+    }
+
+    /// Whether the user has written to the session after `since_ms`. The chat then no longer holds
+    /// an assumed question up to them. That is no answer: they may have said the opposite, so the
+    /// question itself stays as it is.
+    fn said_since(&self, run_id: &str, since_ms: i64) -> Result<bool, StoreError> {
+        {
+            let conn = self.lock_conn()?;
+            // From the newest event back to the question, however long the session is.
+            let mut stmt = conn.prepare_cached(
+                "SELECT created_at_ms, CASE WHEN role='user' THEN payload_json END
+                 FROM events WHERE run_id=?1 ORDER BY seq DESC",
+            )?;
+            let mut events = stmt.query([run_id])?;
+            while let Some(event) = events.next()? {
+                let arrived: i64 = event.get(0)?;
+                if arrived <= since_ms {
+                    break;
+                }
+                let Some(payload) = event.get::<_, Option<String>>(1)? else {
+                    continue;
+                };
+                let said: Value = serde_json::from_str(&payload)?;
+                let written = said["written_ms"].as_i64().unwrap_or(arrived);
+                let by_lead = |text: &str| text.starts_with(crate::inbox::LEAD_SAYS);
+                if written > since_ms && said["text"].as_str().is_some_and(|text| !by_lead(text)) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(self
+            .data_dir()
+            .is_some_and(|dir| crate::inbox::holds_word_of_the_user(dir, run_id, since_ms)))
     }
 
     /// The history for one project, newest first.
@@ -941,6 +982,89 @@ mod tests {
             db.expire_decisions(i64::MAX).unwrap();
             assert_eq!(status(&db, "a"), expected, "{policy} {reversible}");
         }
+    }
+
+    #[test]
+    fn a_later_message_of_the_user_puts_an_assumed_question_out_of_the_chat() {
+        let dir = std::env::temp_dir().join(format!("dg-said-since-{}", uuid::Uuid::new_v4()));
+        let db = SqliteStore::open(&dir.join("state.db")).unwrap();
+        db.insert_run(&crate::store::tests::sample_run("a", 1))
+            .unwrap();
+        let f = with(json!({"no_answer":"continue"}));
+        // Everything below arrives after this, so only the time of writing can tell.
+        let asked = now_ms() - 60_000;
+        db.decision_tool("a", "ask_user", question(true), &f, asked)
+            .unwrap();
+        db.decision_tool("a", "ask_user", question(false), &f, asked)
+            .unwrap();
+        let shown = || {
+            let rows = db.waiting_decisions().unwrap();
+            let of = |status: &str| rows.iter().find(|r| r["status"] == status).unwrap().clone();
+            assert!(of("open")["said_since"].is_null(), "an open one waits on");
+            of("assumed")["said_since"].as_bool().unwrap()
+        };
+        let say = |id: &str, body: &str, at: i64| {
+            let lane = crate::inbox::DeliveryLane::Steer;
+            crate::inbox::enqueue_message(&dir, "a", id, lane, body, false, at).unwrap();
+        };
+        assert!(!shown());
+
+        // Written before the question, and read after it.
+        db.append_written("a", 0, "Go on", Some(asked - 1)).unwrap();
+        // What is not from the user.
+        let lead = format!("{}Hurry up", crate::inbox::LEAD_SAYS);
+        db.append_written("a", 0, &lead, Some(asked + 1)).unwrap();
+        let text = "Done".to_owned();
+        db.append_event("a", 0, "alpha", &AgentEvent::TextDelta { text })
+            .unwrap();
+        say(
+            "decision-7-answered",
+            "[answer to question #7] x",
+            asked + 1,
+        );
+        say("child-completed-x", "[subagent notification] x", asked + 1);
+        say("steer-lead-1", &lead, asked + 1);
+        say("steer-early", "Go on", asked - 1);
+        assert!(!shown());
+
+        // Still unread by the agent, then in the chat.
+        say("later-steer-2", "No, the other way", asked + 1);
+        assert!(shown());
+        crate::inbox::drain_steer_messages(&dir, "a").unwrap();
+        assert!(!shown());
+        db.append_written("a", 0, "No, the other way", Some(asked + 1))
+            .unwrap();
+        assert!(shown());
+
+        // It counts as no answer: nothing is settled, and the user can still change it.
+        let read = db.decision_tool("a", "read_decisions", json!({}), &f, asked);
+        assert!(read.unwrap().contains("not settled any decision"));
+        db.reply_decision(1, &answer(&["inside"], ""), now_ms())
+            .unwrap();
+        assert!(db.unsent_decisions().unwrap()[0]
+            .body
+            .contains("Inside Dingo"));
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_message_without_a_time_of_writing_counts_from_its_arrival() {
+        let db = db();
+        let f = with(json!({"no_answer":"continue"}));
+        let say = |text: &str| {
+            let text = text.to_owned();
+            db.append_event("a", 0, "user", &AgentEvent::TextDelta { text })
+                .unwrap();
+        };
+        say("An older build kept no time");
+        let soon = now_ms() + 1;
+        db.decision_tool("a", "ask_user", question(true), &f, soon)
+            .unwrap();
+        assert_eq!(db.waiting_decisions().unwrap()[0]["said_since"], false);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        say("Go on");
+        assert_eq!(db.waiting_decisions().unwrap()[0]["said_since"], true);
     }
 
     #[test]

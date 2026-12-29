@@ -37,6 +37,8 @@ pub struct UserText {
     text: String,
     #[serde(skip)]
     masked: Option<Masked>,
+    #[serde(skip)]
+    written_ms: Option<i64>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -64,7 +66,10 @@ impl fmt::Debug for Accepted {
 
 impl From<String> for UserText {
     fn from(text: String) -> Self {
-        Self { text, masked: None }
+        Self {
+            text,
+            ..Self::default()
+        }
     }
 }
 
@@ -81,6 +86,12 @@ impl From<Accepted> for UserText {
 }
 
 impl UserText {
+    /// Says when the user wrote it, for a message that had to wait before it was sent.
+    pub fn written_at(mut self, ms: Option<i64>) -> Self {
+        self.written_ms = ms;
+        self
+    }
+
     pub fn is_blank(&self) -> bool {
         self.text.trim().is_empty()
     }
@@ -128,8 +139,11 @@ pub(crate) fn accept_all(
     texts: &[&UserText],
 ) -> Result<Vec<Accepted>, NotSent> {
     let Some(found) = find(Some(data_dir), folder)? else {
-        let as_typed = texts.iter().map(|text| text.typed().into());
-        return Ok(as_typed.map(Accepted).collect());
+        let as_typed = texts.iter().map(|text| {
+            let typed = UserText::from(text.typed());
+            Accepted(typed.written_at(text.written_ms))
+        });
+        return Ok(as_typed.collect());
     };
     let is_new = |text: &&&UserText| {
         let session = text.masked.as_ref().map(|masked| &masked.session);
@@ -146,7 +160,8 @@ pub(crate) fn accept_all(
             return Accepted(UserText::clone(text));
         }
         let masked = masked.next().expect("each new text was masked");
-        Accepted::masked(masked, &found.session)
+        let accepted = Accepted::masked(masked, &found.session);
+        Accepted(accepted.0.written_at(text.written_ms))
     });
     Ok(accepted.collect())
 }
@@ -159,11 +174,16 @@ impl Accepted {
                 session: session.to_owned(),
                 left: masked.left,
             }),
+            written_ms: None,
         })
     }
 
     pub fn text(&self) -> &str {
         &self.0.text
+    }
+
+    pub(crate) fn written_ms(&self) -> Option<i64> {
+        self.0.written_ms
     }
 
     pub fn into_text(self) -> String {

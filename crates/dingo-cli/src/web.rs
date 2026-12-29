@@ -3151,6 +3151,13 @@ fn api_inbox(data_dir: &Path, run_id: &str) -> (u16, String) {
     )
 }
 
+/// When the user wrote a message that waited in the page for `waited_ms` before it was sent. The
+/// page tells how long, since its clock can be another one.
+fn written_ms(body: &serde_json::Value) -> i64 {
+    let waited = body["waited_ms"].as_i64().unwrap_or(0);
+    now_ms().saturating_sub(waited.max(0))
+}
+
 fn next_steer_message_id() -> String {
     let n = WEB_REQ_COUNTER.fetch_add(1, Ordering::Relaxed);
     format!("steer-{}-{n}", now_ms())
@@ -3197,7 +3204,7 @@ fn api_steer(data_dir: &Path, run_id: &str, body: &str) -> (u16, String) {
         &message_id,
         &text,
         wake_on_restart,
-        now_ms(),
+        written_ms(&val),
     ) {
         Ok(accepted) => accepted,
         Err(err) => return map_inbox_io_err(err),
@@ -4393,6 +4400,7 @@ fn api_follow_run(data_dir: &Path, run_id: &str, body: &str) -> (u16, String) {
                 message_id: id.clone(),
                 prompt: prompt.into(),
                 no_review,
+                written_ms: Some(written_ms(&val)),
             }
         }
         Some(_) => return (400, json_error("Invalid message_id")),
@@ -8032,10 +8040,15 @@ mod tests {
             &host,
             Some(&origin),
             "/api/runs/run-1/steer",
-            r#"{"id":"msg-1","body":"  focus on tests  ","wake_on_restart":true}"#,
+            r#"{"id":"msg-1","body":"  focus on tests  ","waited_ms":60000,"wake_on_restart":true}"#,
         );
         assert!(posted.starts_with("HTTP/1.1 200"), "resp: {posted}");
         let body = json_body(&posted);
+        let written = body["message"]["created_at_ms"].as_i64().unwrap();
+        assert!(
+            (60_000..90_000).contains(&(now_ms() - written)),
+            "{written}"
+        );
         assert_eq!(body["ok"], true);
         assert_eq!(body["message"]["id"], "msg-1");
         assert_eq!(body["message"]["body"], "focus on tests");
