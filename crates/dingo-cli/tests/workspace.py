@@ -1875,6 +1875,17 @@ def check_workflow_graph_resilience(page):
         to_chat(page)
 
 
+def fold(row, is_open):
+    """Folds or unfolds a row of the session list. The list is drawn again with news, and a click in that moment is lost."""
+    for _ in range(5):
+        row.locator(".twist-btn").click()
+        try:
+            return expect(row).to_have_attribute("aria-expanded", "true" if is_open else "false", timeout=2000)
+        except AssertionError:
+            continue
+    raise AssertionError(f"the row does not {'open' if is_open else 'close'}")
+
+
 def check_approval_badge(page):
     badge = page.locator(".session-approval-badge")
     expect(badge).to_have_count(0)
@@ -1882,12 +1893,10 @@ def check_approval_badge(page):
                                   summary="Allow this Codex command outside its sandbox once?",
                                   input_preview='{"command":"docker ps","cwd":"/work/other","reason":"See what runs","additionalPermissions":{"network":{"enabled":true}}}'))
     page.keyboard.press("r")
-    # The list is drawn again with the news, and a click in that moment is lost.
     expect(badge).to_have_count(1)
-    page.wait_for_timeout(300)
     # Fold the open session: the badge rolls up onto the parent row.
     zephyr = page.locator('.run-row[data-run-id="zephyr"]')
-    zephyr.locator(".twist-btn").click()
+    fold(zephyr, False)
     expect(zephyr).to_have_attribute("data-pending-approvals", "1")
     expect(zephyr.locator(".session-approval-badge")).to_have_text("Needs you")
     expect(page.locator('.run-row[data-run-id="terra"]')).to_have_count(0)
@@ -1900,7 +1909,7 @@ def check_approval_badge(page):
     expect(zephyr).to_have_attribute("data-pending-approvals", "2")
     expect(zephyr.locator(".session-approval-badge")).to_have_text("Needs you (2)")
     # Expanded, each badge moves onto the row that owns the request.
-    zephyr.locator(".twist-btn").click()
+    fold(zephyr, True)
     expect(zephyr.locator(".session-approval-badge")).to_have_count(0)
     expect(page.locator('.run-row[data-run-id="terra"] .session-approval-badge')).to_have_count(1)
     expect(page.locator('.run-row[data-run-id="atlas"]')).to_have_attribute("data-pending-approvals", "1")
@@ -8241,7 +8250,8 @@ def test_a_line_draws_the_sent_message():
         box.press("Enter")
         page.wait_for_function("document.querySelector('.send-line path')")
         page.evaluate("window.held = []")
-        page.wait_for_timeout(60)
+        # The frame that was asked for before still comes, and asks for the next one.
+        page.wait_for_function("held.length", polling=50)
         step = "() => { const now = held; window.held = []; now.forEach(f => f(performance.now())); }"
         page.evaluate("document.getElementById('chat-scroll').scrollTop = -60")
         page.evaluate(step)
