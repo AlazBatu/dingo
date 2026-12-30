@@ -4308,6 +4308,13 @@ WATCH_END = """id => { const s = document.getElementById(id), gaps = window.gaps
     (function look() { seen.disconnect(); seen.observe(s); if (window.gaps === gaps) requestAnimationFrame(look); })(); }"""
 
 
+# Where the text stood in each frame in which it was not at `top`. The page has its own observer, which runs first.
+WATCH_PLACE = """top => { const s = document.getElementById('chat-scroll'), moved = window.moved = [];
+    const seen = new ResizeObserver(() => { const at = Math.round(s.scrollHeight - s.clientHeight + s.scrollTop);
+        if (window.moved === moved && s.clientHeight && Math.abs(at - top) > 1) moved.push(at); });
+    seen.observe(s); seen.observe(s.firstElementChild); }"""
+
+
 def check_live_words(page, target, box, mic):
     """The words stand in the box while somebody dictates, but they are not its text."""
     said, live, final = [None], [], [dict(json={"text": "Final words", "lang": "tr"})]
@@ -6567,7 +6574,7 @@ def meeting_desk(browser, problems):
     def attach():
         page.click("#composer-add-btn")
         page.click("#attach-meeting-btn")
-        page.locator(".pop .opt", has_text="Weekly Sync").click()
+        page.locator(".pop:not(.bye) .opt", has_text="Weekly Sync").click()
 
     page.wait_for, page.summarize, page.bot, page.attach = wait_for, summarize, bot, attach
     return page, asked, uploads, starts
@@ -7281,10 +7288,13 @@ def test_chat_stays_at_the_end():
             page.wait_for_timeout(400)
             top, gap = page.evaluate(where, "chat-scroll")
             assert gap > 4, gap
+            page.evaluate(WATCH_PLACE, top)
             for name, step in [s for s in steps if s[1] not in (result_line, writing_while_it_works)]:
                 step()
                 now = comes_to_rest(page, lambda: page.evaluate(where, "chat-scroll")[0], lambda at: at == top)
                 assert now == top, f"{name} moved the reader who had scrolled {up} from {top} to {now}"
+                moved = page.evaluate("moved.splice(0)")
+                assert not moved, f"{name} showed the reader who had scrolled {up} other places than {top}: {moved}"
             expect(page.locator("#jump-latest-btn")).to_be_visible()
         # What grows above the reader does not push the text away either.
         line = page.evaluate_handle("""() => { const s = document.getElementById('chat-scroll').getBoundingClientRect();
