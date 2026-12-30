@@ -3488,8 +3488,9 @@
       }
       function fill() {
         if (!list) return;
-        /* A line can have come or gone since the last drawing. Without this, `stay` would keep the text where that has moved it. */
-        settle();
+        /* A line can have come or gone since the last drawing, and `stay` would keep the text where that has moved it.
+           When they have scrolled since then, their own place counts, and the scroll event brings it. */
+        if (scroller.scrollTop === put) settle();
         fillChat(list);
         /* They have come to a part that was not on the page: only now there is text to hold on to. */
         if (held && !(held.node && held.node.isConnected)) stay();
