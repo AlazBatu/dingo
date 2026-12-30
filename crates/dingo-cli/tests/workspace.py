@@ -7296,6 +7296,16 @@ def test_chat_stays_at_the_end():
                 moved = page.evaluate("moved.splice(0)")
                 assert not moved, f"{name} showed the reader who had scrolled {up} other places than {top}: {moved}"
             expect(page.locator("#jump-latest-btn")).to_be_visible()
+        # The box changes its size while a scroll event is on its way, and nothing in view can be held on to.
+        top = page.evaluate(where, "chat-scroll")[0]
+        for height in ("60%", ""):
+            page.evaluate("""height => { const s = document.getElementById('chat-scroll');
+                document.elementFromPoint = () => null;
+                s.scrollTop -= 1; s.dispatchEvent(new Event('scroll'));
+                s.scrollTop += 1; s.dispatchEvent(new Event('scroll'));
+                s.style.maxHeight = height; s.dispatchEvent(new Event('scroll')); delete document.elementFromPoint; }""", height)
+            now = comes_to_rest(page, lambda: page.evaluate(where, "chat-scroll")[0], lambda at: abs(at - top) <= 1)
+            assert abs(now - top) <= 1, f"a box of the height {height!r} moved the reader from {top} to {now}"
         # What grows above the reader does not push the text away either.
         line = page.evaluate_handle("""() => { const s = document.getElementById('chat-scroll').getBoundingClientRect();
             return [...document.querySelectorAll('#timeline .msg-body p')].find(n => n.getBoundingClientRect().top > s.top + 20); }""")
@@ -7890,6 +7900,15 @@ def test_long_chat():
         opened = get("#timeline .activity > .row-head[aria-expanded=true]")
         expect(opened).to_have_count(1)
         page.wait_for_timeout(450)
+
+        # Who selects text and turns the wheel meanwhile gets on. WebKit can tell of the selection before the scroll.
+        went = scroller.evaluate("""async s => { const from = s.scrollTop;
+            s.scrollTop -= 600; document.getSelection().selectAllChildren(document.querySelector('#timeline .msg-body p'));
+            document.dispatchEvent(new Event('selectionchange'));
+            for (let i = 0; i < 6; i++) await new Promise(requestAnimationFrame);
+            document.getSelection().removeAllRanges(); const by = from - s.scrollTop; s.scrollTop = from; return by; }""")
+        assert went > 500, f"the chat went back while somebody selected text: {went} instead of 600"
+        page.wait_for_timeout(200)
 
         # Words that somebody selects up here can be quoted, although lines arrive at the end.
         select_quote_text(get("#timeline .msg-assistant .msg-body").first, "Finding")
