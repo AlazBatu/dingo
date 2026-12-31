@@ -453,6 +453,9 @@
     .private-name-row .private-row-head { justify-content: flex-start; gap: 4px 8px; }
     .private-name-row .meta-chip { font-variant-numeric: tabular-nums; }
     .private-name-also, .private-name-like { color: var(--muted); font-size: var(--t2); overflow-wrap: anywhere; }
+    .private-name-state { font-size: var(--t2); font-weight: 500; color: var(--amber); }
+    .private-name-row.is-hidden-override .private-name-state { color: var(--muted); }
+    .private-section-warn { margin: 0 0 8px; font-size: var(--t2); font-weight: 500; color: var(--amber); line-height: 1.4; }
     .private-name-row .private-example-sentence { font-size: var(--t2); color: var(--text-2); line-height: 1.4; }
     .private-name-row .private-options { justify-self: end; flex-wrap: nowrap; height: var(--ctl); }
     .private-name-row .private-options .seg-btn { padding: 0 10px; }
@@ -8332,14 +8335,55 @@
         var hiddenItems = [];
         var harmlessItems = [];
         openNames.forEach(function (item) {
-          p.nameAnswers[item.name] = privateNameAnswer(p, item);
-          if (privateNameGuess(item) === 'harmless') harmlessItems.push(item);
+          var answer = privateNameAnswer(p, item);
+          p.nameAnswers[item.name] = answer;
+          if (answer === 'harmless') harmlessItems.push(item);
           else hiddenItems.push(item);
         });
         var hiddenOrdered = privateOrderNameSection(hiddenItems);
         var harmlessOrdered = privateOrderNameSection(harmlessItems);
         var scroller = el('div', 'private-names');
-        function buildNameRow(entry) {
+        var hiddenChip = null;
+        var hiddenWarn = null;
+        var harmlessChip = null;
+        var harmlessNoteEl = null;
+        function updateSectionCounts() {
+          var hiddenCount = 0;
+          var harmlessCount = 0;
+          var openInHidden = 0;
+          hiddenItems.forEach(function (item) {
+            if (privateNameAnswer(p, item) === 'harmless') openInHidden++;
+          });
+          openNames.forEach(function (item) {
+            if (privateNameAnswer(p, item) === 'harmless') harmlessCount++;
+            else hiddenCount++;
+          });
+          if (hiddenChip) hiddenChip.textContent = plural(hiddenCount, 'word');
+          if (hiddenWarn) {
+            if (openInHidden > 0) {
+              hiddenWarn.textContent = openInHidden === 1
+                ? '1 word below is marked as not a name. The agent will see it.'
+                : openInHidden + ' words below are marked as not a name. The agent will see them.';
+              hiddenWarn.hidden = false;
+            } else {
+              hiddenWarn.textContent = '';
+              hiddenWarn.hidden = true;
+            }
+          }
+          if (harmlessChip) harmlessChip.textContent = plural(harmlessCount, 'word');
+          if (harmlessNoteEl) {
+            var remainingOpen = 0;
+            harmlessItems.forEach(function (item) {
+              if (privateNameAnswer(p, item) === 'harmless') remainingOpen++;
+            });
+            harmlessNoteEl.textContent = remainingOpen === 0
+              ? 'All words below are now hidden from the agent.'
+              : remainingOpen === 1
+                ? 'The agent sees this word. Choose Person or Company to hide it.'
+                : 'The agent sees these words. Choose Person or Company to hide one.';
+          }
+        }
+        function buildNameRow(entry, inHarmlessSection) {
           var item = entry.item;
           var row = el('li', 'private-row private-name-row' + (entry.isVariant ? ' is-variant' : ''));
           var main = el('div', 'private-name-main');
@@ -8349,16 +8393,36 @@
           if (also.length) head.appendChild(el('span', 'private-name-also', 'Also: ' + also.join(', ')));
           main.appendChild(head);
           if (entry.like) main.appendChild(el('div', 'private-name-like', 'Perhaps the same as ' + entry.like));
+          var stateNote = el('div', 'private-name-state');
+          stateNote.hidden = true;
+          main.appendChild(stateNote);
           var example = item.example;
           if (example && (example.before || example.name || example.after)) {
             var sentence = [example.before || '', example.name || item.name, example.after || ''].join(' ').replace(/\s+/g, ' ').trim();
             if (sentence) main.appendChild(el('div', 'private-examples private-example-sentence', sentence));
+          }
+          function updateRowState(val) {
+            var isOpen = val === 'harmless';
+            if (!inHarmlessSection && isOpen) {
+              row.classList.remove('is-hidden-override');
+              stateNote.textContent = 'Not hidden: the agent will see this word.';
+              stateNote.hidden = false;
+            } else if (inHarmlessSection && !isOpen) {
+              row.classList.add('is-hidden-override');
+              stateNote.textContent = 'Hidden from the agent.';
+              stateNote.hidden = false;
+            } else {
+              row.classList.remove('is-hidden-override');
+              stateNote.textContent = '';
+              stateNote.hidden = true;
+            }
           }
           row.appendChild(main);
           var seg = el('div', 'segmented private-options');
           seg.setAttribute('role', 'group');
           seg.setAttribute('aria-label', 'What ' + item.name + ' is');
           var chosen = privateNameAnswer(p, item);
+          updateRowState(chosen);
           var buttons = [];
           NAME_OPTIONS.forEach(function (option, idx) {
             var b = el('button', 'seg-btn', option[1]);
@@ -8375,6 +8439,8 @@
                 one.setAttribute('aria-pressed', String(isOn));
                 one.tabIndex = isOn ? 0 : -1;
               });
+              updateRowState(option[0]);
+              updateSectionCounts();
             });
             b.addEventListener('keydown', function (ev) {
               var nextIdx = -1;
@@ -8393,28 +8459,37 @@
           row.appendChild(seg);
           return row;
         }
-        function buildNameSection(id, title, note, rows, cls) {
+        function buildNameSection(id, title, rows, cls, isHarmless) {
           var sec = el('section', 'private-name-section' + (cls ? ' ' + cls : ''));
           sec.setAttribute('aria-labelledby', id);
           var h = el('h4', 'private-section-head', title);
           h.id = id;
-          h.appendChild(el('span', 'meta-chip', plural(rows.length, 'word')));
+          var chip = el('span', 'meta-chip', plural(rows.length, 'word'));
+          h.appendChild(chip);
           sec.appendChild(h);
-          if (note) sec.appendChild(el('p', 'private-section-note', note));
+          if (isHarmless) {
+            harmlessChip = chip;
+            harmlessNoteEl = el('p', 'private-section-note');
+            sec.appendChild(harmlessNoteEl);
+          } else {
+            hiddenChip = chip;
+            hiddenWarn = el('p', 'private-section-warn');
+            hiddenWarn.setAttribute('role', 'status');
+            hiddenWarn.hidden = true;
+            sec.appendChild(hiddenWarn);
+          }
           var list = el('ul', 'private-list private-name-list');
-          rows.forEach(function (entry) { list.appendChild(buildNameRow(entry)); });
+          rows.forEach(function (entry) { list.appendChild(buildNameRow(entry, isHarmless)); });
           sec.appendChild(list);
           return sec;
         }
         if (hiddenOrdered.length) {
-          scroller.appendChild(buildNameSection('private-names-hidden-title', 'Hidden from the agent', null, hiddenOrdered, ''));
+          scroller.appendChild(buildNameSection('private-names-hidden-title', 'Hidden from the agent', hiddenOrdered, '', false));
         }
         if (harmlessOrdered.length) {
-          var harmlessNote = harmlessOrdered.length === 1
-            ? 'The agent sees this word. Choose Person or Company to hide it.'
-            : 'The agent sees these words. Choose Person or Company to hide one.';
-          scroller.appendChild(buildNameSection('private-names-harmless-title', 'Not names', harmlessNote, harmlessOrdered, 'private-name-section-harmless'));
+          scroller.appendChild(buildNameSection('private-names-harmless-title', 'Not names', harmlessOrdered, 'private-name-section-harmless', true));
         }
+        updateSectionCounts();
         root.appendChild(scroller);
         var footN = el('div', 'modal-foot');
         var cancelN = plainButton('btn-secondary', 'Cancel', function () { cancelPrivatePrep(); });
