@@ -1,8 +1,9 @@
 //! New files placed in the real folder after a private session has already started a chat.
 //!
-//! Nothing enters the copy unless every header is confirmed, every column is answered, no possible
-//! name is left open, and no file with that masked name already exists in the copy. Real files that
-//! changed since they were copied are only reported, never copied again.
+//! Files move only forward, one at a time. Nothing in the copy is ever deleted here, and no
+//! temporary file is ever created inside the copy: each masked file is finished in
+//! `private-vault/staging`, recorded in `record.placing`, and linked into place with
+//! `fs::hard_link` so an existing file is never overwritten.
 //!
 //! [`Added`] holds real file names for the user. Its `Debug` output, its `Display` text and every
 //! [`Error`] hold none.
@@ -10,45 +11,82 @@
 use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
-use std::io::{self, ErrorKind};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use dingo_mask::names;
 use dingo_mask::{Existing, Rules, Vault, RULES_FILE};
+use serde::{Deserialize, Serialize};
 
 use super::files::{self, Entry};
-use super::record::{AddingBatch, AddingFile, Record};
+use super::record::{NotAdded, Placing, Record};
 use super::results::changed_originals;
 use super::{private_folder, step, Busy, Error, Prepared, PrivateWorkspaces, Result, RESULTS};
+use crate::trust::sha256_hex;
 
-/// Prefix for unique temporary files created inside `work` while placing an added batch.
-const TEMP_PREFIX: &str = ".dingo-ek-";
+/// Overall state of checking the real folder for files added after the copy was made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AddedState {
+    /// Every new file is in the copy (or there was none).
+    Ready,
+    /// At least one file waits for an answer of the user.
+    Waiting,
+    /// No question is open, but at least one file could not be added.
+    Incomplete,
+}
 
 /// What happened when checking the real folder for files added after the copy was made.
 #[derive(Clone, Default)]
 pub struct Added {
-    /// Real relative paths of new files moved into the masked copy during this call.
+    /// Real relative paths of new files placed into the masked copy during this call.
     pub added: Vec<String>,
     /// Real relative paths of new files kept out until their open questions are answered.
     pub waiting: Vec<String>,
-    /// Real relative paths of new files that were not added (for example, a file with the same
-    /// name already exists in the copy, or masking refused the file), and why without real names.
+    /// Real relative paths of new files that were not added, and why in plain words without real
+    /// names.
     pub not_added: Vec<(String, String)>,
     /// Real files from `originals` that were changed, moved or deleted since they were copied.
     pub changed_originals: Vec<String>,
     /// Open questions for `waiting`, in the same form as [`Prepared`] so the existing answer calls
     /// work without making the copy anew. The files in `waiting` are not in `work` yet.
     pub pending: Option<Prepared>,
+    /// Fingerprint over the waiting files and their questions; sent back with each answer.
+    pub pending_version: Option<String>,
+    /// True when at least one `not_added` entry is new (or unreadable and retried) in this call.
+    has_new_not_added: bool,
+}
+
+impl Added {
+    /// Whether every new file is in the copy, some wait for answers, or some could not be added.
+    pub fn state(&self) -> AddedState {
+        if self.pending.is_some() || !self.waiting.is_empty() {
+            AddedState::Waiting
+        } else if !self.not_added.is_empty() {
+            AddedState::Incomplete
+        } else {
+            AddedState::Ready
+        }
+    }
+
+    /// Whether this result has news for the chat notice. Remembered failures with unchanged
+    /// content stay in [`Added::not_added`] and [`AddedState::Incomplete`] without repeating the
+    /// notice every turn.
+    pub(crate) fn should_notify(&self) -> bool {
+        !self.added.is_empty() || !self.waiting.is_empty() || self.has_new_not_added
+    }
 }
 
 impl fmt::Debug for Added {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Added")
+            .field("state", &self.state())
             .field("added", &self.added.len())
             .field("waiting", &self.waiting.len())
             .field("not_added", &self.not_added.len())
             .field("changed_originals", &self.changed_originals.len())
             .field("pending", &self.pending.is_some())
+            .field("pending_version", &self.pending_version.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -63,35 +101,50 @@ impl fmt::Display for Added {
                 count_files(self.added.len())
             ));
         }
-        if !self.waiting.is_empty() {
-            parts.push(format!(
-                "{} waiting for your answers before the agent can see them",
-                count_files(self.waiting.len())
-            ));
-        }
-        if !self.not_added.is_empty() {
-            parts.push(format!(
-                "{} could not be added",
-                count_files(self.not_added.len())
-            ));
+        match self.state() {
+            AddedState::Waiting => {
+                if !self.waiting.is_empty() {
+                    parts.push(format!(
+                        "{} waiting for your answers before the agent can see them",
+                        count_files(self.waiting.len())
+                    ));
+                }
+                if !self.not_added.is_empty() {
+                    parts.push(format!(
+                        "{} could not be added",
+                        count_files(self.not_added.len())
+                    ));
+                }
+            }
+            AddedState::Incomplete => {
+                parts.push(format!(
+                    "no questions are open, but {} could not be added",
+                    count_files(self.not_added.len())
+                ));
+            }
+            AddedState::Ready => {}
         }
         write!(f, "{}", parts.join("; "))
     }
 }
 
-struct Staged {
-    original: String,
-    original_hash: String,
+struct MaskedOne {
     copy: String,
     copy_hash: String,
     staged: PathBuf,
 }
 
+enum MaskOutcome {
+    Ready(MaskedOne),
+    Waiting,
+    NotAdded(String),
+}
+
 impl PrivateWorkspaces {
     /// Looks for files in the real folder that were not in `originals`, masks ready ones in
-    /// staging using this folder's vault and rules, and moves them into the copy without
-    /// overwriting or deleting anything. Files with open questions stay out and are returned in
-    /// [`Added::waiting`] with [`Added::pending`].
+    /// staging using this folder's vault and rules, and links them into the copy one at a time
+    /// without overwriting or deleting anything. Files with open questions stay out and are
+    /// returned in [`Added::waiting`] with [`Added::pending`] and [`Added::pending_version`].
     ///
     /// Runs only while no turn works in the copy, under the same locks as
     /// [`begin_turn`](Self::begin_turn) and [`results`](Self::results).
@@ -110,11 +163,16 @@ impl PrivateWorkspaces {
             return Err(Error::NoCopy);
         }
 
-        // Finish or roll back any commit interrupted by a crash before scanning again.
-        self.reconcile_adding(&path, &work, &mut record)?;
+        // Clear staging before any closed-folder check so a leftover hard link drops to one name.
+        let staging = self.staging(session);
+        files::remove(&staging)?;
+        settle_placing(&path, &work, &mut record)?;
 
         let changed = changed_originals(&record);
         let candidates = new_candidates(&record)?;
+        let candidate_names: BTreeSet<&str> =
+            candidates.iter().map(|entry| entry.name.as_str()).collect();
+        prune_not_added(&path, &mut record, &candidate_names)?;
         if candidates.is_empty() {
             return Ok(Added {
                 changed_originals: changed,
@@ -122,148 +180,96 @@ impl PrivateWorkspaces {
             });
         }
 
-        let staging = self.staging(session);
-        files::remove(&staging)?;
         private_folder(&staging)?;
-        let done = self.stage_and_commit(session, &path, &work, &mut record, candidates, changed);
+        let done =
+            self.process_candidates(&path, &work, &staging, &mut record, candidates, changed);
         let _ = files::remove(&staging);
         done
     }
 
-    /// Rolls back an uncommitted batch or promotes a committed batch so recovery never leaves the
-    /// copy half-updated. Only touches verified files, unique temp names, and empty directories
-    /// created by this batch.
-    fn reconcile_adding(&self, path: &Path, work: &Path, record: &mut Record) -> Result<()> {
-        let Some(batch) = record.adding.as_ref() else {
-            return Ok(());
-        };
-        if batch.committed {
-            self.promote_batch(path, work, record)?;
-        } else {
-            self.rollback_batch(path, work, record)?;
-        }
-        Ok(())
-    }
-
-    fn rollback_batch(&self, path: &Path, work: &Path, record: &mut Record) -> Result<()> {
-        let Some(batch) = record.adding.take() else {
-            return Ok(());
-        };
-        // Clean up files before saving the record so a save failure still leaves the old copy.
-        remove_owned_temps(work, &batch);
-        for one in &batch.files {
-            if record.copy.contains_key(&one.copy) {
-                continue;
-            }
-            // Only remove `copy` when its inode was recorded by this batch before moving into place
-            // and both inode and hash still match.
-            let Some(expected_ino) = one.ino else {
-                continue;
-            };
-            let target = work.join(&one.copy);
-            let is_ours = fs::symlink_metadata(&target)
-                .is_ok_and(|meta| meta.is_file() && files::number_of(&meta) == expected_ino)
-                && files::hash(&target).is_ok_and(|now| now == one.copy_hash);
-            if is_ours {
-                let _ = fs::remove_file(&target);
-            }
-        }
-        for dir in batch.dirs.iter().rev() {
-            let _ = fs::remove_dir(work.join(dir));
-        }
-        record.save(path)
-    }
-
-    fn promote_batch(&self, path: &Path, work: &Path, record: &mut Record) -> Result<Vec<String>> {
-        let Some(batch) = record.adding.take() else {
-            return Ok(Vec::new());
-        };
-        // A committed batch already landed in `work`: never roll it back or delete its files, even
-        // if a file was later edited or removed outside of this call.
-        remove_owned_temps(work, &batch);
-        let mut promoted = Vec::with_capacity(batch.files.len());
-        for one in batch.files {
-            promoted.push(one.original.clone());
-            record.originals.insert(one.original, one.original_hash);
-            record.copy.insert(one.copy, one.copy_hash);
-        }
-        record.rules = batch.rules;
-        record.save(path)?;
-        Ok(promoted)
-    }
-
-    #[cfg(test)]
-    pub(super) fn recover_adding(&self, session: &str) -> Result<()> {
-        let path = self.record_path(session)?;
-        let _no_turn = self.stop_turns(session)?;
-        let _busy = Busy::with(&path)?;
-        let mut record = Record::read(&path, session)?;
-        record.check_usable()?;
-        let work = self.work(session);
-        if !files::is_folder(&work) {
-            return Err(Error::NoCopy);
-        }
-        self.reconcile_adding(&path, &work, &mut record)
-    }
-
-    fn stage_and_commit(
+    fn process_candidates(
         &self,
-        session: &str,
         path: &Path,
         work: &Path,
+        staging: &Path,
         record: &mut Record,
         candidates: Vec<Entry>,
         changed: Vec<String>,
     ) -> Result<Added> {
-        let staging = self.staging(session);
         let waiting_src = staging.join("waiting-src");
-        let commit_root = staging.join("commit");
         let rules = self.rules(&record.vault)?;
+        let rules_toml = rules.to_toml()?;
         let vault_file = self.vault_folder(&record.vault).join("vault");
 
         let mut added = Added {
             changed_originals: changed,
             ..Added::default()
         };
-        let mut accepted: Vec<Staged> = Vec::new();
-        let mut planned: BTreeSet<String> = BTreeSet::new();
+        let mut waiting_hashes = Vec::new();
 
         for entry in candidates {
+            if let Some(remembered) = record.not_added.get(&entry.name).cloned() {
+                match files::hash(&entry.path) {
+                    Ok(now) if now == remembered.hash => {
+                        added.not_added.push((entry.name, remembered.why));
+                        continue;
+                    }
+                    Ok(_) => {}
+                    Err(_) => {
+                        forget_not_added(path, record, &entry.name)?;
+                        added
+                            .not_added
+                            .push((entry.name, "it cannot be read".to_owned()));
+                        added.has_new_not_added = true;
+                        continue;
+                    }
+                }
+            }
+
             let one_dir = staging.join("one");
             files::remove(&one_dir)?;
             let one_src = one_dir.join("src");
-            let one_masked = one_dir.join("masked");
+            let one_trial_out = one_dir.join("trial");
+            let one_real_out = one_dir.join("real");
             let one_trial_vault = one_dir.join("vault");
             let staged_src = one_src.join(&entry.name);
 
             match files::copy(&entry.path, &staged_src) {
                 Ok(()) => {}
                 Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+                    forget_not_added(path, record, &entry.name)?;
                     added
                         .not_added
                         .push((entry.name, "it cannot be read".to_owned()));
+                    added.has_new_not_added = true;
                     continue;
                 }
                 Err(_) => {
+                    forget_not_added(path, record, &entry.name)?;
                     added
                         .not_added
                         .push((entry.name, "it could not be copied to staging".to_owned()));
+                    added.has_new_not_added = true;
                     continue;
                 }
             }
             let original_hash = match files::hash(&staged_src) {
                 Ok(hash) => hash,
                 Err(_) => {
+                    forget_not_added(path, record, &entry.name)?;
                     added
                         .not_added
                         .push((entry.name, "it cannot be read".to_owned()));
+                    added.has_new_not_added = true;
                     continue;
                 }
             };
 
             let questions = self.questions(&one_src, &rules, &record.vault)?;
             if !questions.are_answered() {
+                forget_not_added(path, record, &entry.name)?;
                 files::copy(&staged_src, &waiting_src.join(&entry.name))?;
+                waiting_hashes.push((entry.name.clone(), original_hash));
                 added.waiting.push(entry.name);
                 continue;
             }
@@ -273,229 +279,113 @@ impl PrivateWorkspaces {
                 .iter()
                 .any(|one| one == &entry.name)
             {
-                added
-                    .not_added
-                    .push((entry.name, "this file is not copied".to_owned()));
+                let why = "this file is not copied".to_owned();
+                remember_not_added(path, record, &entry.name, &original_hash, &why)?;
+                added.not_added.push((entry.name, why));
+                added.has_new_not_added = true;
                 continue;
             }
             if let Some(refused) = questions.columns.refused.first() {
+                remember_not_added(path, record, &entry.name, &original_hash, &refused.why)?;
                 added.not_added.push((entry.name, refused.why.clone()));
+                added.has_new_not_added = true;
                 continue;
             }
 
-            // Trial mask with a copy of the vault first so waiting or colliding files never mutate
+            // Trial mask first with a copy of the vault so waiting or colliding files never change
             // the real vault.
             files::copy(&vault_file, &one_trial_vault)?;
             let mut trial_vault = Vault::open_to_write(&one_trial_vault, &self.keys)?;
-            let report = dingo_mask::mask(
-                &one_src,
-                &one_masked,
-                &rules,
-                &mut trial_vault,
-                Existing::Refuse,
-            )?;
-            if let Some((_, why)) = report.refused.into_iter().next() {
-                added.not_added.push((entry.name, why));
-                continue;
-            }
-            if report.written == 0 {
-                added
-                    .not_added
-                    .push((entry.name, "this file was not copied".to_owned()));
-                continue;
-            }
-            let trial_written = files::walk(&one_masked, None)?;
-            if trial_written.len() != 1 || !trial_written[0].is_file {
-                added
-                    .not_added
-                    .push((entry.name, "it could not be masked safely".to_owned()));
-                continue;
-            }
-            if !can_place(work, &trial_written[0].name, &planned) {
-                added.not_added.push((
-                    entry.name,
-                    "a file with this name is already in the copy".to_owned(),
-                ));
-                continue;
-            }
-            let names = names::list(&one_masked, &rules, &trial_vault)?;
-            if !names.unread.is_empty() {
-                added
-                    .not_added
-                    .push((entry.name, "it could not be searched for names".to_owned()));
-                continue;
-            }
-            if !names.open.is_empty() {
-                files::copy(&staged_src, &waiting_src.join(&entry.name))?;
-                added.waiting.push(entry.name);
-                continue;
-            }
+            let trial = mask_one(&one_src, &one_trial_out, &rules, &mut trial_vault, work)?;
             drop(trial_vault);
-
-            // Safe to mask with the real vault so known names keep the exact same codes.
-            let commit_dir = commit_root.join(accepted.len().to_string());
-            let mut real_vault = self.open_vault(&record.vault)?;
-            let report = dingo_mask::mask(
-                &one_src,
-                &commit_dir,
-                &rules,
-                &mut real_vault,
-                Existing::Refuse,
-            )?;
-            if let Some((_, why)) = report.refused.into_iter().next() {
-                added.not_added.push((entry.name, why));
-                continue;
-            }
-            if report.written == 0 {
-                added
-                    .not_added
-                    .push((entry.name, "this file was not copied".to_owned()));
-                continue;
-            }
-            let names = names::list(&commit_dir, &rules, &real_vault)?;
-            if !names.unread.is_empty() {
-                added
-                    .not_added
-                    .push((entry.name, "it could not be searched for names".to_owned()));
-                continue;
-            }
-            if !names.open.is_empty() {
-                files::copy(&staged_src, &waiting_src.join(&entry.name))?;
-                added.waiting.push(entry.name);
-                continue;
-            }
-            let written = files::walk(&commit_dir, None)?;
-            if written.len() != 1 || !written[0].is_file {
-                added
-                    .not_added
-                    .push((entry.name, "it could not be masked safely".to_owned()));
-                continue;
-            }
-            let copy_name = written[0].name.clone();
-            if !can_place(work, &copy_name, &planned) {
-                added.not_added.push((
-                    entry.name,
-                    "a file with this name is already in the copy".to_owned(),
-                ));
-                continue;
-            }
-            let copy_hash = files::hash(&written[0].path)?;
-            planned.insert(copy_name.clone());
-            accepted.push(Staged {
-                original: entry.name,
-                original_hash,
-                copy: copy_name,
-                copy_hash,
-                staged: written[0].path.clone(),
-            });
-        }
-
-        if !added.waiting.is_empty() {
-            added.pending =
-                Some(self.build_pending(work, &waiting_src, &staging, &rules, &record.vault)?);
-        }
-
-        step();
-        if !accepted.is_empty() {
-            let mut temps = Vec::with_capacity(accepted.len());
-            for _ in &accepted {
-                temps.push(free_temp(work));
-            }
-            record.adding = Some(AddingBatch {
-                temps: temps.clone(),
-                dirs: Vec::new(),
-                rules: rules.to_toml()?,
-                files: accepted
-                    .iter()
-                    .map(|one| AddingFile {
-                        original: one.original.clone(),
-                        original_hash: one.original_hash.clone(),
-                        copy: one.copy.clone(),
-                        copy_hash: one.copy_hash.clone(),
-                        ino: None,
-                    })
-                    .collect(),
-                committed: false,
-            });
-            record.save(path)?;
-            step();
-
-            let placed = self.place_batch(path, work, record, &accepted, &temps);
-            if let Err(err) = placed {
-                let _ = self.rollback_batch(path, work, record);
-                return Err(err);
-            }
-            if let Some(batch) = record.adding.as_mut() {
-                batch.committed = true;
-            }
-            if let Err(err) = save_commit(record, path) {
-                if let Some(batch) = record.adding.as_mut() {
-                    batch.committed = false;
+            match trial {
+                MaskOutcome::Waiting => {
+                    forget_not_added(path, record, &entry.name)?;
+                    files::copy(&staged_src, &waiting_src.join(&entry.name))?;
+                    waiting_hashes.push((entry.name.clone(), original_hash));
+                    added.waiting.push(entry.name);
+                    continue;
                 }
-                let _ = self.rollback_batch(path, work, record);
-                return Err(err);
+                MaskOutcome::NotAdded(why) => {
+                    remember_not_added(path, record, &entry.name, &original_hash, &why)?;
+                    added.not_added.push((entry.name, why));
+                    added.has_new_not_added = true;
+                    continue;
+                }
+                MaskOutcome::Ready(_) => {}
             }
+
+            let mut real_vault = self.open_vault(&record.vault)?;
+            let real = mask_one(&one_src, &one_real_out, &rules, &mut real_vault, work)?;
+            drop(real_vault);
+            let masked = match real {
+                MaskOutcome::Waiting => {
+                    forget_not_added(path, record, &entry.name)?;
+                    files::copy(&staged_src, &waiting_src.join(&entry.name))?;
+                    waiting_hashes.push((entry.name.clone(), original_hash));
+                    added.waiting.push(entry.name);
+                    continue;
+                }
+                MaskOutcome::NotAdded(why) => {
+                    remember_not_added(path, record, &entry.name, &original_hash, &why)?;
+                    added.not_added.push((entry.name, why));
+                    added.has_new_not_added = true;
+                    continue;
+                }
+                MaskOutcome::Ready(masked) => masked,
+            };
+
+            if !ensure_parents(work, &masked.copy)? {
+                let why = "something else is in the place of a folder in the copy".to_owned();
+                remember_not_added(path, record, &entry.name, &original_hash, &why)?;
+                added.not_added.push((entry.name, why));
+                added.has_new_not_added = true;
+                continue;
+            }
+
+            let placing = Placing {
+                original: entry.name.clone(),
+                original_hash: original_hash.clone(),
+                copy: masked.copy.clone(),
+                copy_hash: masked.copy_hash,
+                rules: rules_toml.clone(),
+            };
+            save_placing(path, record, placing.clone())?;
             step();
 
-            added.added = self.promote_batch(path, work, record)?;
-            step();
+            let target = work.join(&masked.copy);
+            match fs::hard_link(&masked.staged, &target) {
+                Ok(()) => {
+                    step();
+                    let _ = fs::remove_file(&masked.staged);
+                    step();
+                    finish_placing(path, record, placing)?;
+                    step();
+                    added.added.push(entry.name);
+                }
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                    drop_placing(path, record)?;
+                    let why = "a file with this name is already in the copy".to_owned();
+                    remember_not_added(path, record, &entry.name, &original_hash, &why)?;
+                    added.not_added.push((entry.name, why));
+                    added.has_new_not_added = true;
+                }
+                Err(err) => return Err(err.into()),
+            }
         }
 
         added.added.sort();
         added.waiting.sort();
         added.not_added.sort();
-        Ok(added)
-    }
+        waiting_hashes.sort();
 
-    fn place_batch(
-        &self,
-        path: &Path,
-        work: &Path,
-        record: &mut Record,
-        accepted: &[Staged],
-        temps: &[String],
-    ) -> Result<()> {
-        for (idx, (one, temp)) in accepted.iter().zip(temps).enumerate() {
-            if !can_place(work, &one.copy, &BTreeSet::new()) {
-                return Err(Error::Io(io::Error::new(
-                    ErrorKind::AlreadyExists,
-                    "a file with this name is already in the copy",
-                )));
-            }
-            let created = ensure_parents(path, work, record, &one.copy)?;
-            if !created {
-                return Err(Error::Io(io::Error::new(
-                    ErrorKind::AlreadyExists,
-                    "something else is in the place of a folder in the copy",
-                )));
-            }
-            let temp_path = work.join(temp);
-            let target = work.join(&one.copy);
-            let mut file = fs::File::create_new(&temp_path)?;
-            let ino = files::number_of(&file.metadata()?);
-            let saved = (|| -> Result<()> {
-                if let Some(batch) = record.adding.as_mut() {
-                    if let Some(entry) = batch.files.get_mut(idx) {
-                        entry.ino = Some(ino);
-                    }
-                }
-                record.save(path)?;
-                io::copy(&mut fs::File::open(&one.staged)?, &mut file)?;
-                file.sync_all()?;
-                Ok(())
-            })();
-            drop(file);
-            if let Err(err) = saved {
-                let _ = fs::remove_file(&temp_path);
-                return Err(err);
-            }
-            if let Err(err) = files::move_no_replace(&temp_path, &target) {
-                let _ = fs::remove_file(&temp_path);
-                return Err(err.into());
-            }
-            step();
+        if !added.waiting.is_empty() {
+            let pending = self.build_pending(work, &waiting_src, staging, &rules, &record.vault)?;
+            added.pending_version = Some(waiting_version(&waiting_hashes, &pending)?);
+            added.pending = Some(pending);
         }
-        Ok(())
+
+        Ok(added)
     }
 
     fn build_pending(
@@ -534,6 +424,169 @@ impl PrivateWorkspaces {
     }
 }
 
+/// Settles a left `placing` entry by looking at the copy without deleting anything.
+/// When the target exists as a regular file with the expected hash, the entry moves into
+/// `originals` and `copy`; otherwise the entry is dropped. If saving fails, `record` stays
+/// unchanged so the next call settles it.
+pub(super) fn settle_placing(path: &Path, work: &Path, record: &mut Record) -> Result<()> {
+    let Some(placing) = record.placing.clone() else {
+        return Ok(());
+    };
+    let target = work.join(&placing.copy);
+    let matches = match fs::symlink_metadata(&target) {
+        Ok(meta) if meta.is_file() => match files::hash(&target) {
+            Ok(now) => now == placing.copy_hash,
+            Err(err) if err.kind() == ErrorKind::NotFound => false,
+            Err(err) => return Err(err.into()),
+        },
+        Ok(_) => false,
+        Err(err) if err.kind() == ErrorKind::NotFound => false,
+        Err(err) => return Err(err.into()),
+    };
+    if matches {
+        finish_placing(path, record, placing)
+    } else {
+        drop_placing(path, record)
+    }
+}
+
+fn save_placing(path: &Path, record: &mut Record, placing: Placing) -> Result<()> {
+    let mut next = record.clone();
+    next.placing = Some(placing);
+    next.save(path)?;
+    *record = next;
+    Ok(())
+}
+
+fn finish_placing(path: &Path, record: &mut Record, placing: Placing) -> Result<()> {
+    let mut next = record.clone();
+    next.placing = None;
+    next.not_added.remove(&placing.original);
+    next.originals
+        .insert(placing.original, placing.original_hash);
+    next.copy.insert(placing.copy, placing.copy_hash);
+    next.rules = placing.rules;
+    next.save(path)?;
+    *record = next;
+    Ok(())
+}
+
+fn drop_placing(path: &Path, record: &mut Record) -> Result<()> {
+    let mut next = record.clone();
+    next.placing = None;
+    next.save(path)?;
+    *record = next;
+    Ok(())
+}
+
+fn prune_not_added(path: &Path, record: &mut Record, present: &BTreeSet<&str>) -> Result<()> {
+    if record
+        .not_added
+        .keys()
+        .all(|name| present.contains(name.as_str()))
+    {
+        return Ok(());
+    }
+    let mut next = record.clone();
+    next.not_added
+        .retain(|name, _| present.contains(name.as_str()));
+    next.save(path)?;
+    *record = next;
+    Ok(())
+}
+
+fn remember_not_added(
+    path: &Path,
+    record: &mut Record,
+    name: &str,
+    hash: &str,
+    why: &str,
+) -> Result<()> {
+    let entry = NotAdded {
+        hash: hash.to_owned(),
+        why: why.to_owned(),
+    };
+    if record.not_added.get(name) == Some(&entry) {
+        return Ok(());
+    }
+    let mut next = record.clone();
+    next.not_added.insert(name.to_owned(), entry);
+    next.save(path)?;
+    *record = next;
+    Ok(())
+}
+
+fn forget_not_added(path: &Path, record: &mut Record, name: &str) -> Result<()> {
+    if !record.not_added.contains_key(name) {
+        return Ok(());
+    }
+    let mut next = record.clone();
+    next.not_added.remove(name);
+    next.save(path)?;
+    *record = next;
+    Ok(())
+}
+
+/// Masks a single staged file with the given vault (trial or real) and checks whether it can enter
+/// the copy.
+fn mask_one(
+    src_dir: &Path,
+    out_dir: &Path,
+    rules: &Rules,
+    vault: &mut Vault,
+    work: &Path,
+) -> Result<MaskOutcome> {
+    files::remove(out_dir)?;
+    let report = dingo_mask::mask(src_dir, out_dir, rules, vault, Existing::Refuse)?;
+    if let Some((_, why)) = report.refused.into_iter().next() {
+        return Ok(MaskOutcome::NotAdded(why));
+    }
+    if report.written == 0 {
+        return Ok(MaskOutcome::NotAdded("this file was not copied".to_owned()));
+    }
+    let written = files::walk(out_dir, None)?;
+    if written.len() != 1 || !written[0].is_file {
+        return Ok(MaskOutcome::NotAdded(
+            "it could not be masked safely".to_owned(),
+        ));
+    }
+    let copy_name = written[0].name.clone();
+    if !can_place(work, &copy_name) {
+        return Ok(MaskOutcome::NotAdded(
+            "a file with this name is already in the copy".to_owned(),
+        ));
+    }
+    let names = names::list(out_dir, rules, vault)?;
+    if !names.unread.is_empty() {
+        return Ok(MaskOutcome::NotAdded(
+            "it could not be searched for names".to_owned(),
+        ));
+    }
+    if !names.open.is_empty() {
+        return Ok(MaskOutcome::Waiting);
+    }
+    let copy_hash = files::hash(&written[0].path)?;
+    Ok(MaskOutcome::Ready(MaskedOne {
+        copy: copy_name,
+        copy_hash,
+        staged: written[0].path.clone(),
+    }))
+}
+
+fn waiting_version(waiting: &[(String, String)], pending: &Prepared) -> Result<String> {
+    let unconfirmed: Vec<_> = pending.unconfirmed_tables().collect();
+    let open_columns: Vec<_> = pending.open_columns().collect();
+    let bytes = serde_json::to_vec(&serde_json::json!({
+        "waiting": waiting,
+        "unconfirmed_tables": unconfirmed,
+        "open_columns": open_columns,
+        "columns": pending.columns(),
+        "names": &pending.names,
+    }))
+    .map_err(|_| Error::Damaged)?;
+    Ok(sha256_hex(&bytes))
+}
+
 /// New regular, non-hidden files in `record.folder` (excluding `Dingo sonuçları` and
 /// `dingo-mask.toml`), sorted so tables are checked before free text.
 fn new_candidates(record: &Record) -> Result<Vec<Entry>> {
@@ -561,11 +614,8 @@ fn is_table(name: &str) -> bool {
 }
 
 /// Never overwrite or delete anything in the copy, and never walk through a non-directory parent.
-fn can_place(work: &Path, name: &str, planned: &BTreeSet<String>) -> bool {
-    if name.is_empty() || name.starts_with(TEMP_PREFIX) || planned.contains(name) {
-        return false;
-    }
-    if files::is_there(&work.join(name)) {
+fn can_place(work: &Path, name: &str) -> bool {
+    if name.is_empty() || files::is_there(&work.join(name)) {
         return false;
     }
     let mut parent = work.to_owned();
@@ -580,87 +630,24 @@ fn can_place(work: &Path, name: &str, planned: &BTreeSet<String>) -> bool {
     true
 }
 
-/// Creates missing parent directories one component at a time without following symlinks, and
-/// records each newly created directory in `record.adding.dirs` before creating it so rollback can
-/// remove it if still empty.
-fn ensure_parents(path: &Path, work: &Path, record: &mut Record, name: &str) -> Result<bool> {
+/// Creates missing parent directories one component at a time without following symlinks. Never
+/// deletes anything from the copy.
+fn ensure_parents(work: &Path, name: &str) -> Result<bool> {
     let Some(dir) = Path::new(name).parent() else {
         return Ok(true);
     };
-    let mut rel = PathBuf::new();
+    let mut abs = work.to_owned();
     for part in dir.components() {
-        rel.push(part);
-        let abs = work.join(&rel);
+        abs.push(part);
         if files::is_there(&abs) {
             if !files::is_folder(&abs) {
                 return Ok(false);
             }
             continue;
         }
-        let rel_str = rel.to_string_lossy().replace('\\', "/");
-        if let Some(batch) = record.adding.as_mut() {
-            if !batch.dirs.contains(&rel_str) {
-                batch.dirs.push(rel_str);
-                record.save(path)?;
-            }
-        }
         fs::create_dir(&abs)?;
     }
     Ok(true)
-}
-
-fn remove_owned_temps(work: &Path, batch: &AddingBatch) {
-    for (idx, temp) in batch.temps.iter().enumerate() {
-        if !temp.starts_with(TEMP_PREFIX) {
-            continue;
-        }
-        let target = work.join(temp);
-        let Ok(meta) = fs::symlink_metadata(&target) else {
-            continue;
-        };
-        let matches_ino = match batch.files.get(idx).and_then(|one| one.ino) {
-            Some(ino) => files::number_of(&meta) == ino,
-            None => true,
-        };
-        if meta.is_file() && matches_ino {
-            let _ = fs::remove_file(&target);
-        }
-    }
-}
-
-fn free_temp(work: &Path) -> String {
-    loop {
-        let name = format!("{TEMP_PREFIX}{}", uuid::Uuid::new_v4().simple());
-        if !files::is_there(&work.join(&name)) {
-            return name;
-        }
-    }
-}
-
-fn save_commit(record: &Record, path: &Path) -> Result<()> {
-    #[cfg(test)]
-    if fail_commit_save_flag() {
-        return Err(Error::Io(io::Error::other("injected commit save failure")));
-    }
-    record.save(path)
-}
-
-#[cfg(test)]
-thread_local! {
-    static FAIL_COMMIT_SAVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-#[cfg(test)]
-fn fail_commit_save_flag() -> bool {
-    FAIL_COMMIT_SAVE.with(|flag| flag.replace(false))
-}
-
-#[cfg(test)]
-pub(super) fn with_failed_commit_save<T>(work: impl FnOnce() -> T) -> T {
-    FAIL_COMMIT_SAVE.with(|flag| flag.set(true));
-    let out = work();
-    FAIL_COMMIT_SAVE.with(|flag| flag.set(false));
-    out
 }
 
 fn count_files(count: usize) -> String {

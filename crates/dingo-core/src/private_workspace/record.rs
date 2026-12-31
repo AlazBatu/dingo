@@ -26,7 +26,7 @@ pub enum Stage {
     Ready,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Record {
     version: u32,
@@ -45,34 +45,27 @@ pub(super) struct Record {
     /// The files of the copy before an agent saw it.
     pub copy: Hashes,
     pub results: Option<ResultFolder>,
-    /// Batch of new files being placed into the copy before `originals` and `copy` are updated.
+    /// One new file being placed into the copy from staging before `originals` and `copy` update.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub adding: Option<AddingBatch>,
+    pub placing: Option<Placing>,
+    /// New files that could not be added, with content hash and plain-word reason.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub not_added: BTreeMap<String, NotAdded>,
 }
 
-/// All-or-nothing journal for a batch of new files entering the copy.
-#[derive(Clone, Serialize, Deserialize)]
+/// Why a new file with this exact content hash could not be added.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct AddingBatch {
-    /// Unique temp file names created inside `work` for this batch.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub temps: Vec<String>,
-    /// Parent directories that did not exist before this batch created them (relative to `work`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub dirs: Vec<String>,
-    /// Rules TOML applied once the batch commits; kept out of `record.rules` until then.
-    pub rules: String,
-    /// Files belonging to this batch.
-    pub files: Vec<AddingFile>,
-    /// False while files are still being placed (recovery rolls back); true once every file has
-    /// landed in `work` (recovery finishes promoting them into `originals` and `copy`).
-    pub committed: bool,
+pub(super) struct NotAdded {
+    pub hash: String,
+    pub why: String,
 }
 
-/// A new file staged to enter the copy, kept until `originals` and `copy` are updated.
+/// A single new file being moved from staging into the copy, kept until `originals` and `copy`
+/// are updated or the entry is dropped.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct AddingFile {
+pub(super) struct Placing {
     /// Its real path inside `folder`.
     pub original: String,
     /// Its SHA-256 when it was masked.
@@ -81,14 +74,12 @@ pub(super) struct AddingFile {
     pub copy: String,
     /// The SHA-256 of the masked file.
     pub copy_hash: String,
-    /// Inode of the file created by this batch, recorded before moving it into place. Rollback
-    /// deletes `copy` only when it still points to this exact inode.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ino: Option<u64>,
+    /// Rules TOML the file was masked with; applied to `record.rules` once the entry finishes.
+    pub rules: String,
 }
 
 /// The folder in `Dingo sonuçları/` that belongs to a session.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ResultFolder {
     pub name: String,
@@ -136,7 +127,8 @@ impl Record {
             originals: Hashes::new(),
             copy: Hashes::new(),
             results: None,
-            adding: None,
+            placing: None,
+            not_added: BTreeMap::new(),
         })
     }
 

@@ -70,9 +70,13 @@ impl PrivateWorkspaces {
         let _busy = Busy::with(&path)?;
         let mut record = Record::read(&path, session)?;
         record.check_usable()?;
-        let vault = self.open_vault(&record.vault)?;
         let staging = self.staging(session);
         files::remove(&staging)?;
+        let work = self.work(session);
+        if files::is_folder(&work) {
+            super::added::settle_placing(&path, &work, &mut record)?;
+        }
+        let vault = self.open_vault(&record.vault)?;
         private_folder(&staging)?;
         let done = self.turn_back(session, &mut record, &vault, &staging);
         files::remove(&staging)?;
@@ -212,11 +216,7 @@ fn changed(work: &Path, record: &Record, results: &mut Results) -> Result<Vec<(E
             continue;
         }
         // The Finder makes it when the user looks at the copy.
-        let is_adding_temp = record
-            .adding
-            .as_ref()
-            .is_some_and(|batch| batch.temps.iter().any(|temp| temp == &file.name));
-        if file.path.ends_with(".DS_Store") || is_adding_temp {
+        if file.path.ends_with(".DS_Store") {
             continue;
         }
         let hash = match files::hash(&file.path) {
@@ -229,13 +229,11 @@ fn changed(work: &Path, record: &Record, results: &mut Results) -> Result<Vec<(E
         };
         let old = returned.and_then(|files| files.get(&file.name));
         let is_known = record.copy.get(&file.name) == Some(&hash);
-        let is_adding = record.adding.as_ref().is_some_and(|batch| {
-            batch
-                .files
-                .iter()
-                .any(|one| one.copy == file.name && one.copy_hash == hash)
-        });
-        if !is_known && !is_adding && !old.is_some_and(|old| old.masked == hash) {
+        let is_placing = record
+            .placing
+            .as_ref()
+            .is_some_and(|one| one.copy == file.name && one.copy_hash == hash);
+        if !is_known && !is_placing && !old.is_some_and(|old| old.masked == hash) {
             changed.push((file, hash));
         }
     }

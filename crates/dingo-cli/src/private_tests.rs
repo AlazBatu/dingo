@@ -2049,9 +2049,7 @@ fn simultaneous_starts_send_one_start_and_keep_the_copy() {
 }
 
 #[cfg(target_os = "macos")]
-#[test]
-fn private_added_endpoint_handles_ready_and_waiting_files_after_start() {
-    let desk = PrepDesk::new(&[("notlar.md", "Ayşe Yılmaz aradı.\n")]);
+fn start_private_session_for_added(desk: &PrepDesk) -> (String, PathBuf, String) {
     let prepared = desk
         .post("/api/private/prepare", json!({"folder": desk.real}))
         .unwrap();
@@ -2092,23 +2090,49 @@ fn private_added_endpoint_handles_ready_and_waiting_files_after_start() {
     }))
     .unwrap();
     store.insert_run(&run).unwrap();
+    (session, work, code)
+}
 
+#[cfg(target_os = "macos")]
+#[test]
+fn private_added_endpoint_handles_ready_waiting_incomplete_and_mixed_states() {
+    let desk = PrepDesk::new(&[("notlar.md", "Ayşe Yılmaz aradı.\n")]);
+    let (session, work, code) = start_private_session_for_added(&desk);
+
+    // Ready state (no new files).
+    let empty = desk
+        .post("/api/private/added", json!({"session": session}))
+        .unwrap();
+    assert_eq!(empty["state"], "ready");
+    assert!(empty.get("ready").is_none(), "{empty}");
+    assert!(empty["pending_version"].is_null());
+
+    // Mixed state: one ready, one waiting, one colliding (not added).
     fs::create_dir_all(desk.real.join("notlar")).unwrap();
     fs::write(desk.real.join("notlar/notlar.md"), "Ayşe Yılmaz aradı.\n").unwrap();
     fs::write(desk.real.join("sorulu.md"), "Caner Demir aradı.\n").unwrap();
+    fs::write(work.join("cakisan.md"), "ajanın dosyası\n").unwrap();
+    fs::write(desk.real.join("cakisan.md"), "yeni dosya\n").unwrap();
 
     let first = desk
         .post("/api/private/added", json!({"session": session}))
         .unwrap();
+    assert_eq!(first["state"], "waiting", "{first}");
+    assert!(first.get("ready").is_none(), "{first}");
     assert_eq!(first["added"], json!(["notlar/notlar.md"]));
     assert_eq!(first["waiting"], json!(["sorulu.md"]));
-    assert_eq!(first["ready"], json!(false));
+    assert_eq!(first["not_added"].as_array().unwrap().len(), 1);
+    assert_eq!(first["not_added"][0][0], "cakisan.md");
+    assert!(!first["not_added"][0][1].as_str().unwrap().is_empty());
+    let version = first["pending_version"].as_str().unwrap().to_owned();
     assert!(work.join("notlar/notlar.md").exists());
     assert!(!work.join("sorulu.md").exists());
     assert!(fs::read_to_string(work.join("notlar/notlar.md"))
         .unwrap()
         .contains(&code));
 
+    // Answer the waiting file with the matching `pending_version`: now `incomplete` because
+    // `cakisan.md` still could not be added.
     let open = first["pending"]["names"]["open"].as_array().unwrap();
     let answers: Vec<_> = open
         .iter()
@@ -2123,14 +2147,118 @@ fn private_added_endpoint_handles_ready_and_waiting_files_after_start() {
     let answered = desk
         .post(
             "/api/private/names",
-            json!({"session": session, "folder": desk.real, "answers": answers}),
+            json!({
+                "session": session,
+                "folder": desk.real,
+                "answers": answers,
+                "pending_version": version,
+            }),
         )
         .unwrap();
+    assert_eq!(answered["state"], "incomplete", "{answered}");
+    assert!(answered.get("ready").is_none(), "{answered}");
     assert_eq!(answered["added"], json!(["sorulu.md"]));
     assert_eq!(answered["waiting"], json!([]));
-    assert_eq!(answered["ready"], json!(true));
     assert!(answered["pending"].is_null());
+    assert!(answered["pending_version"].is_null());
+    assert_eq!(answered["not_added"].as_array().unwrap().len(), 1);
+    assert_eq!(answered["not_added"][0][0], "cakisan.md");
     let masked = fs::read_to_string(work.join("sorulu.md")).unwrap();
     assert!(masked.contains("Kişi_"), "{masked}");
     assert!(!masked.contains("Caner"), "{masked}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn stale_waiting_answer_is_refused_with_conflict_and_new_questions() {
+    let desk = PrepDesk::new(&[("notlar.md", "Ayşe Yılmaz aradı.\n")]);
+    let (session, _work, _code) = start_private_session_for_added(&desk);
+
+    fs::write(desk.real.join("ek.csv"), "Sorumlu,Puan\nAyşe Yılmaz,9\n").unwrap();
+    fs::write(desk.real.join("mektup.md"), "Caner Demir aradı.\n").unwrap();
+
+    let first = desk
+        .post("/api/private/added", json!({"session": session}))
+        .unwrap();
+    assert_eq!(first["state"], "waiting");
+    let old_version = first["pending_version"].as_str().unwrap().to_owned();
+    let tables: Vec<_> = first["pending"]["unconfirmed_tables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|one| one["place"].clone())
+        .collect();
+    assert_eq!(tables.len(), 1);
+
+    // Change the waiting CSV before answering so the user never saw the new header.
+    fs::write(
+        desk.real.join("ek.csv"),
+        "YeniBaslik,Tutar\nAyşe Yılmaz,10\n",
+    )
+    .unwrap();
+
+    let vault_dir = fs::read_dir(desk.data.join("private-vault/folders"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let rules_before = fs::read(vault_dir.join("rules.toml")).ok();
+    let settings_before = fs::read(vault_dir.join("settings.json")).ok();
+    let vault_before = fs::read(vault_dir.join("vault")).unwrap();
+
+    let requests = [
+        (
+            "/api/private/headers",
+            json!({"session": session, "folder": desk.real, "tables": tables, "pending_version": old_version}),
+        ),
+        (
+            "/api/private/headers",
+            json!({"session": session, "folder": desk.real, "tables": tables}),
+        ),
+        (
+            "/api/private/hidden",
+            json!({"session": session, "folder": desk.real, "tables": tables, "pending_version": old_version}),
+        ),
+        (
+            "/api/private/columns",
+            json!({
+                "session": session,
+                "folder": desk.real,
+                "answers": [{"column": "Sorumlu", "holds": "person"}],
+                "pending_version": old_version,
+            }),
+        ),
+        (
+            "/api/private/names",
+            json!({
+                "session": session,
+                "folder": desk.real,
+                "answers": [{"name": "Caner Demir", "answer": "person"}],
+                "pending_version": old_version,
+            }),
+        ),
+    ];
+
+    for (path, body) in requests {
+        let (status, reply) =
+            crate::web::local_request_raw(&desk.data, "POST", path, Some(&body)).unwrap();
+        assert_eq!(status, 409, "{path}: {reply}");
+        assert!(reply.get("error").is_some(), "{path}: {reply}");
+        assert_eq!(reply["state"], "waiting", "{path}: {reply}");
+        assert!(reply.get("ready").is_none(), "{path}: {reply}");
+        assert_ne!(
+            reply["pending_version"].as_str(),
+            Some(old_version.as_str()),
+            "{path}: {reply}"
+        );
+        assert!(reply["pending"].is_object(), "{path}: {reply}");
+    }
+
+    assert_eq!(fs::read(vault_dir.join("rules.toml")).ok(), rules_before);
+    assert_eq!(
+        fs::read(vault_dir.join("settings.json")).ok(),
+        settings_before
+    );
+    assert_eq!(fs::read(vault_dir.join("vault")).unwrap(), vault_before);
 }

@@ -130,13 +130,7 @@ impl Start<'_> {
 
 fn bring_added(data_dir: &Path, session: &str) -> Option<String> {
     match PrivateWorkspaces::new(data_dir).add_new_files(session) {
-        Ok(added)
-            if added.added.is_empty()
-                && added.waiting.is_empty()
-                && added.not_added.is_empty() =>
-        {
-            None
-        }
+        Ok(added) if !added.should_notify() => None,
         Ok(added) => Some(format!("{added}.")),
         Err(why) => Some(format!(
             "new files in your folder were not added for this turn: {why} The turn goes on with the old copy."

@@ -51,7 +51,7 @@ use dingo_mask::columns::{Column, Columns, Table};
 use dingo_mask::names::List;
 use dingo_mask::{Existing, Rules, Vault};
 
-pub use added::Added;
+pub use added::{Added, AddedState};
 pub use dingo_mask::{columns, names, KeySource, Report};
 pub use record::Stage;
 pub use results::Results;

@@ -178,48 +178,6 @@ pub(super) fn copy(from: &Path, to: &Path) -> io::Result<()> {
     set_mode(to, 0o600)
 }
 
-/// Moves `from` to `to` atomically, refusing to replace anything at `to`.
-#[cfg(target_os = "macos")]
-pub(super) fn move_no_replace(from: &Path, to: &Path) -> io::Result<()> {
-    use std::os::unix::ffi::OsStrExt;
-    let from = std::ffi::CString::new(from.as_os_str().as_bytes())?;
-    let to = std::ffi::CString::new(to.as_os_str().as_bytes())?;
-    // SAFETY: both strings are NUL-terminated and live through the call.
-    if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } == -1 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-/// Moves `from` to `to` atomically, refusing to replace anything at `to`.
-#[cfg(target_os = "linux")]
-pub(super) fn move_no_replace(from: &Path, to: &Path) -> io::Result<()> {
-    use std::os::unix::ffi::OsStrExt;
-    let from = std::ffi::CString::new(from.as_os_str().as_bytes())?;
-    let to = std::ffi::CString::new(to.as_os_str().as_bytes())?;
-    // SAFETY: both strings are NUL-terminated and live through the call.
-    if unsafe {
-        libc::renameat2(
-            libc::AT_FDCWD,
-            from.as_ptr(),
-            libc::AT_FDCWD,
-            to.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    } == -1
-    {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-/// Moves `from` to `to` without replacing anything at `to`.
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub(super) fn move_no_replace(from: &Path, to: &Path) -> io::Result<()> {
-    fs::hard_link(from, to)?;
-    fs::remove_file(from)
-}
-
 /// Puts a link that leads nowhere at `to`. Masking names links as left out and never reads them.
 #[cfg(unix)]
 pub(super) fn stand_in(to: &Path) -> io::Result<()> {
