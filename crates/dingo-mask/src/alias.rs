@@ -1041,14 +1041,12 @@ fn add_company_prefixes(forms: &mut Forms, core: &str) {
     if words.len() < 2 {
         return;
     }
-    // `"Vestel A.Ş. 2024"` already has a legal ending inside it; `companies` extracts `"Vestel A.Ş."`.
-    if words[..words.len() - 1]
-        .iter()
-        .any(|word| legal_ending(&core[word.range.end..]).is_some())
-    {
-        return;
-    }
     for len in 1..words.len() {
+        // Stop before a legal ending so `"Vestel A.Ş. 2024"` does not emit `"Vestel"`, while
+        // `"Kelvasan Kimya A.Ş. 2024"` still emits `"Kelvasan"`.
+        if legal_ending(&core[words[len - 1].range.end..]).is_some() {
+            break;
+        }
         let prefix: Vec<&str> = words[..len]
             .iter()
             .map(|word| &core[word.range.clone()])
@@ -1396,6 +1394,9 @@ pub fn read(form: Form, text: &str, range: Range<usize>) -> Reading {
             }
         }
         Shape::Core if capital => Reading::Hide,
+        Shape::Core if !form.single && between(" \u{a0}._-", 3) && !sentence_ends() => {
+            Reading::Hide
+        }
         Shape::Core => Reading::Count,
         Shape::Prefix => {
             if form.ordinary || !between(" \u{a0}._-", 3) || sentence_ends() {

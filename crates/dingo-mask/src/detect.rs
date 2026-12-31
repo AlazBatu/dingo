@@ -358,7 +358,9 @@ impl Finder {
         for root in [0, 1] {
             self.walk(root, text, start, |end, node| {
                 let known = node.known.iter().filter(|known| {
-                    end == last && !known.form.soft && known.form.shape != Shape::Whole
+                    end == last
+                        && !known.form.soft
+                        && !matches!(known.form.shape, Shape::Whole | Shape::Prefix)
                 });
                 for known in known {
                     let values = known.values.iter().map(|at| &self.values[*at as usize]);

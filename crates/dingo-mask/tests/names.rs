@@ -406,8 +406,8 @@ fn a_person_is_known_with_the_last_name_first_and_with_initials() {
 fn what_only_looks_like_a_short_form_stays() {
     let table = "Yetkili;Müşteri\nAyşe Yılmaz;Örnek Gıda A.Ş.\nOkan Deniz;Kaya Yapı A.Ş.\n";
     let text = "Yılmaza dedi ki, bu a yılmaz bir iştir. O deniz çok derin.\n\
-                Ahmet. Yılmaz A Blok. örnek gıda alımı yapı ve örnek gıda.\n\
-                kaya yapı malzemesi";
+                Ahmet. Yılmaz A Blok. örnek. gıda alımı yapı ve örnek. gıda.\n\
+                kaya. yapı malzemesi";
     let (_, masked, said) = masked(table, text);
     assert_eq!(pseudonyms(&masked), [""; 0], "{masked}");
     assert!(
@@ -1070,7 +1070,7 @@ fn the_last_check_knows_prefix_initial_and_lowercase_multi_word_forms() {
     let desk = Desk::new(RULES);
     desk.write(
         "real/a.csv",
-        "Yetkili;Müşteri\nSelin Demir;Mervaka Lojistik\n;Bulut Gıda\n",
+        "Yetkili;Müşteri\nSelin Demir;Mervaka Lojistik\n;Bulut Gıda\n;Bakır Plastik A.Ş.\n",
     );
     let wide = |text: &str| -> String {
         let wide = |c: char| match c {
@@ -1079,7 +1079,7 @@ fn the_last_check_knows_prefix_initial_and_lowercase_multi_word_forms() {
         };
         text.chars().map(wide).collect()
     };
-    let names = ["Mervaka", "Selin D.", "bulut gida"];
+    let names = ["Mervaka", "Selin D.", "bulut gida", "bakir plastik"];
     for (at, name) in names.iter().enumerate() {
         desk.write(
             &format!("real/{at}.txt"),

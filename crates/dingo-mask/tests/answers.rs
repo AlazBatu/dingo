@@ -505,6 +505,18 @@ fn a_known_multi_word_company_of_ordinary_words_is_hidden_in_any_case() {
         "{copy}"
     );
     comes_back(&desk);
+
+    let desk = Desk::new(RULES);
+    let text = "Dün Bakır Plastik A.Ş. aradı. bakır plastik ve Bakır plastik yazdı.\n";
+    mask_text(&desk, "Dün Bakır Plastik A.Ş. yazdı.\n");
+    say(&desk, "company Bakır Plastik A.Ş.");
+    let copy = mask_text(&desk, text);
+    assert_eq!(
+        holds(copy.as_bytes(), &["bakır plastik", "Bakır plastik"]),
+        None,
+        "{copy}"
+    );
+    comes_back(&desk);
 }
 
 #[test]
@@ -513,6 +525,7 @@ fn a_unique_company_prefix_links_as_short_and_shared_prefix_is_unclear() {
     let one = "Mervaka Lojistik aradı. Mervaka ödedi, Mervaka'ya yazdık, mervaka onayladı. \
                Mervaka A.Ş. ayrı. xmervakax açık.\n";
     let shared = "Tolvana ödeme yaptı.\n";
+    let shared_with_one = "Tolvana Kimya aradı.\n\nTolvana ödeme yaptı.\n";
     let three = "Nektora ve Nektora Enerji geldi. Nektora Enerji Lojistik onayladı.\n";
     let ordinary = "Dün Kale geldi. Bugün Deniz geldi.\n";
     desk.write(
@@ -522,6 +535,7 @@ fn a_unique_company_prefix_links_as_short_and_shared_prefix_is_unclear() {
     );
     desk.write("real/one.txt", one);
     desk.write("real/shared.txt", shared);
+    desk.write("real/shared_with_one.txt", shared_with_one);
     desk.write("real/three.txt", three);
     desk.write("real/ordinary.txt", ordinary);
     desk.mask();
@@ -549,6 +563,12 @@ fn a_unique_company_prefix_links_as_short_and_shared_prefix_is_unclear() {
         copy_shared.starts_with("BelirsizFirma_") && copy_shared.ends_with(" ödeme yaptı.\n"),
         "{copy_shared}"
     );
+    let copy_shared_with_one = desk.text("masked/shared_with_one.txt");
+    let after = copy_shared_with_one.split_once("\n\n").unwrap().1;
+    assert!(
+        after.starts_with("BelirsizFirma_") && after.ends_with(" ödeme yaptı.\n"),
+        "{copy_shared_with_one}"
+    );
 
     let copy_three = desk.text("masked/three.txt");
     let full = copy_three
@@ -573,6 +593,29 @@ fn a_unique_company_prefix_links_as_short_and_shared_prefix_is_unclear() {
         open.contains(&"Kale") && open.contains(&"Deniz"),
         "{open:?}"
     );
+    comes_back(&desk);
+
+    let desk = Desk::new(RULES);
+    desk.write(
+        "real/a.csv",
+        "Müşteri\nSorvala Kimya A.Ş.\nSorvala Gıda\nSorvala\n",
+    );
+    desk.write("real/b.txt", "Sorvala ödedi.\n");
+    desk.mask();
+    let table = desk.text("masked/a.csv");
+    let rows: Vec<_> = table.lines().skip(1).collect();
+    assert!(!rows[2].starts_with("FirmaKısa_"), "{table}");
+    comes_back(&desk);
+
+    let desk = Desk::new(RULES);
+    desk.write(
+        "real/a.csv",
+        "Müşteri\n\"Dolvana Kimya A.Ş. 2024\"\nDolvana Gıda\n",
+    );
+    desk.write("real/b.txt", "Dolvana ödedi.\n");
+    desk.mask();
+    let copy = desk.text("masked/b.txt");
+    assert!(copy.starts_with("BelirsizFirma_"), "{copy}");
     comes_back(&desk);
 }
 

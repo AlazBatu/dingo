@@ -229,6 +229,9 @@ impl Question<'_> {
         text: &str,
         closest: Option<&(Vec<&Fit<'_>>, bool)>,
     ) -> Option<(Option<&str>, Who)> {
+        if self.fits.all.len() > 1 && self.fits.all.iter().any(|fit| fit.shape == Shape::Prefix) {
+            return None;
+        }
         let (fits, is_full) = closest?;
         let is_only_one = self.fits.all.len() == 1;
         let &[one] = &fits[..] else {

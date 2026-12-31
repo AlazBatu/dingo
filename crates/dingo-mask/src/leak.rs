@@ -202,7 +202,10 @@ impl Search {
             for value in inside.at_start(rest).chain(forms.into_iter().flatten()) {
                 let last = self.places[at + value.letters.len() - 1] as usize;
                 let last = last + text.text[last..].chars().next().map_or(0, char::len_utf8);
-                if value.form.shape == Shape::Core && !value.long && !is_apart {
+                if value.form.shape == Shape::Core
+                    && (!value.long || value.form.ordinary)
+                    && !is_apart
+                {
                     continue;
                 }
                 let found = value.at(text, start..last, is_apart);
