@@ -444,18 +444,16 @@
     .private-names { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; margin: 0 -4px; padding: 2px 6px 6px 4px; }
     .private-name-section + .private-name-section { margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--line-2); }
     .private-section-head { display: flex; align-items: center; gap: 8px; margin: 0 0 6px; font-size: var(--t3); font-weight: 600; color: var(--text); }
-    .private-section-head .meta-chip { font-weight: 400; font-variant-numeric: tabular-nums; }
     .private-section-note { margin: 0 0 8px; font-size: var(--t2); color: var(--muted); line-height: 1.4; }
     .private-name-list { list-style: none; margin: 0; padding: 0; }
-    .private-name-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 6px 16px; padding: 9px 0; }
-    .private-name-row.is-variant { padding: 4px 0 9px 14px; border-top: 0; box-shadow: inset 2px 0 0 var(--line-2); }
+    .private-name-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 6px 16px; padding: 8px 0; }
+    .private-name-row.is-variant { padding: 4px 0 8px 12px; border-top: 0; box-shadow: inset 2px 0 0 var(--line-2); }
     .private-name-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
     .private-name-row .private-row-head { justify-content: flex-start; gap: 4px 8px; }
     .private-name-row .meta-chip { font-variant-numeric: tabular-nums; }
     .private-name-also, .private-name-like { color: var(--muted); font-size: var(--t2); overflow-wrap: anywhere; }
     .private-name-state { font-size: var(--t2); font-weight: 500; color: var(--amber); }
-    .private-name-row.is-hidden-override .private-name-state { color: var(--muted); }
-    .private-section-warn { margin: 0 0 8px; font-size: var(--t2); font-weight: 500; color: var(--amber); line-height: 1.4; }
+    .private-name-row:not(.is-seen) .private-name-state { color: var(--muted); }
     .private-names-foot-meta { display: inline-flex; align-items: center; gap: 6px; margin-right: auto; min-width: 0; font-size: var(--t2); color: var(--muted); font-variant-numeric: tabular-nums; }
     .private-names-foot-meta.has-open { color: var(--amber); font-weight: 500; }
     .private-names-foot-meta .quiet-btn { padding: 0 8px; }
@@ -8123,57 +8121,6 @@
       return ordered;
     }
 
-    /* Group connected `like` clusters so similar names always stay adjacent.
-       A cluster with any `harmless` answer sits in `Not names` so no open word
-       ever appears under `Hidden from the agent`. */
-    function privateGroupNameRows(openNames, answerFn) {
-      var indicesByName = Object.create(null);
-      openNames.forEach(function (item, i) {
-        if (!indicesByName[item.name]) indicesByName[item.name] = [];
-        indicesByName[item.name].push(i);
-      });
-      var adj = openNames.map(function () { return []; });
-      openNames.forEach(function (item, i) {
-        var target = privateNameLike(item);
-        if (!target || target === item.name || !indicesByName[target]) return;
-        var parentIdx = indicesByName[target][0];
-        if (parentIdx === i) return;
-        adj[i].push(parentIdx);
-        adj[parentIdx].push(i);
-      });
-      var seen = [];
-      var hiddenItems = [];
-      var harmlessItems = [];
-      openNames.forEach(function (_, start) {
-        if (seen[start]) return;
-        var comp = [];
-        var queue = [start];
-        seen[start] = true;
-        while (queue.length) {
-          var cur = queue.shift();
-          comp.push(cur);
-          adj[cur].forEach(function (nxt) {
-            if (!seen[nxt]) {
-              seen[nxt] = true;
-              queue.push(nxt);
-            }
-          });
-        }
-        comp.sort(function (a, b) { return a - b; });
-        var hasHarmless = comp.some(function (idx) { return answerFn(openNames[idx]) === 'harmless'; });
-        comp.forEach(function (idx) {
-          if (hasHarmless) harmlessItems.push(openNames[idx]);
-          else hiddenItems.push(openNames[idx]);
-        });
-      });
-      return {
-        hiddenItems: hiddenItems,
-        harmlessItems: harmlessItems,
-        hidden: privateOrderNameSection(hiddenItems),
-        harmless: privateOrderNameSection(harmlessItems)
-      };
-    }
-
     function privateNameAnswer(p, item) {
       var hasOwn = Object.prototype.hasOwnProperty;
       if (p.nameAnswers && hasOwn.call(p.nameAnswers, item.name)) {
@@ -8389,82 +8336,27 @@
         openNames.forEach(function (item) {
           p.nameAnswers[item.name] = privateNameAnswer(p, item);
         });
-        var grouped = privateGroupNameRows(openNames, function (item) { return privateNameAnswer(p, item); });
-        var hiddenItems = grouped.hiddenItems;
-        var harmlessItems = grouped.harmlessItems;
-        var hiddenOrdered = grouped.hidden;
-        var harmlessOrdered = grouped.harmless;
+        /* A word stands where its own answer puts it. The rows stay in place while the user answers. */
+        var isSeen = function (item) { return privateNameAnswer(p, item) === 'harmless'; };
+        var hiddenOrdered = privateOrderNameSection(openNames.filter(function (item) { return !isSeen(item); }));
+        var harmlessOrdered = privateOrderNameSection(openNames.filter(isSeen));
         var scroller = el('div', 'private-names');
-        var hiddenChip = null;
-        var hiddenWarn = null;
-        var harmlessChip = null;
-        var harmlessNoteEl = null;
-        var harmlessSecEl = null;
-        var harmlessHeadEl = null;
         var footMeta = el('div', 'private-names-foot-meta');
         var footSummary = el('span', '');
         footSummary.setAttribute('role', 'status');
         var footShowBtn = plainButton('quiet-btn', 'Show', function () {
-          if (harmlessHeadEl && harmlessSecEl) {
-            harmlessSecEl.scrollIntoView({ block: 'start' });
-            harmlessHeadEl.focus();
-            return;
-          }
-          var openRow = scroller.querySelector('.private-name-row.is-open-override');
-          if (openRow) {
-            openRow.scrollIntoView({ block: 'center' });
-            var btn = openRow.querySelector('button[data-option="harmless"]');
-            if (btn) btn.focus();
-          }
+          var row = scroller.querySelector('.private-name-row.is-seen');
+          if (!row) return;
+          row.scrollIntoView({ block: 'center' });
+          row.querySelector('button[data-option="harmless"]').focus();
         });
-        footShowBtn.setAttribute('aria-label', 'Show words the agent sees');
+        footShowBtn.setAttribute('aria-label', 'Show the first word the agent sees');
         footMeta.append(footSummary, footShowBtn);
-        function updateSectionCounts() {
-          var totalHidden = 0;
-          var totalOpen = 0;
-          var openInHidden = 0;
-          var hiddenInHidden = 0;
-          var openInHarmless = 0;
-          var hiddenInHarmless = 0;
-          hiddenItems.forEach(function (item) {
-            if (privateNameAnswer(p, item) === 'harmless') openInHidden++;
-            else hiddenInHidden++;
-          });
-          harmlessItems.forEach(function (item) {
-            if (privateNameAnswer(p, item) === 'harmless') openInHarmless++;
-            else hiddenInHarmless++;
-          });
-          openNames.forEach(function (item) {
-            if (privateNameAnswer(p, item) === 'harmless') totalOpen++;
-            else totalHidden++;
-          });
-          if (hiddenChip) hiddenChip.textContent = plural(hiddenInHidden, 'word');
-          if (hiddenWarn) {
-            if (openInHidden > 0) {
-              hiddenWarn.textContent = openInHidden === 1
-                ? '1 word below is marked as not a name. The agent will see it.'
-                : openInHidden + ' words below are marked as not a name. The agent will see them.';
-              hiddenWarn.hidden = false;
-            } else {
-              hiddenWarn.textContent = '';
-              hiddenWarn.hidden = true;
-            }
-          }
-          if (harmlessChip) harmlessChip.textContent = plural(totalOpen, 'word');
-          if (harmlessNoteEl) {
-            var baseNote = openInHarmless === 0
-              ? 'All words below are now hidden from the agent.'
-              : openInHarmless === 1
-                ? 'The agent sees 1 word here. Choose Person or Company to hide it.'
-                : 'The agent sees ' + openInHarmless + ' words here. Choose Person or Company to hide one.';
-            var extraNote = hiddenInHarmless > 0
-              ? ' ' + (hiddenInHarmless === 1 ? '1 word below is hidden from the agent.' : hiddenInHarmless + ' words below are hidden from the agent.')
-              : '';
-            harmlessNoteEl.textContent = baseNote + extraNote;
-          }
-          footSummary.textContent = totalHidden + ' hidden · ' + totalOpen + ' seen by the agent';
-          footMeta.classList.toggle('has-open', totalOpen > 0);
-          footShowBtn.hidden = totalOpen === 0;
+        function updateSeenCount() {
+          var seen = openNames.filter(isSeen).length;
+          footSummary.textContent = (openNames.length - seen) + ' hidden · ' + seen + ' seen by the agent';
+          footMeta.classList.toggle('has-open', seen > 0);
+          footShowBtn.hidden = seen === 0;
         }
         function buildNameRow(entry, inHarmlessSection) {
           var item = entry.item;
@@ -8485,23 +8377,10 @@
             if (sentence) main.appendChild(el('div', 'private-examples private-example-sentence', sentence));
           }
           function updateRowState(val) {
-            var isOpen = val === 'harmless';
-            if (!inHarmlessSection && isOpen) {
-              row.classList.add('is-open-override');
-              row.classList.remove('is-hidden-override');
-              stateNote.textContent = 'Not hidden: the agent will see this word.';
-              stateNote.hidden = false;
-            } else if (inHarmlessSection && !isOpen) {
-              row.classList.remove('is-open-override');
-              row.classList.add('is-hidden-override');
-              stateNote.textContent = 'Hidden from the agent.';
-              stateNote.hidden = false;
-            } else {
-              row.classList.remove('is-open-override');
-              row.classList.remove('is-hidden-override');
-              stateNote.textContent = '';
-              stateNote.hidden = true;
-            }
+            var seen = val === 'harmless';
+            row.classList.toggle('is-seen', seen);
+            stateNote.hidden = seen === inHarmlessSection;
+            stateNote.textContent = stateNote.hidden ? '' : seen ? 'Not hidden: the agent will see this word.' : 'Hidden from the agent.';
           }
           row.appendChild(main);
           var seg = el('div', 'segmented private-options');
@@ -8526,7 +8405,7 @@
                 one.tabIndex = isOn ? 0 : -1;
               });
               updateRowState(option[0]);
-              updateSectionCounts();
+              updateSeenCount();
             });
             b.addEventListener('keydown', function (ev) {
               var nextIdx = -1;
@@ -8550,23 +8429,8 @@
           sec.setAttribute('aria-labelledby', id);
           var h = el('h4', 'private-section-head', title);
           h.id = id;
-          var chip = el('span', 'meta-chip', plural(rows.length, 'word'));
-          h.appendChild(chip);
           sec.appendChild(h);
-          if (isHarmless) {
-            harmlessSecEl = sec;
-            harmlessHeadEl = h;
-            h.tabIndex = -1;
-            harmlessChip = chip;
-            harmlessNoteEl = el('p', 'private-section-note');
-            sec.appendChild(harmlessNoteEl);
-          } else {
-            hiddenChip = chip;
-            hiddenWarn = el('p', 'private-section-warn');
-            hiddenWarn.setAttribute('role', 'status');
-            hiddenWarn.hidden = true;
-            sec.appendChild(hiddenWarn);
-          }
+          if (isHarmless) sec.appendChild(el('p', 'private-section-note', 'The agent sees these words. Choose Person or Company to hide one.'));
           var list = el('ul', 'private-list private-name-list');
           rows.forEach(function (entry) { list.appendChild(buildNameRow(entry, isHarmless)); });
           sec.appendChild(list);
@@ -8578,7 +8442,7 @@
         if (harmlessOrdered.length) {
           scroller.appendChild(buildNameSection('private-names-harmless-title', 'Not names', harmlessOrdered, 'private-name-section-harmless', true));
         }
-        updateSectionCounts();
+        updateSeenCount();
         root.appendChild(scroller);
         var footN = el('div', 'modal-foot');
         var cancelN = plainButton('btn-secondary', 'Cancel', function () { cancelPrivatePrep(); });
