@@ -437,6 +437,25 @@
     .private-examples { color: var(--muted); font-size: var(--t2); overflow-wrap: anywhere; }
     .private-example-sentence { color: var(--text-2); font-size: var(--t3); }
     .private-options { max-width: 100%; flex-wrap: wrap; height: auto; }
+    #modal-backdrop #modal-box:has(.private-names) { width: min(840px, 100%); max-height: min(88vh, 860px); overflow: hidden; }
+    #modal-backdrop #modal-box:has(.private-names) #private-wizard { display: flex; flex-direction: column; flex: 1; min-height: 0; gap: 12px; }
+    #private-wizard:has(.private-names) > .field-hint { margin: 0; flex: none; }
+    #private-wizard:has(.private-names) > .modal-foot { margin-top: 0; padding-top: 12px; border-top: 1px solid var(--line); flex: none; }
+    .private-names { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; margin: 0 -4px; padding: 2px 6px 6px 4px; }
+    .private-name-section + .private-name-section { margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--line-2); }
+    .private-section-head { display: flex; align-items: center; gap: 8px; margin: 0 0 6px; font-size: var(--t3); font-weight: 600; color: var(--text); }
+    .private-section-head .meta-chip { font-weight: 400; font-variant-numeric: tabular-nums; }
+    .private-section-note { margin: 0 0 8px; font-size: var(--t2); color: var(--muted); line-height: 1.4; }
+    .private-name-list { list-style: none; margin: 0; padding: 0; }
+    .private-name-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 6px 16px; padding: 9px 0; }
+    .private-name-row.is-variant { padding: 4px 0 9px 14px; border-top: 0; box-shadow: inset 2px 0 0 var(--line-2); }
+    .private-name-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+    .private-name-row .private-row-head { justify-content: flex-start; gap: 4px 8px; }
+    .private-name-row .meta-chip { font-variant-numeric: tabular-nums; }
+    .private-name-also, .private-name-like { color: var(--muted); font-size: var(--t2); overflow-wrap: anywhere; }
+    .private-name-row .private-example-sentence { font-size: var(--t2); color: var(--text-2); line-height: 1.4; }
+    .private-name-row .private-options { justify-self: end; flex-wrap: nowrap; height: var(--ctl); }
+    .private-name-row .private-options .seg-btn { padding: 0 10px; }
     .private-summary { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
     .private-work { display: flex; flex-direction: column; gap: 4px; min-width: 0; padding: 10px 12px; border-radius: var(--r2); background: var(--fill); }
     .private-work-path { color: var(--text-2); overflow-wrap: anywhere; }
@@ -8042,6 +8061,71 @@
       return ['person', 'company', 'code', 'keep'].indexOf(value) >= 0 ? value : 'code';
     }
 
+    function privateNameGuess(item) {
+      var value = item && item.guess;
+      return (value === 'person' || value === 'company' || value === 'harmless') ? value : 'person';
+    }
+
+    function privateNameAlso(item) {
+      if (!item || !Array.isArray(item.also)) return [];
+      var seen = Object.create(null);
+      if (item.name) seen[String(item.name)] = true;
+      var out = [];
+      item.also.forEach(function (one) {
+        var text = String(one || '').trim();
+        if (!text || seen[text]) return;
+        seen[text] = true;
+        out.push(text);
+      });
+      return out;
+    }
+
+    function privateNameLike(item) {
+      if (!item || typeof item.like !== 'string') return null;
+      var target = item.like.trim();
+      return target || null;
+    }
+
+    function privateOrderNameSection(sectionItems) {
+      var byName = Object.create(null);
+      sectionItems.forEach(function (item) { byName[item.name] = true; });
+      var children = Object.create(null);
+      var roots = [];
+      sectionItems.forEach(function (item, i) {
+        var target = privateNameLike(item);
+        if (target && target !== item.name && byName[target]) {
+          if (!children[target]) children[target] = [];
+          children[target].push(i);
+        } else {
+          roots.push(i);
+        }
+      });
+      var ordered = [];
+      var placed = [];
+      function place(index, parentName) {
+        if (placed[index]) return;
+        placed[index] = true;
+        var item = sectionItems[index];
+        ordered.push({ item: item, like: privateNameLike(item), isVariant: !!parentName });
+        var kids = children[item.name];
+        if (kids) {
+          kids.forEach(function (kidIndex) { place(kidIndex, item.name); });
+        }
+      }
+      roots.forEach(function (i) { place(i, null); });
+      sectionItems.forEach(function (_, i) { place(i, null); });
+      return ordered;
+    }
+
+    function privateNameAnswer(p, item) {
+      var hasOwn = Object.prototype.hasOwnProperty;
+      if (p.nameAnswers && hasOwn.call(p.nameAnswers, item.name)) {
+        var saved = p.nameAnswers[item.name];
+        if (saved === 'person' || saved === 'company' || saved === 'harmless') return saved;
+      }
+      return privateNameGuess(item);
+    }
+
     function privateStepOf(data) {
       var unconfirmed = (data && Array.isArray(data.unconfirmed_tables)) ? data.unconfirmed_tables : [];
       if (unconfirmed.length) return 'headers';
@@ -8064,7 +8148,13 @@
           p.columnAnswers[column.name] = privateDefaultHolds(column);
         });
       }
-      if (p.step === 'names') p.nameAnswers = {};
+      if (p.step === 'names') {
+        if (!p.nameAnswers) p.nameAnswers = {};
+        var openNames = (p.data && p.data.names && Array.isArray(p.data.names.open)) ? p.data.names.open : [];
+        openNames.forEach(function (item) {
+          p.nameAnswers[item.name] = privateNameAnswer(p, item);
+        });
+      }
       renderPrivateWizard();
     }
 
@@ -8236,51 +8326,102 @@
         root.appendChild(footC);
       } else if (p.step === 'names') {
         if (titleEl) titleEl.textContent = 'Are these names?';
-        root.appendChild(el('p', 'field-hint', 'Mark each word that Dingo found in the masked copy. A name is hidden from the agent. This list stays on this screen and is not saved.'));
+        root.appendChild(el('p', 'field-hint', 'These stay hidden from the agent. Mark what is not a name so that the agent can read it.'));
         var openNames = (p.data.names && Array.isArray(p.data.names.open)) ? p.data.names.open : [];
-        var nameList = el('div', 'private-list');
         var NAME_OPTIONS = [['person', 'Person'], ['company', 'Company'], ['harmless', 'Not a name']];
-        var updateNameSave = function () {};
+        var hiddenItems = [];
+        var harmlessItems = [];
         openNames.forEach(function (item) {
-          var row = el('div', 'private-row');
+          p.nameAnswers[item.name] = privateNameAnswer(p, item);
+          if (privateNameGuess(item) === 'harmless') harmlessItems.push(item);
+          else hiddenItems.push(item);
+        });
+        var hiddenOrdered = privateOrderNameSection(hiddenItems);
+        var harmlessOrdered = privateOrderNameSection(harmlessItems);
+        var scroller = el('div', 'private-names');
+        function buildNameRow(entry) {
+          var item = entry.item;
+          var row = el('li', 'private-row private-name-row' + (entry.isVariant ? ' is-variant' : ''));
+          var main = el('div', 'private-name-main');
           var head = el('div', 'private-row-head');
           head.append(el('strong', 'private-row-title', item.name), el('span', 'meta-chip', plural(Number(item.places) || 0, 'place')));
-          row.appendChild(head);
-          var example = item.example || {};
-          var sentence = [example.before || '', example.name || item.name, example.after || ''].join(' ').replace(/\s+/g, ' ').trim();
-          row.appendChild(el('div', 'private-examples private-example-sentence', sentence));
+          var also = privateNameAlso(item);
+          if (also.length) head.appendChild(el('span', 'private-name-also', 'Also: ' + also.join(', ')));
+          main.appendChild(head);
+          if (entry.like) main.appendChild(el('div', 'private-name-like', 'Perhaps the same as ' + entry.like));
+          var example = item.example;
+          if (example && (example.before || example.name || example.after)) {
+            var sentence = [example.before || '', example.name || item.name, example.after || ''].join(' ').replace(/\s+/g, ' ').trim();
+            if (sentence) main.appendChild(el('div', 'private-examples private-example-sentence', sentence));
+          }
+          row.appendChild(main);
           var seg = el('div', 'segmented private-options');
           seg.setAttribute('role', 'group');
           seg.setAttribute('aria-label', 'What ' + item.name + ' is');
-          NAME_OPTIONS.forEach(function (option) {
+          var chosen = privateNameAnswer(p, item);
+          var buttons = [];
+          NAME_OPTIONS.forEach(function (option, idx) {
             var b = el('button', 'seg-btn', option[1]);
             b.type = 'button';
             b.dataset.option = option[0];
-            b.setAttribute('aria-pressed', String(p.nameAnswers[item.name] === option[0]));
+            var active = chosen === option[0];
+            b.setAttribute('aria-pressed', String(active));
+            b.tabIndex = active ? 0 : -1;
             b.disabled = !!p.busy;
             b.addEventListener('click', function () {
               p.nameAnswers[item.name] = option[0];
-              seg.querySelectorAll('button').forEach(function (one) {
-                one.setAttribute('aria-pressed', String(one.dataset.option === option[0]));
+              buttons.forEach(function (one) {
+                var isOn = one.dataset.option === option[0];
+                one.setAttribute('aria-pressed', String(isOn));
+                one.tabIndex = isOn ? 0 : -1;
               });
-              updateNameSave();
             });
+            b.addEventListener('keydown', function (ev) {
+              var nextIdx = -1;
+              if (ev.key === 'ArrowRight') nextIdx = (idx + 1) % buttons.length;
+              else if (ev.key === 'ArrowLeft') nextIdx = (idx - 1 + buttons.length) % buttons.length;
+              else if (ev.key === 'Home') nextIdx = 0;
+              else if (ev.key === 'End') nextIdx = buttons.length - 1;
+              if (nextIdx < 0) return;
+              ev.preventDefault();
+              buttons.forEach(function (one, i) { one.tabIndex = i === nextIdx ? 0 : -1; });
+              buttons[nextIdx].focus();
+            });
+            buttons.push(b);
             seg.appendChild(b);
           });
           row.appendChild(seg);
-          nameList.appendChild(row);
-        });
-        root.appendChild(nameList);
+          return row;
+        }
+        function buildNameSection(id, title, note, rows, cls) {
+          var sec = el('section', 'private-name-section' + (cls ? ' ' + cls : ''));
+          sec.setAttribute('aria-labelledby', id);
+          var h = el('h4', 'private-section-head', title);
+          h.id = id;
+          h.appendChild(el('span', 'meta-chip', plural(rows.length, 'word')));
+          sec.appendChild(h);
+          if (note) sec.appendChild(el('p', 'private-section-note', note));
+          var list = el('ul', 'private-list private-name-list');
+          rows.forEach(function (entry) { list.appendChild(buildNameRow(entry)); });
+          sec.appendChild(list);
+          return sec;
+        }
+        if (hiddenOrdered.length) {
+          scroller.appendChild(buildNameSection('private-names-hidden-title', 'Hidden from the agent', null, hiddenOrdered, ''));
+        }
+        if (harmlessOrdered.length) {
+          var harmlessNote = harmlessOrdered.length === 1
+            ? 'The agent sees this word. Choose Person or Company to hide it.'
+            : 'The agent sees these words. Choose Person or Company to hide one.';
+          scroller.appendChild(buildNameSection('private-names-harmless-title', 'Not names', harmlessNote, harmlessOrdered, 'private-name-section-harmless'));
+        }
+        root.appendChild(scroller);
         var footN = el('div', 'modal-foot');
         var cancelN = plainButton('btn-secondary', 'Cancel', function () { cancelPrivatePrep(); });
         var saveN = plainButton('btn-primary', p.busy ? 'Saving…' : 'Save answers', function () {
-          var answers = openNames.map(function (item) { return { name: item.name, answer: p.nameAnswers[item.name] }; });
+          var answers = openNames.map(function (item) { return { name: item.name, answer: privateNameAnswer(p, item) }; });
           privateAnswer('/api/private/names', { answers: answers });
         });
-        updateNameSave = function () {
-          saveN.disabled = !!p.busy || openNames.some(function (item) { return !p.nameAnswers[item.name]; });
-        };
-        updateNameSave();
         if (p.busy) { cancelN.disabled = saveN.disabled = true; }
         footN.append(cancelN, saveN);
         root.appendChild(footN);
