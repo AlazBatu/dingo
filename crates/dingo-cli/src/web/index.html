@@ -8415,7 +8415,7 @@
               else if (ev.key === 'End') nextIdx = buttons.length - 1;
               if (nextIdx < 0) return;
               ev.preventDefault();
-              buttons.forEach(function (one, i) { one.tabIndex = i === nextIdx ? 0 : -1; });
+              buttons[nextIdx].click();
               buttons[nextIdx].focus();
             });
             buttons.push(b);

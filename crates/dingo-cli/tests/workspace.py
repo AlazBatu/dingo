@@ -9420,8 +9420,13 @@ def test_private_names_guesses_and_sections():
         hakan_person.focus()
         page.keyboard.press("ArrowRight")
         expect(hakan_row.get_by_role("button", name="Company")).to_be_focused()
-        page.keyboard.press("Enter")
         expect(hakan_row.get_by_role("button", name="Company")).to_have_attribute("aria-pressed", "true")
+        expect(hakan_person).to_have_attribute("aria-pressed", "false")
+        page.keyboard.press("End")
+        expect(foot_meta).to_contain_text("5 hidden · 3 seen by the agent")
+        page.keyboard.press("ArrowLeft")
+        expect(hakan_row.get_by_role("button", name="Company")).to_have_attribute("aria-pressed", "true")
+        expect(foot_meta).to_contain_text("6 hidden · 2 seen by the agent")
 
         # Marking a hidden row as not a name says so on the row, and Show leads to it.
         unknown_row.get_by_role("button", name="Not a name").click()
