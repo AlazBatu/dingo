@@ -226,3 +226,88 @@ fn long_line_of_digits_finishes_fast() {
     desk.mask();
     assert!(start.elapsed().as_secs() < 10, "took {:?}", start.elapsed());
 }
+
+#[test]
+fn repeated_clues_without_values_do_not_go_quadratic() {
+    let desk = Desk::new(RULES);
+    let text = format!(
+        "{}\n{}\n{}\n{}\n",
+        "mail yok ".repeat(6000),
+        "ip yok ".repeat(6000),
+        "mac yok ".repeat(6000),
+        "şifre \"unclosed ".repeat(3000),
+    );
+    desk.write("real/a.txt", text);
+    let start = std::time::Instant::now();
+    desk.mask();
+    assert!(start.elapsed().as_secs() < 10, "took {:?}", start.elapsed());
+}
+
+#[test]
+fn tricky_spellings_and_trailing_years_are_masked_consistently() {
+    let desk = Desk::new(RULES);
+    let text = "\
+TC 10000000147 2025 yılında güncellendi.
+yüz sıfır sıfır sıfır sıfır sıfır bir dört altı
+yuz sifir sifir sifir sifir sifir bir dort alti
+IBAN 33 0006 1005 1978 6457 8413 26
+IBAN TR33 0006 1005 1978 6457 8413 26
+mail selcen ( at ) ornek ( nokta ) example
+mail selcen (at) ornek nokta example
+mail selcen＠ornek．example
+ip 2001:0db8:0000:0000:0000:0000:0000:0001
+ip 2001:DB8::1
+";
+    desk.write("real/a.txt", text);
+    desk.mask();
+    let masked = desk.text("masked/a.txt");
+    assert!(!masked.contains("10000000147"), "{masked}");
+    assert!(masked.contains("2025 yılında"), "{masked}");
+    let tckn = find_pseudonyms(&masked, "TCKN");
+    assert_eq!(tckn.len(), 3, "{masked}");
+    assert_eq!(base_id(tckn[1]), base_id(tckn[2]), "{masked}");
+    let ibans = find_pseudonyms(&masked, "IBAN");
+    assert_eq!(ibans.len(), 2, "{masked}");
+    assert_eq!(base_id(ibans[0]), base_id(ibans[1]), "{masked}");
+    let emails = find_pseudonyms(&masked, "Eposta");
+    assert_eq!(emails.len(), 3, "{masked}");
+    assert_eq!(base_id(emails[0]), base_id(emails[1]), "{masked}");
+    assert_eq!(base_id(emails[0]), base_id(emails[2]), "{masked}");
+    let ips = find_pseudonyms(&masked, "IP");
+    assert_eq!(ips.len(), 2, "{masked}");
+    assert_eq!(base_id(ips[0]), base_id(ips[1]), "{masked}");
+    assert_round_trip(&desk);
+}
+
+#[test]
+fn birth_date_with_two_digit_year_requires_clue_and_keeps_century_apart() {
+    let desk = Desk::new(RULES);
+    let text = "\
+14.03.85 doğumlu kişi
+doğum tarihi: 14/03/85
+d.t. 14-3-85
+doğum tarihi: 14.03.1985
+toplantı 14.03.26
+";
+    desk.write("real/a.txt", text);
+    desk.mask();
+    let masked = desk.text("masked/a.txt");
+    let found = find_pseudonyms(&masked, "DoğumTarihi");
+    assert_eq!(found.len(), 4, "{masked}");
+    assert_eq!(base_id(found[0]), base_id(found[1]), "{masked}");
+    assert_eq!(base_id(found[0]), base_id(found[2]), "{masked}");
+    assert_ne!(base_id(found[0]), base_id(found[3]), "{masked}");
+    assert!(masked.contains(" doğumlu kişi"), "{masked}");
+    assert!(masked.contains("doğum tarihi: "), "{masked}");
+    assert!(masked.contains("d.t. "), "{masked}");
+    assert!(masked.contains("toplantı 14.03.26"), "{masked}");
+    assert_round_trip(&desk);
+
+    let clean = Desk::new(RULES);
+    clean.write("real/a.txt", "toplantı 14.03.26\nvade 14.03.85\n");
+    clean.mask();
+    assert_eq!(
+        clean.text("masked/a.txt"),
+        "toplantı 14.03.26\nvade 14.03.85\n"
+    );
+}

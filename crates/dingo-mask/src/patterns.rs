@@ -20,19 +20,26 @@ use crate::pseudonym::{
     ORDER_NO, PASSPORT, PASSWORD, PHONE, PIN, PLATE, POLICY_NO, REGISTRY_NO, TAX_ID, TCKN, VIN,
 };
 
-static EMAILS: LazyLock<Regex> = LazyLock::new(|| regex(r"[\w.+%'-]*[\w+%-]@[\w-]+(?:\.[\w-]+)+"));
+static EMAILS: LazyLock<Regex> =
+    LazyLock::new(|| regex(r"[\w.+%'-]*[\w+%-][@\u{ff20}][\w-]+(?:[.\u{ff0e}][\w-]+)+"));
 
 static OBFUSCATED_EMAIL_PARENS: LazyLock<Regex> = LazyLock::new(|| {
     regex(
-        r"(?i)[\w.+%'-]*[\w+%-]\s*[\(\[\{]\s*(?:at|et|@)\s*[\)\]\}]\s*[\w-]+(?:\s*(?:[\(\[\{]\s*(?:nokta|dot|\.)\s*[\)\]\}]|\.)\s*[\w-]+)+",
+        r"(?i)[\w.+%'-]*[\w+%-]\s*(?:[\(\[\{]\s*(?:at|et|@)\s*[\)\]\}]|@)\s*[\w-]+(?:\s*(?:[\(\[\{]\s*(?:nokta|dot|\.)\s*[\)\]\}]|\s+(?:nokta|dot)\s+|\.)\s*[\w-]+)+",
     )
 });
 
 static OBFUSCATED_EMAIL_WORDS: LazyLock<Regex> = LazyLock::new(|| {
     regex(
-        r"(?i)[\w.+%'-]*[\w+%-]\s+(?:at|et)\s+[\w-]+(?:\s+(?:nokta|dot)\s+[\w-]+)*\s+(?:nokta|dot)\s+[a-z]{2,10}\b",
+        r"(?i)[\w.+%'-]*[\w+%-]\s+(?:at|et)\s+[\w-]+(?:\s*(?:[\(\[\{]\s*(?:nokta|dot|\.)\s*[\)\]\}]|\s+(?:nokta|dot)\s+|\.)\s*[\w-]+)*\s*(?:[\(\[\{]\s*(?:nokta|dot)\s*[\)\]\}]|\s+(?:nokta|dot)\s+)\s*[a-z]{2,10}\b",
     )
 });
+
+static EMAIL_AT_BRACKETED_RE: LazyLock<Regex> =
+    LazyLock::new(|| regex(r"\s*[\(\[\{]\s*(?:at|et|@)\s*[\)\]\}]\s*"));
+
+static EMAIL_DOT_BRACKETED_RE: LazyLock<Regex> =
+    LazyLock::new(|| regex(r"\s*[\(\[\{]\s*(?:nokta|dot|\.)\s*[\)\]\}]\s*"));
 
 static IPV4_RE: LazyLock<Regex> = LazyLock::new(|| {
     regex(r"\b(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}\b")
@@ -52,8 +59,9 @@ static MAC_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 static IMEI_DASHED_RE: LazyLock<Regex> = LazyLock::new(|| regex(r"\b\d{2}-\d{6}-\d{6}-\d\b"));
 
-static PLATE_SPACED_RE: LazyLock<Regex> =
-    LazyLock::new(|| regex(r"\b(?:0[1-9]|[1-7]\d|8[01])[ -]([A-PR-VYZ]{1,3})[ -](\d{2,5})\b"));
+static PLATE_SPACED_RE: LazyLock<Regex> = LazyLock::new(|| {
+    regex(r"\b(?:0[1-9]|[1-7]\d|8[01])[ \u{a0}-]{1,2}([A-PR-VYZ]{1,3})[ \u{a0}-]{1,2}(\d{2,5})\b")
+});
 
 static PLATE_JOINED_RE: LazyLock<Regex> =
     LazyLock::new(|| regex(r"\b(?:0[1-9]|[1-7]\d|8[01])([A-PR-VYZ]{2,3})(\d{2,4})\b"));
@@ -96,7 +104,7 @@ pub fn patterns(text: &str) -> Vec<Span> {
         let tokens = fold::words(text);
         clue_spans(text, &tokens, &mut add);
         post_clue_date_spans(text, &tokens, &mut add);
-        word_number_spans(&tokens, &mut add);
+        word_number_spans(text, &tokens, &mut add);
     }
 
     email_spans(text, &mut add);
@@ -121,35 +129,20 @@ pub fn value_key(value: &str, label: &str) -> Option<String> {
             }
             let number = digits.trim_start_matches('0');
             let key = match number.strip_prefix("90") {
-                Some(turkish) if turkish.len() == 10 => turkish,
+                Some(rest) if rest.trim_start_matches('0').len() == 10 => {
+                    rest.trim_start_matches('0')
+                }
                 _ => number,
             };
             Some(key.to_owned())
         }
-        IBAN => {
-            let mut signs = String::new();
-            for c in value.chars() {
-                if let Some(d) = ascii_digit(c) {
-                    signs.push(char::from(b'0' + d));
-                } else if c.is_ascii_alphabetic() {
-                    signs.push(c.to_ascii_lowercase());
-                } else if c.is_alphanumeric() {
-                    signs.extend(fold::plain(c));
-                }
-            }
-            if signs.len() == 22 && signs.bytes().all(|b| b.is_ascii_digit()) {
-                if let Some(cc) = tr_iban_check_digits(&signs) {
-                    return Some(format!(
-                        "tr{}{}{signs}",
-                        char::from(cc[0]),
-                        char::from(cc[1])
-                    ));
-                }
-            }
-            Some(signs.trim_start_matches('0').to_owned())
-        }
+        IBAN => Some(canonical_iban(value)),
         EMAIL => Some(canonical_email(value)),
-        CARD | TAX_ID | IMEI => {
+        TAX_ID => {
+            let digits = extract_canonical_digits(value, true);
+            (!digits.is_empty()).then_some(digits)
+        }
+        CARD | IMEI => {
             let digits = extract_canonical_digits(value, false);
             (!digits.is_empty()).then_some(digits)
         }
@@ -177,7 +170,7 @@ pub fn value_key(value: &str, label: &str) -> Option<String> {
             }
             (!key.is_empty()).then_some(key)
         }
-        IP => Some(value.trim().to_ascii_lowercase()),
+        IP => Some(canonical_ip(value)),
         PASSWORD => Some(value.trim().to_owned()),
         PIN | CVV => {
             let digits = extract_canonical_digits(value, false);
@@ -187,13 +180,86 @@ pub fn value_key(value: &str, label: &str) -> Option<String> {
     }
 }
 
+fn canonical_iban(value: &str) -> String {
+    let trimmed = value.trim();
+    let has_real_digit = trimmed.chars().any(|c| ascii_digit(c).is_some());
+    if !has_real_digit {
+        // Spoken/word-number IBAN (optionally prefixed with a 2-letter country code).
+        let tokens = fold::words(trimmed);
+        if !tokens.is_empty() {
+            let (prefix, start_idx) = if tokens[0].folded.len() == 2
+                && tokens[0].folded.bytes().all(|b| b.is_ascii_alphabetic())
+            {
+                (tokens[0].folded.as_str(), 1)
+            } else {
+                ("", 0)
+            };
+            if let Some((_, digits, count)) = parse_tr_word_run(trimmed, &tokens, start_idx) {
+                if start_idx + count == tokens.len() {
+                    if prefix.is_empty() && digits.len() == 22 {
+                        if let Some(cc) = tr_iban_check_digits(&digits) {
+                            return format!("tr{}{}{digits}", char::from(cc[0]), char::from(cc[1]));
+                        }
+                    }
+                    if prefix.is_empty() && digits.len() == 24 {
+                        let cand = format!("TR{digits}");
+                        if has_iban_checksum(cand.as_bytes()) {
+                            return format!("tr{digits}");
+                        }
+                    }
+                    return format!("{prefix}{digits}");
+                }
+            }
+        }
+    }
+    let mut signs = String::new();
+    for c in trimmed.chars() {
+        if let Some(d) = ascii_digit(c) {
+            signs.push(char::from(b'0' + d));
+        } else if has_real_digit
+            && matches!(c, 'O' | 'o')
+            && signs.len() >= 2
+            && signs.starts_with("tr")
+        {
+            signs.push('0');
+        } else if c.is_ascii_alphabetic() {
+            signs.push(c.to_ascii_lowercase());
+        } else if c.is_alphanumeric() {
+            signs.extend(fold::plain(c));
+        }
+    }
+    if signs.len() == 22 && signs.bytes().all(|b| b.is_ascii_digit()) {
+        if let Some(cc) = tr_iban_check_digits(&signs) {
+            return format!("tr{}{}{signs}", char::from(cc[0]), char::from(cc[1]));
+        }
+    }
+    if signs.len() == 24 && signs.bytes().all(|b| b.is_ascii_digit()) {
+        let cand = format!("TR{signs}");
+        if has_iban_checksum(cand.as_bytes()) {
+            return format!("tr{signs}");
+        }
+    }
+    signs.trim_start_matches('0').to_owned()
+}
+
+fn canonical_ip(value: &str) -> String {
+    let trimmed = value.trim();
+    if let Ok(v4) = trimmed.parse::<std::net::Ipv4Addr>() {
+        return v4.to_string();
+    }
+    if let Ok(v6) = trimmed.parse::<std::net::Ipv6Addr>() {
+        return v6.to_string();
+    }
+    trimmed.to_ascii_lowercase()
+}
+
 fn email_spans(text: &str, add: &mut impl FnMut(Range<usize>, &str)) {
-    if text.contains('@') {
+    if text.contains('@') || text.contains('\u{ff20}') {
         for found in EMAILS.find_iter(text) {
             add(found.range(), EMAIL);
         }
     }
-    if text.contains(['(', '[', '{']) {
+    if text.contains(['(', '[', '{', '@']) {
         for found in OBFUSCATED_EMAIL_PARENS.find_iter(text) {
             add(found.range(), EMAIL);
         }
@@ -210,18 +276,19 @@ fn email_spans(text: &str, add: &mut impl FnMut(Range<usize>, &str)) {
 }
 
 fn canonical_email(value: &str) -> String {
-    let mut s = fold::loose(value.trim());
-    for at_form in [
-        "(at)", "[at]", "{at}", "(@)", "[@]", "{@}", "(et)", "[et]", "{et}",
-    ] {
-        s = s.replace(at_form, "@");
-    }
-    for dot_form in [
-        "(nokta)", "[nokta]", "{nokta}", "(dot)", "[dot]", "{dot}", "(.)", "[.]", "{.}",
-    ] {
-        s = s.replace(dot_form, ".");
-    }
-    // Replace word forms only when `@` is not yet present or after `@`.
+    let normalized: String = value
+        .trim()
+        .chars()
+        .map(|c| match c {
+            '\u{ff20}' => '@',
+            '\u{ff0e}' => '.',
+            other => other,
+        })
+        .collect();
+    let mut s = fold::loose(&normalized);
+    s = EMAIL_AT_BRACKETED_RE.replace_all(&s, "@").into_owned();
+    s = EMAIL_DOT_BRACKETED_RE.replace_all(&s, ".").into_owned();
+    // Replace word forms only when `@` is not yet present.
     if !s.contains('@') {
         for sep in [" at ", " et "] {
             if let Some(pos) = s.find(sep) {
@@ -282,11 +349,9 @@ fn numeric_and_iban_spans(text: &str, add: &mut impl FnMut(Range<usize>, &str)) 
             add(at..end, CARD);
         }
 
-        // Standalone Turkish BBAN without `TRcc` prefix: `0xxx xxxx xxxx xxxx xxxx xx`.
-        if digit == 0 {
-            if let Some(end) = bare_tr_bban_end(text, at) {
-                add(at..end, IBAN);
-            }
+        // Standalone Turkish BBAN (22 digits) or TR IBAN without `TR` (24 digits passing mod-97).
+        if let Some(end) = bare_tr_iban_end(text, at, digit) {
+            add(at..end, IBAN);
         }
 
         // Phone number (Turkish or international).
@@ -339,7 +404,7 @@ fn network_and_code_spans(text: &str, add: &mut impl FnMut(Range<usize>, &str)) 
             if !(matched.contains("::") || colons >= 7) {
                 continue;
             }
-            if matched.len() < 4 || matched == "::" {
+            if matched.len() < 3 || matched == "::" {
                 continue;
             }
             let before = text[..found.start()].chars().next_back();
@@ -444,7 +509,20 @@ fn digit_or_o(c: char) -> Option<(u8, bool)> {
 fn is_digit_sep(c: char) -> bool {
     matches!(
         c,
-        ' ' | '\u{a0}' | '\u{202f}' | '\t' | '\r' | '\n' | '-' | '–' | '—' | '.' | '_'
+        ' ' | '\u{a0}'
+            | '\u{202f}'
+            | '\t'
+            | '\r'
+            | '\n'
+            | '-'
+            | '–'
+            | '—'
+            | '.'
+            | '_'
+            | '\u{200b}'
+            | '\u{200c}'
+            | '\u{200d}'
+            | '\u{ad}'
     )
 }
 
@@ -582,18 +660,19 @@ fn is_card_digits(digits: &[u8]) -> bool {
     known_prefix && is_luhn(digits)
 }
 
-/// Matches a 22-digit Turkish BBAN without `TRcc`, strictly grouped as `4-4-4-4-4-2` starting
-/// with `0`.
-fn bare_tr_bban_end(text: &str, at: usize) -> Option<usize> {
-    let mut digits = [0u8; 22];
-    let mut apart = [false; 22];
+/// Matches a Turkish IBAN without `TR`:
+/// - 22-digit BBAN strictly grouped as `4-4-4-4-4-2` starting with `0`.
+/// - 24-digit check+BBAN (grouped or joined) with bank reserve digits `00` passing TR mod-97.
+fn bare_tr_iban_end(text: &str, at: usize, first_digit: u8) -> Option<usize> {
+    let mut digits = [0u8; 24];
+    let mut apart = [false; 24];
     let mut count = 0usize;
     let mut gap = 0usize;
     let mut end = at;
 
     for (offset, c) in text[at..].char_indices() {
         if let Some(d) = ascii_digit(c) {
-            if count == 22 {
+            if count == 24 {
                 return None;
             }
             digits[count] = d;
@@ -601,20 +680,13 @@ fn bare_tr_bban_end(text: &str, at: usize) -> Option<usize> {
             count += 1;
             end = at + offset + c.len_utf8();
             gap = 0;
-        } else if matches!(c, ' ' | '\u{a0}' | '\u{202f}' | '-') && gap < 2 && count < 22 {
+        } else if matches!(c, ' ' | '\u{a0}' | '\u{202f}' | '-') && gap < 2 && count < 24 {
             gap += 1;
         } else {
             break;
         }
     }
 
-    if count != 22 || digits[0] != 0 {
-        return None;
-    }
-    let gaps: Vec<usize> = (1..22).filter(|&i| apart[i]).collect();
-    if gaps != [4, 8, 12, 16, 20] {
-        return None;
-    }
     if text[end..]
         .chars()
         .next()
@@ -622,7 +694,25 @@ fn bare_tr_bban_end(text: &str, at: usize) -> Option<usize> {
     {
         return None;
     }
-    Some(end)
+
+    if count == 22 && first_digit == 0 {
+        let gaps: Vec<usize> = (1..22).filter(|&i| apart[i]).collect();
+        return (gaps == [4, 8, 12, 16, 20]).then_some(end);
+    }
+
+    if count == 24 && digits[2] == 0 && digits[3] == 0 {
+        let mut cand = [0u8; 26];
+        cand[0] = b'T';
+        cand[1] = b'R';
+        for i in 0..24 {
+            cand[2 + i] = b'0' + digits[i];
+        }
+        if has_iban_checksum(&cand) {
+            return Some(end);
+        }
+    }
+
+    None
 }
 
 #[derive(Clone, Copy)]
@@ -920,46 +1010,49 @@ fn tr_num_word(folded: &str) -> Option<TrNum> {
 
 /// Parses a run of Turkish number words starting at `tokens[start]`, returning `(end_byte, digits,
 /// token_count)`. Handles both digit-by-digit (`bir sıfır sıfır`) and grouped (`beş yüz otuz iki`,
-/// `on dört`, `yirmi yedi`).
-fn parse_tr_word_run(tokens: &[Word], start: usize) -> Option<(usize, String, usize)> {
+/// `on dört`, `yirmi yedi`). Stops across line or punctuation boundaries when `text` is provided.
+fn parse_tr_word_run(text: &str, tokens: &[Word], start: usize) -> Option<(usize, String, usize)> {
     const MAX_TOKENS: usize = 32;
     let mut i = start;
     let mut digits = String::new();
     let limit = (start + MAX_TOKENS).min(tokens.len());
+    let breaks_between = |a: usize, b: usize| -> bool {
+        if a >= b {
+            return false;
+        }
+        let between = &text[tokens[a].range.end..tokens[b].range.start];
+        between.contains(['\n', '\r', '.', ',', ';', '!', '?', ':', '|', '(', ')'])
+    };
+    let word_at = |idx: usize, prev: usize| -> Option<TrNum> {
+        if idx >= limit || breaks_between(prev, idx) {
+            return None;
+        }
+        tr_num_word(&tokens[idx].folded)
+    };
 
     while i < limit {
+        if i > start && breaks_between(i - 1, i) {
+            break;
+        }
         let Some(cur) = tr_num_word(&tokens[i].folded) else {
             break;
         };
-        let next = if i + 1 < limit {
-            tr_num_word(&tokens[i + 1].folded)
-        } else {
-            None
-        };
+        let next = word_at(i + 1, i);
 
         match cur {
             TrNum::Digit(d) if d >= 1 && next == Some(TrNum::Hundred) => {
                 let mut val = u32::from(d) * 100;
                 i += 2;
-                if let Some(TrNum::Ten(t)) = (i < limit)
-                    .then(|| tr_num_word(&tokens[i].folded))
-                    .flatten()
-                {
+                if let Some(TrNum::Ten(t)) = word_at(i, i - 1) {
                     val += u32::from(t);
                     i += 1;
-                    if let Some(TrNum::Digit(u)) = (i < limit)
-                        .then(|| tr_num_word(&tokens[i].folded))
-                        .flatten()
-                    {
+                    if let Some(TrNum::Digit(u)) = word_at(i, i - 1) {
                         if u >= 1 {
                             val += u32::from(u);
                             i += 1;
                         }
                     }
-                } else if let Some(TrNum::Digit(u)) = (i < limit)
-                    .then(|| tr_num_word(&tokens[i].folded))
-                    .flatten()
-                {
+                } else if let Some(TrNum::Digit(u)) = word_at(i, i - 1) {
                     if u >= 1 {
                         val += u32::from(u);
                         i += 1;
@@ -970,25 +1063,16 @@ fn parse_tr_word_run(tokens: &[Word], start: usize) -> Option<(usize, String, us
             TrNum::Hundred => {
                 let mut val = 100u32;
                 i += 1;
-                if let Some(TrNum::Ten(t)) = (i < limit)
-                    .then(|| tr_num_word(&tokens[i].folded))
-                    .flatten()
-                {
+                if let Some(TrNum::Ten(t)) = word_at(i, i - 1) {
                     val += u32::from(t);
                     i += 1;
-                    if let Some(TrNum::Digit(u)) = (i < limit)
-                        .then(|| tr_num_word(&tokens[i].folded))
-                        .flatten()
-                    {
+                    if let Some(TrNum::Digit(u)) = word_at(i, i - 1) {
                         if u >= 1 {
                             val += u32::from(u);
                             i += 1;
                         }
                     }
-                } else if let Some(TrNum::Digit(u)) = (i < limit)
-                    .then(|| tr_num_word(&tokens[i].folded))
-                    .flatten()
-                {
+                } else if let Some(TrNum::Digit(u)) = word_at(i, i - 1) {
                     if u >= 1 {
                         val += u32::from(u);
                         i += 1;
@@ -999,43 +1083,25 @@ fn parse_tr_word_run(tokens: &[Word], start: usize) -> Option<(usize, String, us
             TrNum::Thousand => {
                 let mut val = 1000u32;
                 i += 1;
-                if let Some(TrNum::Digit(d)) = (i < limit)
-                    .then(|| tr_num_word(&tokens[i].folded))
-                    .flatten()
-                {
-                    if d >= 1
-                        && (i + 1 < limit
-                            && tr_num_word(&tokens[i + 1].folded) == Some(TrNum::Hundred))
-                    {
+                if let Some(TrNum::Digit(d)) = word_at(i, i - 1) {
+                    if d >= 1 && word_at(i + 1, i) == Some(TrNum::Hundred) {
                         val += u32::from(d) * 100;
                         i += 2;
                     }
-                } else if let Some(TrNum::Hundred) = (i < limit)
-                    .then(|| tr_num_word(&tokens[i].folded))
-                    .flatten()
-                {
+                } else if let Some(TrNum::Hundred) = word_at(i, i - 1) {
                     val += 100;
                     i += 1;
                 }
-                if let Some(TrNum::Ten(t)) = (i < limit)
-                    .then(|| tr_num_word(&tokens[i].folded))
-                    .flatten()
-                {
+                if let Some(TrNum::Ten(t)) = word_at(i, i - 1) {
                     val += u32::from(t);
                     i += 1;
-                    if let Some(TrNum::Digit(u)) = (i < limit)
-                        .then(|| tr_num_word(&tokens[i].folded))
-                        .flatten()
-                    {
+                    if let Some(TrNum::Digit(u)) = word_at(i, i - 1) {
                         if u >= 1 {
                             val += u32::from(u);
                             i += 1;
                         }
                     }
-                } else if let Some(TrNum::Digit(u)) = (i < limit)
-                    .then(|| tr_num_word(&tokens[i].folded))
-                    .flatten()
-                {
+                } else if let Some(TrNum::Digit(u)) = word_at(i, i - 1) {
                     if u >= 1 && val.is_multiple_of(1000) {
                         val += u32::from(u);
                         i += 1;
@@ -1068,14 +1134,14 @@ fn parse_tr_word_run(tokens: &[Word], start: usize) -> Option<(usize, String, us
     Some((tokens[i - 1].range.end, digits, count))
 }
 
-fn word_number_spans(tokens: &[Word], add: &mut impl FnMut(Range<usize>, &str)) {
+fn word_number_spans(text: &str, tokens: &[Word], add: &mut impl FnMut(Range<usize>, &str)) {
     let mut i = 0;
     while i < tokens.len() {
         if tr_num_word(&tokens[i].folded).is_none() {
             i += 1;
             continue;
         }
-        let Some((end, digits, count)) = parse_tr_word_run(tokens, i) else {
+        let Some((end, digits, count)) = parse_tr_word_run(text, tokens, i) else {
             i += 1;
             continue;
         };
@@ -1110,20 +1176,22 @@ fn is_tr_mobile_digits(digits: &str) -> bool {
 }
 
 fn extract_canonical_digits(value: &str, allow_o: bool) -> String {
-    let mut out = String::new();
-    for c in value.chars() {
-        if let Some(d) = ascii_digit(c) {
-            out.push(char::from(b'0' + d));
-        } else if allow_o && matches!(c, 'O' | 'o') {
-            out.push('0');
+    let has_real_digit = value.chars().any(|c| ascii_digit(c).is_some());
+    if has_real_digit {
+        let mut out = String::new();
+        for c in value.chars() {
+            if let Some(d) = ascii_digit(c) {
+                out.push(char::from(b'0' + d));
+            } else if allow_o && matches!(c, 'O' | 'o') {
+                out.push('0');
+            }
         }
-    }
-    if !out.is_empty() {
         return out;
     }
+    // No real digits: parse Turkish number words (must NOT map `o` inside `on`/`dort`/`dokuz`!).
     let tokens = fold::words(value);
     if !tokens.is_empty() {
-        if let Some((_, digits, count)) = parse_tr_word_run(&tokens, 0) {
+        if let Some((_, digits, count)) = parse_tr_word_run(value, &tokens, 0) {
             if count == tokens.len() {
                 return digits;
             }
@@ -1199,7 +1267,12 @@ fn clue_spans(text: &str, tokens: &[Word], add: &mut impl FnMut(Range<usize>, &s
             continue;
         };
         let clue_end = tokens[after_idx - 1].range.end;
-        let value_start = skip_connector(text, clue_end);
+        // Skip the trailing dot of abbreviations such as `d.t.`, `t.c.`, `tel.` or `no.`.
+        let after_dot = text[clue_end..]
+            .strip_prefix('.')
+            .filter(|rest| rest.starts_with([' ', '\t', '\u{a0}', ':', '=']))
+            .map_or(clue_end, |_| clue_end + 1);
+        let value_start = skip_connector(text, after_dot);
         let between = &text[clue_end..value_start];
         let has_colon_or_eq = between.contains(':') || between.contains('=');
         // Reject clues separated from the next sentence by newline gap or sentence-ending period.
@@ -1245,23 +1318,30 @@ fn skip_connector(text: &str, from: usize) -> usize {
 }
 
 /// Checks whether `word` is `base` or `base` with a common Turkish inflectional ending.
+/// Zero-allocation (handles Turkish consonant softening k->g, t->d, p->b).
 fn is_tr_form(word: &str, base: &str) -> bool {
     if word == base {
         return true;
     }
-    // Handle Turkish consonant softening (k->g, t->d, p->b, c->c).
-    let softened = match base.as_bytes().last() {
-        Some(b'k') => Some(format!("{}g", &base[..base.len() - 1])),
-        Some(b't') => Some(format!("{}d", &base[..base.len() - 1])),
-        Some(b'p') => Some(format!("{}b", &base[..base.len() - 1])),
-        _ => None,
-    };
     let rest = if let Some(r) = word.strip_prefix(base) {
         r
-    } else if let Some(r) = softened.as_deref().and_then(|s| word.strip_prefix(s)) {
-        r
     } else {
-        return false;
+        let Some((&last, stem)) = base.as_bytes().split_last() else {
+            return false;
+        };
+        let softened = match last {
+            b'k' => b'g',
+            b't' => b'd',
+            b'p' => b'b',
+            _ => return false,
+        };
+        if word.len() <= base.len()
+            || !word.as_bytes().starts_with(stem)
+            || word.as_bytes()[stem.len()] != softened
+        {
+            return false;
+        }
+        &word[base.len()..]
     };
     matches!(
         rest,
@@ -1541,6 +1621,10 @@ fn match_clue(text: &str, tokens: &[Word], i: usize) -> Option<(ClueKind, usize,
         (a, b, _, _) if is_tr_form(a, "dogum") && is_tr_form(b, "tarih") => {
             (ClueKind::BirthDate, 2, false, false)
         }
+        (a, _, _, _) if is_tr_form(a, "dogum") => (ClueKind::BirthDate, 1, false, true),
+        ("d", "t", _, _) if text[tokens[i].range.end..tokens[i + 1].range.start] == *"." => {
+            (ClueKind::BirthDate, 2, false, false)
+        }
         ("d", b, _, _) if is_tr_form(b, "tarih") => (ClueKind::BirthDate, 2, false, false),
         ("date", "of", "birth", _) => (ClueKind::BirthDate, 3, false, false),
         ("birth", "date", _, _) => (ClueKind::BirthDate, 2, false, false),
@@ -1641,15 +1725,15 @@ fn read_clue_value(
     }
     match kind {
         ClueKind::Tckn => read_digit_value(text, start, 9, 13, true)
-            .or_else(|| read_word_value(tokens, tok_idx, 5, 7, 20)),
+            .or_else(|| read_word_value(text, tokens, tok_idx, 5, 7, 20)),
         ClueKind::Iban => read_iban_clue_value(text, tokens, tok_idx, start),
         ClueKind::Phone => read_phone_clue_value(text, start)
-            .or_else(|| read_word_value(tokens, tok_idx, 4, 7, 16)),
+            .or_else(|| read_word_value(text, tokens, tok_idx, 4, 7, 16)),
         ClueKind::Email => read_email_clue_value(text, start),
         ClueKind::TaxId => read_digit_value(text, start, 8, 12, true)
-            .or_else(|| read_word_value(tokens, tok_idx, 4, 8, 14)),
+            .or_else(|| read_word_value(text, tokens, tok_idx, 4, 8, 14)),
         ClueKind::Card => read_digit_value(text, start, 12, 19, false)
-            .or_else(|| read_word_value(tokens, tok_idx, 5, 10, 20)),
+            .or_else(|| read_word_value(text, tokens, tok_idx, 5, 10, 20)),
         ClueKind::Plate => read_plate_clue_value(text, start),
         ClueKind::Passport => read_passport_clue_value(text, start),
         ClueKind::BirthDate => read_date_clue_value(text, tokens, tok_idx, start),
@@ -1659,14 +1743,14 @@ fn read_clue_value(
         | ClueKind::OrderNo
         | ClueKind::AccountNo
         | ClueKind::RegistryNo => read_id_value(text, start, has_colon_or_eq)
-            .or_else(|| read_word_value(tokens, tok_idx, 3, 4, 24)),
+            .or_else(|| read_word_value(text, tokens, tok_idx, 3, 4, 24)),
         ClueKind::Ip => read_ip_clue_value(text, start),
         ClueKind::Mac => read_mac_clue_value(text, start),
         ClueKind::Password => read_password_clue_value(text, start, has_colon_or_eq),
         ClueKind::Pin => read_short_digit_value(text, start, 4, 8),
         ClueKind::Cvv => read_short_digit_value(text, start, 3, 4),
         ClueKind::Imei => read_digit_value(text, start, 13, 17, false)
-            .or_else(|| read_word_value(tokens, tok_idx, 5, 10, 18)),
+            .or_else(|| read_word_value(text, tokens, tok_idx, 5, 10, 18)),
         ClueKind::Vin => read_vin_clue_value(text, start),
     }
 }
@@ -1682,6 +1766,7 @@ fn read_digit_value(
     let mut real_digits = 0usize;
     let mut gap = 0usize;
     let mut end = start;
+    let mut last_group: Option<(usize, usize, usize)> = None;
     for (offset, c) in text[start..].char_indices() {
         let parsed = if allow_o {
             digit_or_o(c)
@@ -1692,15 +1777,29 @@ fn read_digit_value(
             if digits == 0 && is_o {
                 return None;
             }
+            if gap > 0 && digits >= min_digits {
+                last_group = Some((end, digits, real_digits));
+            }
+            if digits == max_digits {
+                // If we already saw a complete value before a separator, stop there (e.g. a year
+                // after a mistyped TCKN); if glued, it is a longer number so reject.
+                if let Some((prev_end, prev_d, prev_r)) = last_group {
+                    end = prev_end;
+                    digits = prev_d;
+                    real_digits = prev_r;
+                    break;
+                }
+                if gap > 0 {
+                    break;
+                }
+                return None;
+            }
             digits += 1;
             if !is_o {
                 real_digits += 1;
             }
             end = start + offset + c.len_utf8();
             gap = 0;
-            if digits > max_digits {
-                return None;
-            }
         } else if is_digit_sep(c) && gap < 2 && digits > 0 {
             gap += 1;
         } else {
@@ -1756,13 +1855,14 @@ fn read_short_digit_value(
 }
 
 fn read_word_value(
+    text: &str,
     tokens: &[Word],
     tok_idx: usize,
     min_tokens: usize,
     min_digits: usize,
     max_digits: usize,
 ) -> Option<Range<usize>> {
-    let (end, digits, count) = parse_tr_word_run(tokens, tok_idx)?;
+    let (end, digits, count) = parse_tr_word_run(text, tokens, tok_idx)?;
     if count >= min_tokens && digits.len() >= min_digits && digits.len() <= max_digits {
         Some(tokens[tok_idx].range.start..end)
     } else {
@@ -1781,7 +1881,7 @@ fn read_iban_clue_value(
     let mut gap = 0usize;
     let mut end = start;
     for (offset, c) in text[start..].char_indices() {
-        if ascii_digit(c).is_some() {
+        if ascii_digit(c).is_some() || (matches!(c, 'O' | 'o') && signs >= 4 && digits >= 1) {
             signs += 1;
             digits += 1;
             end = start + offset + c.len_utf8();
@@ -1815,7 +1915,7 @@ fn read_iban_clue_value(
             } else {
                 tok_idx
             };
-        if let Some(range) = read_word_value(tokens, word_idx, 5, 8, 32) {
+        if let Some(range) = read_word_value(text, tokens, word_idx, 5, 8, 32) {
             return Some(tok0.range.start..range.end);
         }
     }
@@ -1850,8 +1950,16 @@ fn read_phone_clue_value(text: &str, start: usize) -> Option<Range<usize>> {
     Some(start..end)
 }
 
+fn bounded_prefix(text: &str, max_bytes: usize) -> &str {
+    let mut end = text.len().min(max_bytes);
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
 fn read_email_clue_value(text: &str, start: usize) -> Option<Range<usize>> {
-    let rest = &text[start..];
+    let rest = bounded_prefix(&text[start..], 256);
     for re in [
         &*EMAILS,
         &*OBFUSCATED_EMAIL_PARENS,
@@ -1953,7 +2061,7 @@ fn read_date_clue_value(
     tok_idx: usize,
     start: usize,
 ) -> Option<Range<usize>> {
-    let rest = &text[start..];
+    let rest = bounded_prefix(&text[start..], 32);
     // Numeric date: DD.MM.YYYY, DD/MM/YYYY, DD-MM-YYYY, YYYY-MM-DD, DD.MM.YY
     static NUM_DATE: LazyLock<Regex> = LazyLock::new(|| {
         regex(r"^(?:\d{1,2}[./-]\d{1,2}[./-]\d{2,4}|\d{4}[./-]\d{1,2}[./-]\d{1,2})\b")
@@ -1961,7 +2069,7 @@ fn read_date_clue_value(
     if let Some(m) = NUM_DATE.find(rest) {
         return Some(start..start + m.end());
     }
-    // Text date: `14 Mart 1985` or `5 Şubat 1990`
+    // Text date: `14 Mart 1985`, `5 Şubat 1990` or `14 Mart 85`
     if let (Some(t0), Some(t1), Some(t2)) = (
         tokens.get(tok_idx),
         tokens.get(tok_idx + 1),
@@ -1971,7 +2079,7 @@ fn read_date_clue_value(
             && t0.folded.bytes().all(|b| b.is_ascii_digit())
             && t0.folded.len() <= 2
             && month_number(&t1.folded).is_some()
-            && t2.folded.len() == 4
+            && matches!(t2.folded.len(), 2 | 4)
             && t2.folded.bytes().all(|b| b.is_ascii_digit())
         {
             return Some(t0.range.start..t2.range.end);
@@ -1981,18 +2089,21 @@ fn read_date_clue_value(
 }
 
 /// Detects birth dates where the clue stands right after the date (`14.03.1985'te doğan`,
-/// `2 Ekim 2006 doğumlu`).
+/// `14.03.85 doğumlu`, `2 Ekim 2006 doğumlu`).
 fn post_clue_date_spans(text: &str, tokens: &[Word], add: &mut impl FnMut(Range<usize>, &str)) {
     static DATE_RE: LazyLock<Regex> = LazyLock::new(|| {
-        regex(r"\b(?:\d{1,2}[./-]\d{1,2}[./-]\d{4}|\d{4}[./-]\d{1,2}[./-]\d{1,2})\b")
+        regex(r"\b(?:\d{1,2}[./-]\d{1,2}[./-](?:\d{4}|\d{2})|\d{4}[./-]\d{1,2}[./-]\d{1,2})\b")
     });
     for m in DATE_RE.find_iter(text) {
-        let after = text[m.end()..]
-            .trim_start_matches(['\'', '\u{2019}'])
-            .trim_start_matches(|c: char| {
-                matches!(c, 't' | 'T' | 'd' | 'D' | 'a' | 'A' | 'e' | 'E')
-            })
-            .trim_start_matches([' ', '\t', '\u{a0}']);
+        let after = bounded_prefix(
+            text[m.end()..]
+                .trim_start_matches(['\'', '\u{2019}'])
+                .trim_start_matches(|c: char| {
+                    matches!(c, 't' | 'T' | 'd' | 'D' | 'a' | 'A' | 'e' | 'E')
+                })
+                .trim_start_matches([' ', '\t', '\u{a0}']),
+            32,
+        );
         let word_end = after
             .find(|c: char| !c.is_alphanumeric())
             .unwrap_or(after.len());
@@ -2006,7 +2117,7 @@ fn post_clue_date_spans(text: &str, tokens: &[Word], add: &mut impl FnMut(Range<
         if t0.folded.len() <= 2
             && t0.folded.bytes().all(|b| b.is_ascii_digit())
             && month_number(&t1.folded).is_some()
-            && t2.folded.len() == 4
+            && matches!(t2.folded.len(), 2 | 4)
             && t2.folded.bytes().all(|b| b.is_ascii_digit())
         {
             let after = text[t2.range.end..].trim_start_matches(['\'', '\u{2019}']);
@@ -2049,24 +2160,37 @@ fn month_number(folded: &str) -> Option<u8> {
 }
 
 fn canonical_date(value: &str) -> Option<String> {
-    let tokens = fold::words(value);
+    let normalized: String = value
+        .chars()
+        .map(|c| ascii_digit(c).map_or(c, |d| char::from(b'0' + d)))
+        .collect();
+    let tokens = fold::words(&normalized);
     if tokens.len() != 3 {
         return None;
     }
     let (a, b, c) = (&tokens[0].folded, &tokens[1].folded, &tokens[2].folded);
-    let (y, m, d): (u32, u32, u32) = if let Some(m) = month_number(b) {
-        (c.parse().ok()?, u32::from(m), a.parse().ok()?)
+    let (year_str, m, d): (String, u32, u32) = if let Some(m) = month_number(b) {
+        let y: u32 = c.parse().ok()?;
+        let ys = if c.len() == 2 {
+            format!("{y:02}")
+        } else {
+            format!("{y:04}")
+        };
+        (ys, u32::from(m), a.parse().ok()?)
     } else if a.len() == 4 {
-        (a.parse().ok()?, b.parse().ok()?, c.parse().ok()?)
+        let y: u32 = a.parse().ok()?;
+        (format!("{y:04}"), b.parse().ok()?, c.parse().ok()?)
     } else {
-        let mut y: u32 = c.parse().ok()?;
-        if y < 100 {
-            y += if y > 30 { 1900 } else { 2000 };
-        }
-        (y, b.parse().ok()?, a.parse().ok()?)
+        let y: u32 = c.parse().ok()?;
+        let ys = if c.len() == 2 {
+            format!("{y:02}")
+        } else {
+            format!("{y:04}")
+        };
+        (ys, b.parse().ok()?, a.parse().ok()?)
     };
     if (1..=12).contains(&m) && (1..=31).contains(&d) {
-        Some(format!("{y:04}-{m:02}-{d:02}"))
+        Some(format!("{year_str}-{m:02}-{d:02}"))
     } else {
         None
     }
@@ -2137,7 +2261,7 @@ fn read_id_value(text: &str, start: usize, has_colon_or_eq: bool) -> Option<Rang
 }
 
 fn read_ip_clue_value(text: &str, start: usize) -> Option<Range<usize>> {
-    let rest = &text[start..];
+    let rest = bounded_prefix(&text[start..], 64);
     if let Some(m) = IPV4_RE.find(rest).filter(|m| m.start() == 0) {
         return Some(start..start + m.end());
     }
@@ -2148,7 +2272,7 @@ fn read_ip_clue_value(text: &str, start: usize) -> Option<Range<usize>> {
 }
 
 fn read_mac_clue_value(text: &str, start: usize) -> Option<Range<usize>> {
-    let rest = &text[start..];
+    let rest = bounded_prefix(&text[start..], 32);
     MAC_RE
         .find(rest)
         .filter(|m| m.start() == 0)
@@ -2160,14 +2284,14 @@ fn read_password_clue_value(
     start: usize,
     has_colon_or_eq: bool,
 ) -> Option<Range<usize>> {
-    let rest = &text[start..];
+    let rest = bounded_prefix(&text[start..], 128);
     // Quoted password right after the clue (`şifre "gizli!123"`).
     if let Some(quote) = rest
         .chars()
         .next()
         .filter(|&c| matches!(c, '"' | '\'' | '`'))
     {
-        let inner = &rest[quote.len_utf8()..];
+        let inner = bounded_prefix(&rest[quote.len_utf8()..], 65);
         if let Some(close) = inner.find(quote) {
             if close > 0 && close <= 64 {
                 let s = start + quote.len_utf8();
@@ -2227,7 +2351,7 @@ fn read_vin_clue_value(text: &str, start: usize) -> Option<Range<usize>> {
 }
 
 fn followed_by_unit(text: &str, end: usize) -> bool {
-    let rest = text[end..].trim_start_matches([' ', '\t', '\u{a0}']);
+    let rest = bounded_prefix(text[end..].trim_start_matches([' ', '\t', '\u{a0}']), 32);
     if rest.starts_with(['%', '₺', '$', '€', '£']) {
         return true;
     }
@@ -2286,6 +2410,69 @@ mod tests {
         assert_eq!(
             value_key("selcen@ornek.example", EMAIL),
             value_key("selcen et ornek nokta example", EMAIL)
+        );
+        assert_eq!(
+            value_key("selcen@ornek.example", EMAIL),
+            value_key("selcen ( at ) ornek ( nokta ) example", EMAIL)
+        );
+        assert_eq!(
+            value_key("selcen@ornek.example", EMAIL),
+            value_key("selcen (at) ornek nokta example", EMAIL)
+        );
+        assert_eq!(
+            value_key("selcen@ornek.example", EMAIL),
+            value_key("selcen＠ornek．example", EMAIL)
+        );
+        // Turkish word TCKN without diacritics (`dort`, not `dört`) must not treat `o` as `0`.
+        assert_eq!(
+            value_key("10000000146", TCKN),
+            value_key("yuz sifir sifir sifir sifir sifir bir dort alti", TCKN)
+        );
+        // Turkish phone with `00900` / `900` prefix must share the same canonical key.
+        assert_eq!(
+            value_key("0532 000 14 27", PHONE),
+            value_key("009005320001427", PHONE)
+        );
+        assert_eq!(
+            value_key("0532 000 14 27", PHONE),
+            value_key("9005320001427", PHONE)
+        );
+        // 24-digit TR IBAN without `TR` and `TR` IBAN with `O` for `0` share one key.
+        assert_eq!(
+            value_key("TR33 0006 1005 1978 6457 8413 26", IBAN),
+            value_key("33 0006 1005 1978 6457 8413 26", IBAN)
+        );
+        assert_eq!(
+            value_key("TR33 0006 1005 1978 6457 8413 26", IBAN),
+            value_key("TR33 OOO6 1OO5 1978 6457 8413 26", IBAN)
+        );
+        // Tax ID with `O` for `0`.
+        assert_eq!(
+            value_key("1234567890", TAX_ID),
+            value_key("123456789O", TAX_ID)
+        );
+        // IPv6 canonical equivalence.
+        assert_eq!(
+            value_key("2001:0db8:0000:0000:0000:0000:0000:0001", IP),
+            value_key("2001:DB8::1", IP)
+        );
+        // Date with full-width digits.
+        assert_eq!(
+            value_key("14.03.1985", BIRTH_DATE),
+            value_key("１４.０３.１９８５", BIRTH_DATE)
+        );
+        assert_eq!(
+            value_key("14.03.1985", BIRTH_DATE),
+            value_key("14 Mart 1985", BIRTH_DATE)
+        );
+        // Two-digit years do not guess the century.
+        assert_eq!(
+            value_key("14.03.85", BIRTH_DATE),
+            value_key("14/3/85", BIRTH_DATE)
+        );
+        assert_ne!(
+            value_key("14.03.85", BIRTH_DATE),
+            value_key("14.03.1985", BIRTH_DATE)
         );
     }
 }
