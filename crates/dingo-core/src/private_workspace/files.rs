@@ -178,23 +178,6 @@ pub(super) fn copy(from: &Path, to: &Path) -> io::Result<()> {
     set_mode(to, 0o600)
 }
 
-/// Writes `from` to `to` without deleting or overwriting anything. `temp` must not exist yet and
-/// is created exclusively in the same folder as `work`. If the final move fails, `temp` is removed.
-pub(super) fn publish_no_replace(from: &Path, temp: &Path, to: &Path) -> io::Result<()> {
-    let mut file = fs::File::create_new(temp)?;
-    let copied = io::copy(&mut fs::File::open(from)?, &mut file).and_then(|_| file.sync_all());
-    drop(file);
-    if let Err(err) = copied {
-        let _ = fs::remove_file(temp);
-        return Err(err);
-    }
-    if let Err(err) = move_no_replace(temp, to) {
-        let _ = fs::remove_file(temp);
-        return Err(err);
-    }
-    Ok(())
-}
-
 /// Moves `from` to `to` atomically, refusing to replace anything at `to`.
 #[cfg(target_os = "macos")]
 pub(super) fn move_no_replace(from: &Path, to: &Path) -> io::Result<()> {

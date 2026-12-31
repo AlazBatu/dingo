@@ -81,6 +81,10 @@ pub(super) struct AddingFile {
     pub copy: String,
     /// The SHA-256 of the masked file.
     pub copy_hash: String,
+    /// Inode of the file created by this batch, recorded before moving it into place. Rollback
+    /// deletes `copy` only when it still points to this exact inode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ino: Option<u64>,
 }
 
 /// The folder in `Dingo sonuçları/` that belongs to a session.

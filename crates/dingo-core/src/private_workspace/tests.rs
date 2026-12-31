@@ -1415,4 +1415,106 @@ mod on_macos {
         assert!(place.added_notice().is_none());
         assert_eq!(desk.text("plain/a.md"), "hello\n");
     }
+
+    #[test]
+    fn committed_batch_recovery_never_deletes_remaining_files() {
+        let desk = Desk::new();
+        desk.ready("s1");
+        desk.write(&desk.work("notlar.md"), "bir\n");
+        let hash = files::hash(&desk.path(&desk.work("notlar.md"))).unwrap();
+        let ino =
+            files::number_of(&fs::symlink_metadata(desk.path(&desk.work("notlar.md"))).unwrap());
+        let record_path = desk.path("data/private-vault/sessions/s1.json");
+        let mut record = Record::read(&record_path, "s1").unwrap();
+        record.adding = Some(record::AddingBatch {
+            temps: Vec::new(),
+            dirs: Vec::new(),
+            rules: record.rules.clone(),
+            files: vec![
+                record::AddingFile {
+                    original: "notlar.md".to_owned(),
+                    original_hash: "orig-a".to_owned(),
+                    copy: "notlar.md".to_owned(),
+                    copy_hash: hash,
+                    ino: Some(ino),
+                },
+                record::AddingFile {
+                    original: "alt/liste.md".to_owned(),
+                    original_hash: "orig-b".to_owned(),
+                    copy: "alt/liste.md".to_owned(),
+                    copy_hash: "missing".to_owned(),
+                    ino: Some(0),
+                },
+            ],
+            committed: true,
+        });
+        record.save(&record_path).unwrap();
+
+        desk.all().recover_adding("s1").unwrap();
+        assert_eq!(desk.text(&desk.work("notlar.md")), "bir\n");
+        let after = Record::read(&record_path, "s1").unwrap();
+        assert!(after.adding.is_none());
+        assert!(after.copy.contains_key("notlar.md"));
+        assert!(after.copy.contains_key("alt/liste.md"));
+    }
+
+    #[test]
+    fn rollback_never_deletes_a_file_with_another_inode() {
+        let desk = Desk::new();
+        desk.ready("s1");
+        desk.write(&desk.work("notlar.md"), "korunacak\n");
+        let hash = files::hash(&desk.path(&desk.work("notlar.md"))).unwrap();
+        let real_ino =
+            files::number_of(&fs::symlink_metadata(desk.path(&desk.work("notlar.md"))).unwrap());
+        let record_path = desk.path("data/private-vault/sessions/s1.json");
+        for fake_ino in [None, Some(real_ino.wrapping_add(1))] {
+            let mut record = Record::read(&record_path, "s1").unwrap();
+            record.adding = Some(record::AddingBatch {
+                temps: Vec::new(),
+                dirs: Vec::new(),
+                rules: record.rules.clone(),
+                files: vec![record::AddingFile {
+                    original: "notlar.md".to_owned(),
+                    original_hash: "orig".to_owned(),
+                    copy: "notlar.md".to_owned(),
+                    copy_hash: hash.clone(),
+                    ino: fake_ino,
+                }],
+                committed: false,
+            });
+            record.save(&record_path).unwrap();
+            desk.all().recover_adding("s1").unwrap();
+            assert_eq!(
+                desk.text(&desk.work("notlar.md")),
+                "korunacak\n",
+                "fake_ino={fake_ino:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn commit_save_failure_rolls_back_to_the_old_copy() {
+        let desk = Desk::new();
+        desk.ready("s1");
+        let record_path = desk.path("data/private-vault/sessions/s1.json");
+        let before = Record::read(&record_path, "s1").unwrap();
+        desk.write("Gizem/notlar.md", "Ayşe Yılmaz aradı.\n");
+        desk.write("Gizem/alt/alt/notlar.md", "Mert Karataş aradı.\n");
+
+        let failed = added::with_failed_commit_save(|| desk.all().add_new_files("s1"));
+        assert!(failed.is_err());
+        assert!(!desk.path(&desk.work("notlar.md")).exists());
+        assert!(!desk.path(&desk.work("alt/alt/notlar.md")).exists());
+        assert!(!desk.path(&desk.work("alt/alt")).exists());
+        assert!(desk.path(&desk.work("alt")).is_dir());
+        for entry in fs::read_dir(desk.path(&desk.work(""))).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(!name.starts_with(".dingo-ek-"), "leftover {name}");
+        }
+        let after = Record::read(&record_path, "s1").unwrap();
+        assert!(after.adding.is_none());
+        assert_eq!(after.originals, before.originals);
+        assert_eq!(after.copy, before.copy);
+        assert_eq!(after.rules, before.rules);
+    }
 }

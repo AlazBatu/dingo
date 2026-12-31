@@ -10,7 +10,7 @@
 use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
 use dingo_mask::names;
@@ -149,21 +149,20 @@ impl PrivateWorkspaces {
         let Some(batch) = record.adding.take() else {
             return Ok(());
         };
-        for temp in &batch.temps {
-            if !temp.starts_with(TEMP_PREFIX) {
-                continue;
-            }
-            let target = work.join(temp);
-            if fs::symlink_metadata(&target).is_ok_and(|meta| meta.is_file()) {
-                let _ = fs::remove_file(&target);
-            }
-        }
+        // Clean up files before saving the record so a save failure still leaves the old copy.
+        remove_owned_temps(work, &batch);
         for one in &batch.files {
             if record.copy.contains_key(&one.copy) {
                 continue;
             }
+            // Only remove `copy` when its inode was recorded by this batch before moving into place
+            // and both inode and hash still match.
+            let Some(expected_ino) = one.ino else {
+                continue;
+            };
             let target = work.join(&one.copy);
-            let is_ours = fs::symlink_metadata(&target).is_ok_and(|meta| meta.is_file())
+            let is_ours = fs::symlink_metadata(&target)
+                .is_ok_and(|meta| meta.is_file() && files::number_of(&meta) == expected_ino)
                 && files::hash(&target).is_ok_and(|now| now == one.copy_hash);
             if is_ours {
                 let _ = fs::remove_file(&target);
@@ -179,37 +178,17 @@ impl PrivateWorkspaces {
         let Some(batch) = record.adding.take() else {
             return Ok(Vec::new());
         };
-        for temp in &batch.temps {
-            if !temp.starts_with(TEMP_PREFIX) {
-                continue;
-            }
-            let target = work.join(temp);
-            if fs::symlink_metadata(&target).is_ok_and(|meta| meta.is_file()) {
-                let _ = fs::remove_file(&target);
-            }
-        }
+        // A committed batch already landed in `work`: never roll it back or delete its files, even
+        // if a file was later edited or removed outside of this call.
+        remove_owned_temps(work, &batch);
         let mut promoted = Vec::with_capacity(batch.files.len());
-        let all_present = batch.files.iter().all(|one| {
-            let target = work.join(&one.copy);
-            fs::symlink_metadata(&target).is_ok_and(|meta| meta.is_file())
-                && files::hash(&target).is_ok_and(|now| now == one.copy_hash)
-        });
-        if all_present {
-            for one in batch.files {
-                promoted.push(one.original.clone());
-                record.originals.insert(one.original, one.original_hash);
-                record.copy.insert(one.copy, one.copy_hash);
-            }
-            record.rules = batch.rules;
-            record.save(path)?;
-        } else {
-            // Put it back so rollback removes only files belonging to this batch.
-            record.adding = Some(AddingBatch {
-                committed: false,
-                ..batch
-            });
-            self.rollback_batch(path, work, record)?;
+        for one in batch.files {
+            promoted.push(one.original.clone());
+            record.originals.insert(one.original, one.original_hash);
+            record.copy.insert(one.copy, one.copy_hash);
         }
+        record.rules = batch.rules;
+        record.save(path)?;
         Ok(promoted)
     }
 
@@ -433,6 +412,7 @@ impl PrivateWorkspaces {
                         original_hash: one.original_hash.clone(),
                         copy: one.copy.clone(),
                         copy_hash: one.copy_hash.clone(),
+                        ino: None,
                     })
                     .collect(),
                 committed: false,
@@ -448,7 +428,13 @@ impl PrivateWorkspaces {
             if let Some(batch) = record.adding.as_mut() {
                 batch.committed = true;
             }
-            record.save(path)?;
+            if let Err(err) = save_commit(record, path) {
+                if let Some(batch) = record.adding.as_mut() {
+                    batch.committed = false;
+                }
+                let _ = self.rollback_batch(path, work, record);
+                return Err(err);
+            }
             step();
 
             added.added = self.promote_batch(path, work, record)?;
@@ -469,23 +455,44 @@ impl PrivateWorkspaces {
         accepted: &[Staged],
         temps: &[String],
     ) -> Result<()> {
-        for (one, temp) in accepted.iter().zip(temps) {
+        for (idx, (one, temp)) in accepted.iter().zip(temps).enumerate() {
             if !can_place(work, &one.copy, &BTreeSet::new()) {
-                return Err(Error::Io(std::io::Error::new(
+                return Err(Error::Io(io::Error::new(
                     ErrorKind::AlreadyExists,
                     "a file with this name is already in the copy",
                 )));
             }
             let created = ensure_parents(path, work, record, &one.copy)?;
             if !created {
-                return Err(Error::Io(std::io::Error::new(
+                return Err(Error::Io(io::Error::new(
                     ErrorKind::AlreadyExists,
                     "something else is in the place of a folder in the copy",
                 )));
             }
             let temp_path = work.join(temp);
             let target = work.join(&one.copy);
-            files::publish_no_replace(&one.staged, &temp_path, &target)?;
+            let mut file = fs::File::create_new(&temp_path)?;
+            let ino = files::number_of(&file.metadata()?);
+            let saved = (|| -> Result<()> {
+                if let Some(batch) = record.adding.as_mut() {
+                    if let Some(entry) = batch.files.get_mut(idx) {
+                        entry.ino = Some(ino);
+                    }
+                }
+                record.save(path)?;
+                io::copy(&mut fs::File::open(&one.staged)?, &mut file)?;
+                file.sync_all()?;
+                Ok(())
+            })();
+            drop(file);
+            if let Err(err) = saved {
+                let _ = fs::remove_file(&temp_path);
+                return Err(err);
+            }
+            if let Err(err) = files::move_no_replace(&temp_path, &target) {
+                let _ = fs::remove_file(&temp_path);
+                return Err(err.into());
+            }
             step();
         }
         Ok(())
@@ -602,6 +609,25 @@ fn ensure_parents(path: &Path, work: &Path, record: &mut Record, name: &str) -> 
     Ok(true)
 }
 
+fn remove_owned_temps(work: &Path, batch: &AddingBatch) {
+    for (idx, temp) in batch.temps.iter().enumerate() {
+        if !temp.starts_with(TEMP_PREFIX) {
+            continue;
+        }
+        let target = work.join(temp);
+        let Ok(meta) = fs::symlink_metadata(&target) else {
+            continue;
+        };
+        let matches_ino = match batch.files.get(idx).and_then(|one| one.ino) {
+            Some(ino) => files::number_of(&meta) == ino,
+            None => true,
+        };
+        if meta.is_file() && matches_ino {
+            let _ = fs::remove_file(&target);
+        }
+    }
+}
+
 fn free_temp(work: &Path) -> String {
     loop {
         let name = format!("{TEMP_PREFIX}{}", uuid::Uuid::new_v4().simple());
@@ -609,6 +635,32 @@ fn free_temp(work: &Path) -> String {
             return name;
         }
     }
+}
+
+fn save_commit(record: &Record, path: &Path) -> Result<()> {
+    #[cfg(test)]
+    if fail_commit_save_flag() {
+        return Err(Error::Io(io::Error::other("injected commit save failure")));
+    }
+    record.save(path)
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_COMMIT_SAVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn fail_commit_save_flag() -> bool {
+    FAIL_COMMIT_SAVE.with(|flag| flag.replace(false))
+}
+
+#[cfg(test)]
+pub(super) fn with_failed_commit_save<T>(work: impl FnOnce() -> T) -> T {
+    FAIL_COMMIT_SAVE.with(|flag| flag.set(true));
+    let out = work();
+    FAIL_COMMIT_SAVE.with(|flag| flag.set(false));
+    out
 }
 
 fn count_files(count: usize) -> String {
