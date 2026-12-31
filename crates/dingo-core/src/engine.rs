@@ -4163,6 +4163,9 @@ fn execute_queued_run_in(
     }
     ctx.warn_about_skipped_files(&options.role_name);
     ctx.warn_about_pictures(&initial.prompt);
+    if let Some(notice) = ctx.place.added_notice() {
+        ctx.emit_system_notice(warning(notice));
+    }
     for trouble in &setup_trouble {
         ctx.emit_system_notice(warning(trouble));
     }
@@ -4916,6 +4919,9 @@ pub fn continue_run(
     }
     ctx.warn_about_skipped_files(&run.role_name);
     ctx.warn_about_pictures(user_follow_up);
+    if let Some(notice) = ctx.place.added_notice() {
+        ctx.emit_system_notice(warning(notice));
+    }
     let no_verify = VerifyConfig::default();
     let outcome = run_execution_loop(
         &mut ctx,

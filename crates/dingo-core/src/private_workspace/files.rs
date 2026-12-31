@@ -178,18 +178,6 @@ pub(super) fn copy(from: &Path, to: &Path) -> io::Result<()> {
     set_mode(to, 0o600)
 }
 
-/// Writes `to` in one step, as the user's other files are written. `new` is a free place beside.
-pub(super) fn publish(from: &Path, new: &Path, to: &Path) -> io::Result<()> {
-    match fs::remove_file(new) {
-        Err(err) if err.kind() != ErrorKind::NotFound => return Err(err),
-        _ => {}
-    }
-    let mut file = fs::File::create_new(new)?;
-    io::copy(&mut fs::File::open(from)?, &mut file)?;
-    file.sync_all()?;
-    fs::rename(new, to)
-}
-
 /// Puts a link that leads nowhere at `to`. Masking names links as left out and never reads them.
 #[cfg(unix)]
 pub(super) fn stand_in(to: &Path) -> io::Result<()> {

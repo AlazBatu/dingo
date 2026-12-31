@@ -13,7 +13,7 @@ use std::sync::{Mutex, OnceLock};
 use dingo_core::private_chat;
 use dingo_core::private_workspace::columns::{self, Holds, Place};
 use dingo_core::private_workspace::names::Answered;
-use dingo_core::private_workspace::{Error, Prepared, PrivateWorkspaces, Report, StartLock};
+use dingo_core::private_workspace::{Added, Error, Prepared, PrivateWorkspaces, Report, StartLock};
 use serde_json::{json, Value};
 
 use super::{expand_home, json_error, parse_json_body};
@@ -96,6 +96,14 @@ fn places_of(val: &Value) -> Result<Vec<Place>, Reply> {
     };
     serde_json::from_value::<Vec<Place>>(raw.clone())
         .map_err(|_| bad_request("tables must be a list of tables"))
+}
+
+fn pending_version_of(val: &Value) -> Option<String> {
+    val.get("pending_version")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|one| !one.is_empty())
+        .map(str::to_owned)
 }
 
 fn require_existing(all: &PrivateWorkspaces, session: &str) -> Result<(), Reply> {
@@ -230,9 +238,14 @@ pub(super) fn confirm_headers(data_dir: &Path, body: &str) -> Reply {
         Ok(session) => session,
         Err(err) => return err,
     };
-    change(data_dir, &session, &folder, |all, prepared, folder| {
-        all.confirm_headers(prepared, folder, &tables)
-    })
+    let expected = pending_version_of(&val);
+    change(
+        data_dir,
+        &session,
+        &folder,
+        expected.as_deref(),
+        |all, prepared, folder| all.confirm_headers(prepared, folder, &tables),
+    )
 }
 
 /// Keeps what the user says about the listed columns.
@@ -264,9 +277,14 @@ pub(super) fn answer_columns(data_dir: &Path, body: &str) -> Reply {
         Ok(session) => session,
         Err(err) => return err,
     };
-    change(data_dir, &session, &folder, |all, prepared, _| {
-        all.answer_columns(prepared, &answers)
-    })
+    let expected = pending_version_of(&val);
+    change(
+        data_dir,
+        &session,
+        &folder,
+        expected.as_deref(),
+        |all, prepared, _| all.answer_columns(prepared, &answers),
+    )
 }
 
 /// Leaves every table in the list hidden as a whole, without asking about it again.
@@ -287,9 +305,14 @@ pub(super) fn leave_hidden(data_dir: &Path, body: &str) -> Reply {
         Ok(session) => session,
         Err(err) => return err,
     };
-    change(data_dir, &session, &folder, |all, prepared, _| {
-        all.leave_hidden(prepared, &tables)
-    })
+    let expected = pending_version_of(&val);
+    change(
+        data_dir,
+        &session,
+        &folder,
+        expected.as_deref(),
+        |all, prepared, _| all.leave_hidden(prepared, &tables),
+    )
 }
 
 /// Keeps the answers to "Are these names?" in the vault.
@@ -313,16 +336,49 @@ pub(super) fn answer_names(data_dir: &Path, body: &str) -> Reply {
         Ok(session) => session,
         Err(err) => return err,
     };
-    change(data_dir, &session, &folder, |all, prepared, _| {
-        all.answer_names(prepared, &answers).map(drop)
-    })
+    let expected = pending_version_of(&val);
+    change(
+        data_dir,
+        &session,
+        &folder,
+        expected.as_deref(),
+        |all, prepared, _| all.answer_names(prepared, &answers).map(drop),
+    )
 }
 
-/// Applies one answer, prepares the copy again, and gives what is still open.
+/// Checks a started private session for files added after the copy was made, moves ready ones in,
+/// and reports waiting files with their open questions.
+pub(super) fn added(data_dir: &Path, body: &str) -> Reply {
+    let val = match parse_body(body) {
+        Ok(val) => val,
+        Err(err) => return err,
+    };
+    let session = match session_of(&val) {
+        Ok(session) => session,
+        Err(err) => return err,
+    };
+    let _guard = match SessionGuard::acquire(data_dir, &session) {
+        Ok(guard) => guard,
+        Err(err) => return err,
+    };
+    let all = PrivateWorkspaces::new(data_dir);
+    if let Err(err) = require_existing(&all, &session) {
+        return err;
+    }
+    match all.add_new_files(&session) {
+        Ok(added) => (200, added_json(&session, &added)),
+        Err(err) => failed(err),
+    }
+}
+
+/// Applies one answer, prepares the copy again (or re-checks waiting files when a chat already
+/// exists), and gives what is still open. For waiting files, `expected` must match the current
+/// `pending_version`; otherwise nothing is saved and a conflict reply carries the new questions.
 fn change(
     data_dir: &Path,
     session: &str,
     folder: &Path,
+    expected: Option<&str>,
     answer: impl FnOnce(&PrivateWorkspaces, &Prepared, &Path) -> Result<(), Error>,
 ) -> Reply {
     let _guard = match SessionGuard::acquire(data_dir, session) {
@@ -333,15 +389,40 @@ fn change(
     if let Err(err) = require_existing(&all, session) {
         return err;
     }
-    let prepared = match all.prepare(session, folder) {
-        Ok(prepared) => prepared,
-        Err(err) => return failed(err),
-    };
-    if let Err(err) = answer(&all, &prepared, folder) {
-        return failed(err);
-    }
-    match all.prepare(session, folder) {
-        Ok(prepared) => (200, prepared_json(session, &prepared)),
+    match all.has_chat(session) {
+        Ok(true) => {
+            let added = match all.add_new_files(session) {
+                Ok(added) => added,
+                Err(err) => return failed(err),
+            };
+            let Some(pending) = added.pending.as_ref() else {
+                return (409, json_error("No new files are waiting for answers."));
+            };
+            match (added.pending_version.as_deref(), expected) {
+                (Some(current), Some(sent)) if current == sent => {}
+                _ => return stale_waiting_reply(session, &added),
+            }
+            if let Err(err) = answer(&all, pending, folder) {
+                return failed(err);
+            }
+            match all.add_new_files(session) {
+                Ok(added) => (200, added_json(session, &added)),
+                Err(err) => failed(err),
+            }
+        }
+        Ok(false) => {
+            let prepared = match all.prepare(session, folder) {
+                Ok(prepared) => prepared,
+                Err(err) => return failed(err),
+            };
+            if let Err(err) = answer(&all, &prepared, folder) {
+                return failed(err);
+            }
+            match all.prepare(session, folder) {
+                Ok(prepared) => (200, prepared_json(session, &prepared)),
+                Err(err) => failed(err),
+            }
+        }
         Err(err) => failed(err),
     }
 }
@@ -443,7 +524,7 @@ fn report_json(report: &Report) -> Value {
 }
 
 /// The things the user has to see, with the names: only for the page, never for a log.
-fn prepared_json(session: &str, prepared: &Prepared) -> String {
+fn prepared_value(prepared: &Prepared) -> Value {
     let open_columns: Vec<&str> = prepared
         .open_columns()
         .map(|one| one.name.as_str())
@@ -464,7 +545,6 @@ fn prepared_json(session: &str, prepared: &Prepared) -> String {
         }
     }
     json!({
-        "session": session,
         "work": prepared.work,
         "ready": prepared.ready,
         "unconfirmed_tables": unconfirmed,
@@ -473,5 +553,41 @@ fn prepared_json(session: &str, prepared: &Prepared) -> String {
         "names": prepared.names,
         "report": report_json(&prepared.report),
     })
-    .to_string()
+}
+
+fn prepared_json(session: &str, prepared: &Prepared) -> String {
+    let mut value = prepared_value(prepared);
+    if let Some(map) = value.as_object_mut() {
+        map.insert("session".to_owned(), json!(session));
+    }
+    value.to_string()
+}
+
+fn added_value(session: &str, added: &Added) -> Value {
+    let pending = added.pending.as_ref().map(prepared_value);
+    json!({
+        "session": session,
+        "state": added.state(),
+        "added": added.added,
+        "waiting": added.waiting,
+        "not_added": added.not_added,
+        "changed_originals": added.changed_originals,
+        "pending": pending,
+        "pending_version": added.pending_version,
+    })
+}
+
+fn added_json(session: &str, added: &Added) -> String {
+    added_value(session, added).to_string()
+}
+
+fn stale_waiting_reply(session: &str, added: &Added) -> Reply {
+    let mut value = added_value(session, added);
+    if let Some(map) = value.as_object_mut() {
+        map.insert(
+            "error".to_owned(),
+            json!("Waiting files changed. Review the updated questions and answer again."),
+        );
+    }
+    (409, value.to_string())
 }

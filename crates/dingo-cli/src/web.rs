@@ -368,6 +368,21 @@ pub(crate) fn local_request(
     path: &str,
     body: Option<&serde_json::Value>,
 ) -> Result<serde_json::Value, String> {
+    let (status, value) = local_request_raw(data_dir, method, path, body)?;
+    let ok = (200..300).contains(&status);
+    match value.get("error").and_then(serde_json::Value::as_str) {
+        Some(error) => Err(error.to_owned()),
+        None if ok => Ok(value),
+        None => Err("Dingo could not do that".to_owned()),
+    }
+}
+
+pub(crate) fn local_request_raw(
+    data_dir: &Path,
+    method: &str,
+    path: &str,
+    body: Option<&serde_json::Value>,
+) -> Result<(u16, serde_json::Value), String> {
     let failed = |err: std::io::Error| format!("Dingo cannot ask itself: {err}");
     let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(failed)?;
     let addr = listener.local_addr().map_err(failed)?;
@@ -400,16 +415,13 @@ pub(crate) fn local_request(
     let (head, body) = answer
         .split_once("\r\n\r\n")
         .ok_or("Dingo gave no answer")?;
-    let value: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
-    let ok = head
+    let status = head
         .split_whitespace()
         .nth(1)
-        .is_some_and(|status| status.starts_with('2'));
-    match value.get("error").and_then(serde_json::Value::as_str) {
-        Some(error) => Err(error.to_owned()),
-        None if ok => Ok(value),
-        None => Err("Dingo could not do that".to_owned()),
-    }
+        .and_then(|code| code.parse().ok())
+        .unwrap_or(0);
+    let value: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+    Ok((status, value))
 }
 
 /// Answers one connection on its own thread, or refuses it when too many are open.
@@ -754,6 +766,10 @@ fn handle_connection(
         }
         ("POST", Route::PrivateDelete) => {
             let (status, body) = private_sessions::delete(data_dir, &request.body);
+            respond_json(&mut stream, status, &body);
+        }
+        ("POST", Route::PrivateAdded) => {
+            let (status, body) = private_sessions::added(data_dir, &request.body);
             respond_json(&mut stream, status, &body);
         }
         ("GET", Route::Dictation) => {
@@ -1434,6 +1450,7 @@ enum Route {
     PrivateHidden,
     PrivateNames,
     PrivateDelete,
+    PrivateAdded,
     MicScript,
     Dictation,
     DictationQuiet,
@@ -1620,6 +1637,7 @@ static ROUTES: &[(&str, RouteBuilder)] = &[
     ("/api/private/hidden", |_| Some(Route::PrivateHidden)),
     ("/api/private/names", |_| Some(Route::PrivateNames)),
     ("/api/private/delete", |_| Some(Route::PrivateDelete)),
+    ("/api/private/added", |_| Some(Route::PrivateAdded)),
     ("/api/memory/:id", |p| {
         Some(Route::MemoryDetail(p[0].parse().ok()?))
     }),
@@ -11225,6 +11243,7 @@ mod tests {
             "/api/private/hidden",
             "/api/private/names",
             "/api/private/delete",
+            "/api/private/added",
         ] {
             let request = format!(
                 "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"

@@ -70,9 +70,13 @@ impl PrivateWorkspaces {
         let _busy = Busy::with(&path)?;
         let mut record = Record::read(&path, session)?;
         record.check_usable()?;
-        let vault = self.open_vault(&record.vault)?;
         let staging = self.staging(session);
         files::remove(&staging)?;
+        let work = self.work(session);
+        if files::is_folder(&work) {
+            super::added::settle_placing(&path, &work, &mut record)?;
+        }
+        let vault = self.open_vault(&record.vault)?;
         private_folder(&staging)?;
         let done = self.turn_back(session, &mut record, &vault, &staging);
         files::remove(&staging)?;
@@ -225,7 +229,11 @@ fn changed(work: &Path, record: &Record, results: &mut Results) -> Result<Vec<(E
         };
         let old = returned.and_then(|files| files.get(&file.name));
         let is_known = record.copy.get(&file.name) == Some(&hash);
-        if !is_known && !old.is_some_and(|old| old.masked == hash) {
+        let is_placing = record
+            .placing
+            .as_ref()
+            .is_some_and(|one| one.copy == file.name && one.copy_hash == hash);
+        if !is_known && !is_placing && !old.is_some_and(|old| old.masked == hash) {
             changed.push((file, hash));
         }
     }
@@ -233,7 +241,7 @@ fn changed(work: &Path, record: &Record, results: &mut Results) -> Result<Vec<(E
     Ok(changed)
 }
 
-fn changed_originals(record: &Record) -> Vec<String> {
+pub(super) fn changed_originals(record: &Record) -> Vec<String> {
     let files = record.originals.iter();
     let changed = files.filter(|(name, hash)| {
         let path = record.folder.join(name);
@@ -315,8 +323,20 @@ fn put(
             return Ok(None);
         }
     }
-    files::publish(&one.at, &folder.join(NEW), &folder.join(&name))?;
+    publish(&one.at, &folder.join(NEW), &folder.join(&name))?;
     Ok(Some((name, new)))
+}
+
+/// Writes `to` in one step inside the result folder, where `new` is owned by `results`.
+fn publish(from: &Path, new: &Path, to: &Path) -> std::io::Result<()> {
+    match fs::remove_file(new) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err),
+        _ => {}
+    }
+    let mut file = fs::File::create_new(new)?;
+    std::io::copy(&mut fs::File::open(from)?, &mut file)?;
+    file.sync_all()?;
+    fs::rename(new, to)
 }
 
 /// `a/b.csv`, `a/b (2).csv`, `a/b (3).csv` …
