@@ -9311,6 +9311,9 @@ def test_private_names_guesses_and_sections():
              example=dict(before="In", name="Ocak", after="we met.")),
         dict(name="Yeni Ad", places=1, guess="company",
              example=dict(before="Signed by", name="Yeni Ad", after="yesterday.")),
+        # Untouched in round 1 (guess person there); the new guess must win in round 2.
+        dict(name="Ahmet Yılmaz", places=5, guess="company",
+             example=dict(before="Ask", name="Ahmet Yılmaz", after="about the quote.")),
         dict(name="Kemal Aydin", places=1, guess="harmless", like="Kemal Aydın",
              example=dict(before="See", name="Kemal Aydin", after="in notes.")),
         dict(name="Kemal Aydın", places=3, guess="person",
@@ -9500,11 +9503,13 @@ def test_private_names_guesses_and_sections():
         expect(harmless_r2.locator(".private-row", has_text="Ocak")).to_have_count(1)
         expect(hidden_r2.locator(".private-row", has_text="Ocak")).to_have_count(0)
         expect(harmless_r2.locator(".private-row", has_text="Ocak").get_by_role("button", name="Not a name")).to_have_attribute("aria-pressed", "true")
+        # An untouched word takes the new guess; only a choice the user made is preserved.
+        expect(box.locator(".private-row", has_text="Ahmet Yılmaz").get_by_role("button", name="Company")).to_have_attribute("aria-pressed", "true")
         expect(hidden_r2.locator(".private-row-title", has_text="Kemal Aydın")).to_have_count(1)
         kemal_variant = hidden_r2.locator(".private-row", has_text="Kemal Aydin")
         expect(kemal_variant).to_contain_text("Perhaps the same as Kemal Aydın")
         expect(kemal_variant.get_by_role("button", name="Person")).to_have_attribute("aria-pressed", "true")
-        expect(box.locator(".private-names-foot-meta")).to_contain_text("5 hidden · 1 seen by the agent")
+        expect(box.locator(".private-names-foot-meta")).to_contain_text("6 hidden · 1 seen by the agent")
         box.get_by_role("button", name="Save answers").click()
         expect(box).to_contain_text("The copy the agent sees")
         assert sent[-1] == [
@@ -9512,6 +9517,7 @@ def test_private_names_guesses_and_sections():
             dict(name="Vega Lojistik", answer="company"),
             dict(name="Ocak", answer="harmless"),
             dict(name="Yeni Ad", answer="company"),
+            dict(name="Ahmet Yılmaz", answer="company"),
             dict(name="Kemal Aydin", answer="person"),
             dict(name="Kemal Aydın", answer="person"),
         ], sent[-1]
