@@ -11,9 +11,6 @@ use crate::trust::sha256_hex;
 /// Files by their path inside a folder, with `/` between its parts, and the SHA-256 of each.
 pub(super) type Hashes = BTreeMap<String, String>;
 
-/// Temporary place for a new file while it is written atomically.
-pub(super) const NEW: &str = ".dingo-yeni";
-
 /// Something in a folder that is no folder to look into.
 pub(super) struct Entry {
     /// The path inside the folder, with `/` between its parts.
@@ -181,16 +178,63 @@ pub(super) fn copy(from: &Path, to: &Path) -> io::Result<()> {
     set_mode(to, 0o600)
 }
 
-/// Writes `to` in one step, as the user's other files are written. `new` is a free place beside.
-pub(super) fn publish(from: &Path, new: &Path, to: &Path) -> io::Result<()> {
-    match fs::remove_file(new) {
-        Err(err) if err.kind() != ErrorKind::NotFound => return Err(err),
-        _ => {}
+/// Writes `from` to `to` without deleting or overwriting anything. `temp` must not exist yet and
+/// is created exclusively in the same folder as `work`. If the final move fails, `temp` is removed.
+pub(super) fn publish_no_replace(from: &Path, temp: &Path, to: &Path) -> io::Result<()> {
+    let mut file = fs::File::create_new(temp)?;
+    let copied = io::copy(&mut fs::File::open(from)?, &mut file).and_then(|_| file.sync_all());
+    drop(file);
+    if let Err(err) = copied {
+        let _ = fs::remove_file(temp);
+        return Err(err);
     }
-    let mut file = fs::File::create_new(new)?;
-    io::copy(&mut fs::File::open(from)?, &mut file)?;
-    file.sync_all()?;
-    fs::rename(new, to)
+    if let Err(err) = move_no_replace(temp, to) {
+        let _ = fs::remove_file(temp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Moves `from` to `to` atomically, refusing to replace anything at `to`.
+#[cfg(target_os = "macos")]
+pub(super) fn move_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let from = std::ffi::CString::new(from.as_os_str().as_bytes())?;
+    let to = std::ffi::CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: both strings are NUL-terminated and live through the call.
+    if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Moves `from` to `to` atomically, refusing to replace anything at `to`.
+#[cfg(target_os = "linux")]
+pub(super) fn move_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let from = std::ffi::CString::new(from.as_os_str().as_bytes())?;
+    let to = std::ffi::CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: both strings are NUL-terminated and live through the call.
+    if unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    } == -1
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Moves `from` to `to` without replacing anything at `to`.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub(super) fn move_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    fs::hard_link(from, to)?;
+    fs::remove_file(from)
 }
 
 /// Puts a link that leads nowhere at `to`. Masking names links as left out and never reads them.

@@ -45,9 +45,28 @@ pub(super) struct Record {
     /// The files of the copy before an agent saw it.
     pub copy: Hashes,
     pub results: Option<ResultFolder>,
-    /// Files being moved into the copy before they are recorded in `originals` and `copy`.
+    /// Batch of new files being placed into the copy before `originals` and `copy` are updated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adding: Option<AddingBatch>,
+}
+
+/// All-or-nothing journal for a batch of new files entering the copy.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct AddingBatch {
+    /// Unique temp file names created inside `work` for this batch.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub adding: Vec<AddingFile>,
+    pub temps: Vec<String>,
+    /// Parent directories that did not exist before this batch created them (relative to `work`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dirs: Vec<String>,
+    /// Rules TOML applied once the batch commits; kept out of `record.rules` until then.
+    pub rules: String,
+    /// Files belonging to this batch.
+    pub files: Vec<AddingFile>,
+    /// False while files are still being placed (recovery rolls back); true once every file has
+    /// landed in `work` (recovery finishes promoting them into `originals` and `copy`).
+    pub committed: bool,
 }
 
 /// A new file staged to enter the copy, kept until `originals` and `copy` are updated.
@@ -113,7 +132,7 @@ impl Record {
             originals: Hashes::new(),
             copy: Hashes::new(),
             results: None,
-            adding: Vec::new(),
+            adding: None,
         })
     }
 

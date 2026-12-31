@@ -16,10 +16,13 @@ use std::path::{Path, PathBuf};
 use dingo_mask::names;
 use dingo_mask::{Existing, Rules, Vault, RULES_FILE};
 
-use super::files::{self, Entry, NEW};
-use super::record::{AddingFile, Record};
+use super::files::{self, Entry};
+use super::record::{AddingBatch, AddingFile, Record};
 use super::results::changed_originals;
 use super::{private_folder, step, Busy, Error, Prepared, PrivateWorkspaces, Result, RESULTS};
+
+/// Prefix for unique temporary files created inside `work` while placing an added batch.
+const TEMP_PREFIX: &str = ".dingo-ek-";
 
 /// What happened when checking the real folder for files added after the copy was made.
 #[derive(Clone, Default)]
@@ -127,24 +130,101 @@ impl PrivateWorkspaces {
         done
     }
 
+    /// Rolls back an uncommitted batch or promotes a committed batch so recovery never leaves the
+    /// copy half-updated. Only touches verified files, unique temp names, and empty directories
+    /// created by this batch.
     fn reconcile_adding(&self, path: &Path, work: &Path, record: &mut Record) -> Result<()> {
-        let stale_temp = work.join(NEW);
-        if files::is_there(&stale_temp) {
-            let _ = files::remove(&stale_temp);
-        }
-        if record.adding.is_empty() {
+        let Some(batch) = record.adding.as_ref() else {
             return Ok(());
+        };
+        if batch.committed {
+            self.promote_batch(path, work, record)?;
+        } else {
+            self.rollback_batch(path, work, record)?;
         }
-        for one in std::mem::take(&mut record.adding) {
+        Ok(())
+    }
+
+    fn rollback_batch(&self, path: &Path, work: &Path, record: &mut Record) -> Result<()> {
+        let Some(batch) = record.adding.take() else {
+            return Ok(());
+        };
+        for temp in &batch.temps {
+            if !temp.starts_with(TEMP_PREFIX) {
+                continue;
+            }
+            let target = work.join(temp);
+            if fs::symlink_metadata(&target).is_ok_and(|meta| meta.is_file()) {
+                let _ = fs::remove_file(&target);
+            }
+        }
+        for one in &batch.files {
+            if record.copy.contains_key(&one.copy) {
+                continue;
+            }
             let target = work.join(&one.copy);
-            let landed = fs::symlink_metadata(&target).is_ok_and(|meta| meta.is_file())
+            let is_ours = fs::symlink_metadata(&target).is_ok_and(|meta| meta.is_file())
                 && files::hash(&target).is_ok_and(|now| now == one.copy_hash);
-            if landed {
+            if is_ours {
+                let _ = fs::remove_file(&target);
+            }
+        }
+        for dir in batch.dirs.iter().rev() {
+            let _ = fs::remove_dir(work.join(dir));
+        }
+        record.save(path)
+    }
+
+    fn promote_batch(&self, path: &Path, work: &Path, record: &mut Record) -> Result<Vec<String>> {
+        let Some(batch) = record.adding.take() else {
+            return Ok(Vec::new());
+        };
+        for temp in &batch.temps {
+            if !temp.starts_with(TEMP_PREFIX) {
+                continue;
+            }
+            let target = work.join(temp);
+            if fs::symlink_metadata(&target).is_ok_and(|meta| meta.is_file()) {
+                let _ = fs::remove_file(&target);
+            }
+        }
+        let mut promoted = Vec::with_capacity(batch.files.len());
+        let all_present = batch.files.iter().all(|one| {
+            let target = work.join(&one.copy);
+            fs::symlink_metadata(&target).is_ok_and(|meta| meta.is_file())
+                && files::hash(&target).is_ok_and(|now| now == one.copy_hash)
+        });
+        if all_present {
+            for one in batch.files {
+                promoted.push(one.original.clone());
                 record.originals.insert(one.original, one.original_hash);
                 record.copy.insert(one.copy, one.copy_hash);
             }
+            record.rules = batch.rules;
+            record.save(path)?;
+        } else {
+            // Put it back so rollback removes only files belonging to this batch.
+            record.adding = Some(AddingBatch {
+                committed: false,
+                ..batch
+            });
+            self.rollback_batch(path, work, record)?;
         }
-        record.save(path)
+        Ok(promoted)
+    }
+
+    #[cfg(test)]
+    pub(super) fn recover_adding(&self, session: &str) -> Result<()> {
+        let path = self.record_path(session)?;
+        let _no_turn = self.stop_turns(session)?;
+        let _busy = Busy::with(&path)?;
+        let mut record = Record::read(&path, session)?;
+        record.check_usable()?;
+        let work = self.work(session);
+        if !files::is_folder(&work) {
+            return Err(Error::NoCopy);
+        }
+        self.reconcile_adding(&path, &work, &mut record)
     }
 
     fn stage_and_commit(
@@ -338,55 +418,77 @@ impl PrivateWorkspaces {
 
         step();
         if !accepted.is_empty() {
-            record.adding = accepted
-                .iter()
-                .map(|one| AddingFile {
-                    original: one.original.clone(),
-                    original_hash: one.original_hash.clone(),
-                    copy: one.copy.clone(),
-                    copy_hash: one.copy_hash.clone(),
-                })
-                .collect();
-            record.rules = rules.to_toml()?;
+            let mut temps = Vec::with_capacity(accepted.len());
+            for _ in &accepted {
+                temps.push(free_temp(work));
+            }
+            record.adding = Some(AddingBatch {
+                temps: temps.clone(),
+                dirs: Vec::new(),
+                rules: rules.to_toml()?,
+                files: accepted
+                    .iter()
+                    .map(|one| AddingFile {
+                        original: one.original.clone(),
+                        original_hash: one.original_hash.clone(),
+                        copy: one.copy.clone(),
+                        copy_hash: one.copy_hash.clone(),
+                    })
+                    .collect(),
+                committed: false,
+            });
             record.save(path)?;
             step();
 
-            for one in &accepted {
-                if !can_place(work, &one.copy, &BTreeSet::new()) {
-                    added.not_added.push((
-                        one.original.clone(),
-                        "a file with this name is already in the copy".to_owned(),
-                    ));
-                    continue;
-                }
-                let target = work.join(&one.copy);
-                if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                files::publish(&one.staged, &work.join(NEW), &target)?;
-                step();
+            let placed = self.place_batch(path, work, record, &accepted, &temps);
+            if let Err(err) = placed {
+                let _ = self.rollback_batch(path, work, record);
+                return Err(err);
             }
-
-            let mut promoted = Vec::new();
-            for one in std::mem::take(&mut record.adding) {
-                let target = work.join(&one.copy);
-                let landed = fs::symlink_metadata(&target).is_ok_and(|meta| meta.is_file())
-                    && files::hash(&target).is_ok_and(|now| now == one.copy_hash);
-                if landed {
-                    promoted.push(one.original.clone());
-                    record.originals.insert(one.original, one.original_hash);
-                    record.copy.insert(one.copy, one.copy_hash);
-                }
+            if let Some(batch) = record.adding.as_mut() {
+                batch.committed = true;
             }
             record.save(path)?;
             step();
-            added.added = promoted;
+
+            added.added = self.promote_batch(path, work, record)?;
+            step();
         }
 
         added.added.sort();
         added.waiting.sort();
         added.not_added.sort();
         Ok(added)
+    }
+
+    fn place_batch(
+        &self,
+        path: &Path,
+        work: &Path,
+        record: &mut Record,
+        accepted: &[Staged],
+        temps: &[String],
+    ) -> Result<()> {
+        for (one, temp) in accepted.iter().zip(temps) {
+            if !can_place(work, &one.copy, &BTreeSet::new()) {
+                return Err(Error::Io(std::io::Error::new(
+                    ErrorKind::AlreadyExists,
+                    "a file with this name is already in the copy",
+                )));
+            }
+            let created = ensure_parents(path, work, record, &one.copy)?;
+            if !created {
+                return Err(Error::Io(std::io::Error::new(
+                    ErrorKind::AlreadyExists,
+                    "something else is in the place of a folder in the copy",
+                )));
+            }
+            let temp_path = work.join(temp);
+            let target = work.join(&one.copy);
+            files::publish_no_replace(&one.staged, &temp_path, &target)?;
+            step();
+        }
+        Ok(())
     }
 
     fn build_pending(
@@ -453,7 +555,7 @@ fn is_table(name: &str) -> bool {
 
 /// Never overwrite or delete anything in the copy, and never walk through a non-directory parent.
 fn can_place(work: &Path, name: &str, planned: &BTreeSet<String>) -> bool {
-    if name.is_empty() || name == NEW || planned.contains(name) {
+    if name.is_empty() || name.starts_with(TEMP_PREFIX) || planned.contains(name) {
         return false;
     }
     if files::is_there(&work.join(name)) {
@@ -469,6 +571,44 @@ fn can_place(work: &Path, name: &str, planned: &BTreeSet<String>) -> bool {
         }
     }
     true
+}
+
+/// Creates missing parent directories one component at a time without following symlinks, and
+/// records each newly created directory in `record.adding.dirs` before creating it so rollback can
+/// remove it if still empty.
+fn ensure_parents(path: &Path, work: &Path, record: &mut Record, name: &str) -> Result<bool> {
+    let Some(dir) = Path::new(name).parent() else {
+        return Ok(true);
+    };
+    let mut rel = PathBuf::new();
+    for part in dir.components() {
+        rel.push(part);
+        let abs = work.join(&rel);
+        if files::is_there(&abs) {
+            if !files::is_folder(&abs) {
+                return Ok(false);
+            }
+            continue;
+        }
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if let Some(batch) = record.adding.as_mut() {
+            if !batch.dirs.contains(&rel_str) {
+                batch.dirs.push(rel_str);
+                record.save(path)?;
+            }
+        }
+        fs::create_dir(&abs)?;
+    }
+    Ok(true)
+}
+
+fn free_temp(work: &Path) -> String {
+    loop {
+        let name = format!("{TEMP_PREFIX}{}", uuid::Uuid::new_v4().simple());
+        if !files::is_there(&work.join(&name)) {
+            return name;
+        }
+    }
 }
 
 fn count_files(count: usize) -> String {

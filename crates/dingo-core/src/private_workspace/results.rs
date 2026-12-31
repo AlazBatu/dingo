@@ -8,13 +8,15 @@ use std::path::{Path, PathBuf};
 use dingo_mask::{unmask, Existing, Rules, Vault};
 use serde::{Deserialize, Serialize};
 
-use super::files::{self, Entry, NEW};
+use super::files::{self, Entry};
 use super::record::{Record, ResultFolder, Returned};
 use super::{private_folder, step, Busy, Error, PrivateWorkspaces, Result, RESULTS};
 use crate::clock;
 
 /// At the end of the name of a result folder while files are written into it.
 const UNFINISHED: &str = " (yarım)";
+/// The place for a new file in the result folder until it is complete.
+const NEW: &str = ".dingo-yeni";
 
 /// What came back from the copy. It has real names of files.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -210,7 +212,11 @@ fn changed(work: &Path, record: &Record, results: &mut Results) -> Result<Vec<(E
             continue;
         }
         // The Finder makes it when the user looks at the copy.
-        if file.path.ends_with(".DS_Store") || file.name == NEW {
+        let is_adding_temp = record
+            .adding
+            .as_ref()
+            .is_some_and(|batch| batch.temps.iter().any(|temp| temp == &file.name));
+        if file.path.ends_with(".DS_Store") || is_adding_temp {
             continue;
         }
         let hash = match files::hash(&file.path) {
@@ -223,10 +229,12 @@ fn changed(work: &Path, record: &Record, results: &mut Results) -> Result<Vec<(E
         };
         let old = returned.and_then(|files| files.get(&file.name));
         let is_known = record.copy.get(&file.name) == Some(&hash);
-        let is_adding = record
-            .adding
-            .iter()
-            .any(|one| one.copy == file.name && one.copy_hash == hash);
+        let is_adding = record.adding.as_ref().is_some_and(|batch| {
+            batch
+                .files
+                .iter()
+                .any(|one| one.copy == file.name && one.copy_hash == hash)
+        });
         if !is_known && !is_adding && !old.is_some_and(|old| old.masked == hash) {
             changed.push((file, hash));
         }
@@ -317,8 +325,20 @@ fn put(
             return Ok(None);
         }
     }
-    files::publish(&one.at, &folder.join(NEW), &folder.join(&name))?;
+    publish(&one.at, &folder.join(NEW), &folder.join(&name))?;
     Ok(Some((name, new)))
+}
+
+/// Writes `to` in one step inside the result folder, where `new` is owned by `results`.
+fn publish(from: &Path, new: &Path, to: &Path) -> std::io::Result<()> {
+    match fs::remove_file(new) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err),
+        _ => {}
+    }
+    let mut file = fs::File::create_new(new)?;
+    std::io::copy(&mut fs::File::open(from)?, &mut file)?;
+    file.sync_all()?;
+    fs::rename(new, to)
 }
 
 /// `a/b.csv`, `a/b (2).csv`, `a/b (3).csv` …
