@@ -512,3 +512,102 @@ fn newline_after_tax_id_does_not_swallow_next_line_digit() {
     assert!(!masked.contains("123 456 7890"), "{masked}");
     assert_round_trip(&desk);
 }
+
+#[test]
+fn valid_ids_and_ips_in_csv_and_prose_are_masked() {
+    let desk = Desk::new(RULES);
+    let text = "\
+10000000146,05321234567
+10000000146 müşteri kaydı güncellendi
+TC: 10000000147 kişi bilgisi
+Vergi No: 1234567890,50
+192.168.1.42,8080
+uygulama 10.0.0.15 adresine bağlanır
+node 10.0.0.12
+kural: 192.168.1.10
+sürüm: 192.168.1.25
+Sunucu V: 172.16.0.5
+Sözleşme No: SZ-2026-0412 yıllık bakım
+Poliçe No: POL/2026-991 dönem yenileme
+";
+    desk.write("real/a.txt", text);
+    desk.mask();
+    let masked = desk.text("masked/a.txt");
+    for leaked in [
+        "10000000146",
+        "05321234567",
+        "10000000147",
+        "1234567890",
+        "192.168.1.42",
+        "10.0.0.15",
+        "10.0.0.12",
+        "192.168.1.10",
+        "192.168.1.25",
+        "172.16.0.5",
+        "SZ-2026-0412",
+        "POL/2026-991",
+    ] {
+        assert!(!masked.contains(leaked), "leaked {leaked} in:\n{masked}");
+    }
+    assert!(masked.contains(",8080\n"), "{masked}");
+    assert!(masked.contains("yıllık bakım"), "{masked}");
+    assert_round_trip(&desk);
+}
+
+#[test]
+fn spaced_codes_are_masked_completely() {
+    let desk = Desk::new(RULES);
+    let text = "\
+Cari Kodu: 120 01 0042
+Sözleşme No: SZ 2026 04 12
+Sözleşme No: 2026 KRM 0089
+Sözleşme No: SZ - 2026 / 0412
+Müşteri Kodu: C 44 210
+Müşteri Kodu: MST 88 412
+Hesap No: 1234 56 78
+120 01 0042 kodlu cari
+1234 5678 nolu hesap
+SZ 2026 0412 nolu sözleşme
+2026 KRM 0089 nolu sözleşme
+C 44 210 kodlu müşteri
+SZ - 2026 / 0412 nolu sözleşme
+Sipariş No: 12345 01.01.2026 tarihinde
+Sözleşme No: SZ-2026/0412 - Ankara şubesi
+";
+    desk.write("real/a.txt", text);
+    desk.mask();
+    let masked = desk.text("masked/a.txt");
+    for leaked in [
+        "120", "0042", "SZ 2026", "04 12", "KRM", "0089", "0412", "44 210", "MST", "88 412",
+        "1234", "56 78", "5678", "12345",
+    ] {
+        assert!(!masked.contains(leaked), "leaked {leaked} in:\n{masked}");
+    }
+    assert!(masked.contains("01.01.2026 tarihinde"), "{masked}");
+    assert!(masked.contains("Ankara şubesi"), "{masked}");
+    assert_round_trip(&desk);
+}
+
+#[test]
+fn ordinary_dates_after_clues_or_month_abbrevs_stay_open() {
+    let desk = Desk::new(RULES);
+    let text = "\
+Sözleşme: 01.01.2026
+Sözleşme No: 15.03.2026
+Sipariş: 14.03.2026
+Poliçe: 01/06/2026
+Müşteri: 10.05.2026
+Cari: 31.12.2026
+Cari Hesap: 31.12.2026
+Sözleşme: 2026-01-15
+Sözleşme: 15.03.26
+Vergi: 01/01/2026
+VKN: 15.03.2026
+VKN: 2026-03-15
+Kod listesinde 05MAY26 ve 15 MAY 202 yer alır.
+";
+    desk.write("real/a.txt", text);
+    desk.mask();
+    let masked = desk.text("masked/a.txt");
+    assert_eq!(masked, text, "date false positive found:\n{masked}");
+}

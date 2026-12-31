@@ -80,19 +80,18 @@ const NOT_PLATE_LETTERS: &[&str] = &[
     "FAQ", "FEB", "FPS", "GB", "GBP", "GPU", "GR", "GUN", "HAZ", "HDD", "HF", "HP", "HR", "HZ",
     "ID", "INV", "IP", "IT", "JAN", "JPG", "JUL", "JUN", "KAS", "KB", "KDV", "KG", "KM", "KOD",
     "KPI", "KT", "KV", "KVA", "LAN", "LB", "LBS", "LOT", "LT", "MAH", "MAR", "MAX", "MB", "MH",
-    "MIN", "ML", "MLY", "MM", "MN", "MS", "MT", "NIS", "NO", "NOV", "NUM", "OCA", "OCT", "OK",
-    "ORD", "OTP", "OTV", "OZ", "OZS", "PCS", "PDF", "PIN", "PK", "PM", "PNG", "PO", "POS", "PPT",
-    "PR", "PS", "PSI", "PT", "PX", "QTY", "RAM", "REF", "REV", "ROI", "RPM", "SA", "SDK", "SEP",
-    "SET", "SGK", "SK", "SKU", "SLA", "SMS", "SN", "SQL", "SS", "SSD", "SSH", "SSL", "ST", "SUB",
-    "SVG", "TAX", "TB", "TC", "TEM", "TL", "TLS", "TRY", "TV", "TXT", "URL", "USB", "USD", "VA",
-    "VAT", "VD", "VER", "VKN", "XLS", "XML", "YIL", "ZIP",
+    "MIN", "ML", "MLY", "MM", "MN", "MS", "MT", "MAY", "NIS", "NO", "NOV", "NUM", "OCA", "OCT",
+    "OK", "ORD", "OTP", "OTV", "OZ", "OZS", "PCS", "PDF", "PIN", "PK", "PM", "PNG", "PO", "POS",
+    "PPT", "PR", "PS", "PSI", "PT", "PX", "QTY", "RAM", "REF", "REV", "ROI", "RPM", "SA", "SDK",
+    "SEP", "SET", "SGK", "SK", "SKU", "SLA", "SMS", "SN", "SQL", "SS", "SSD", "SSH", "SSL", "ST",
+    "SUB", "SVG", "TAX", "TB", "TC", "TEM", "TL", "TLS", "TRY", "TV", "TXT", "URL", "USB", "USD",
+    "VA", "VAT", "VD", "VER", "VKN", "XLS", "XML", "YIL", "ZIP",
 ];
 
 /// Words before a bare `x.x.x.x` that mark a software version or document clause, not an IP.
 const NOT_IP_PREV_WORDS: &[&str] = &[
-    "adim", "app", "asama", "bolum", "build", "cli", "derleme", "ek", "fikra", "kural", "madde",
-    "node", "paket", "release", "rev", "revizyon", "sdk", "senaryo", "seviye", "surum", "uygulama",
-    "v", "ver", "version", "versiyon",
+    "bolum", "build", "derleme", "fikra", "madde", "release", "rev", "revizyon", "surum", "v",
+    "ver", "version", "versiyon",
 ];
 
 /// Words before a bare spaced plate that mark a clause, address, model or code, not a plate.
@@ -527,14 +526,14 @@ fn network_and_code_spans(text: &str, add: &mut impl FnMut(Range<usize>, &str)) 
             if before == Some('.') {
                 continue;
             }
-            // Skip software versions like `v1.2.3.4`, `V 1.2.3.4`, `sürüm 1.2.3.4` or `madde 1.2.3.4`.
-            if text[end..].starts_with(',')
-                && text[end + 1..].starts_with(|c: char| c.is_ascii_digit())
-            {
+            // Skip software versions like `v1.2.3.4`, `V 1.2.3.4`, `sürüm 1.2.3.4` or `madde 1.2.3.4`,
+            // while keeping CSV rows (`192.168.1.42,8080`) and obvious RFC1918/loopback IPs masked.
+            if followed_by_decimal_currency(text, end) {
                 continue;
             }
-            let before_trimmed = text[..start].trim_end_matches([' ', ':', '.', '\u{a0}']);
-            if before_trimmed.ends_with(['v', 'V']) {
+            let is_private_or_large_ip = is_private_or_large_ipv4(found.as_str());
+            let before_trimmed = text[..start].trim_end_matches([' ', '\u{a0}']);
+            if !is_private_or_large_ip && before_trimmed.ends_with(['v', 'V']) {
                 let prev = before_trimmed[..before_trimmed.len() - 1]
                     .chars()
                     .next_back();
@@ -542,9 +541,11 @@ fn network_and_code_spans(text: &str, add: &mut impl FnMut(Range<usize>, &str)) 
                     continue;
                 }
             }
-            if let Some(prev_word) = prev_word_folded(text, start) {
-                if NOT_IP_PREV_WORDS.contains(&prev_word.as_str()) {
-                    continue;
+            if !is_private_or_large_ip {
+                if let Some(prev_word) = prev_word_folded(text, start) {
+                    if NOT_IP_PREV_WORDS.contains(&prev_word.as_str()) {
+                        continue;
+                    }
                 }
             }
             add(found.range(), IP);
@@ -756,7 +757,7 @@ fn tckn_end(text: &str, at: usize) -> Option<usize> {
     {
         return None;
     }
-    if followed_by_unit(text, end) {
+    if followed_by_amount_unit(text, end) {
         return None;
     }
     Some(end)
@@ -958,7 +959,7 @@ fn phone(text: &str, at: usize) -> Option<Range<usize>> {
     let has_plus = before.ends_with('+');
     let length = turkish_length(digits).or_else(|| foreign_length(digits, has_plus))?;
     let end = digits[length - 1].end;
-    if followed_by_unit(text, end) {
+    if followed_by_amount_unit(text, end) {
         return None;
     }
     let mut start = if has_plus { before.len() - 1 } else { at };
@@ -2044,7 +2045,7 @@ fn read_post_id(
     let mut has_sep = false;
 
     loop {
-        if steps >= 8 {
+        if steps >= 10 {
             break;
         }
         let raw = &text[tokens[k].range.clone()];
@@ -2064,21 +2065,54 @@ fn read_post_id(
             break;
         }
         let between = &text[tokens[k - 1].range.end..tokens[k].range.start];
-        if matches!(between, "-" | "/" | "." | "_") {
+        let trimmed_between = between.trim_matches([' ', '\u{a0}', '\u{202f}']);
+        if !between.contains(['\n', '\r'])
+            && between.len() <= 3
+            && matches!(trimmed_between, "-" | "/" | "." | "_")
+        {
             has_sep = true;
             k -= 1;
             continue;
         }
-        // Allow a single space only when the left token is a short uppercase prefix (`C 44210`).
-        if between == " " && has_digit {
+        // Allow spaces across digit groups (`120 01 0042`, `1234 5678`) and short uppercase code
+        // segments (`C 44 210`, `SZ 2026 0412`, `2026 KRM 0089`).
+        let is_space = !between.is_empty()
+            && between
+                .chars()
+                .all(|c| matches!(c, ' ' | '\u{a0}' | '\u{202f}'));
+        if is_space && has_digit && between.len() <= 2 {
             let left_raw = &text[tokens[k - 1].range.clone()];
-            let left_is_prefix = !left_raw.is_empty()
+            let left_folded = tokens[k - 1].folded.as_str();
+            let left_is_digits =
+                left_raw.len() >= 2 && left_raw.chars().all(|c| ascii_digit(c).is_some());
+            let left_is_upper_prefix = !left_raw.is_empty()
                 && left_raw.chars().count() <= 4
                 && left_raw.chars().all(|c| {
                     c.is_ascii_uppercase() || matches!(c, 'Ç' | 'Ğ' | 'İ' | 'Ö' | 'Ş' | 'Ü')
+                })
+                && !matches!(
+                    left_folded,
+                    "no" | "nr"
+                        | "id"
+                        | "kod"
+                        | "ref"
+                        | "tl"
+                        | "usd"
+                        | "eur"
+                        | "gbp"
+                        | "kdv"
+                        | "ok"
+                );
+            let right_is_digit_chunk =
+                raw.len() >= 2 && raw.chars().all(|c| ascii_digit(c).is_some());
+            let right_is_upper_chunk = raw.chars().count() <= 4
+                && raw.chars().all(|c| {
+                    c.is_ascii_uppercase() || matches!(c, 'Ç' | 'Ğ' | 'İ' | 'Ö' | 'Ş' | 'Ü')
                 });
-            let right_digits = raw.bytes().take_while(u8::is_ascii_digit).count();
-            if left_is_prefix && right_digits >= 3 {
+            if (left_is_digits && (right_is_digit_chunk || right_is_upper_chunk))
+                || (left_is_upper_prefix && right_is_digit_chunk)
+                || (left_is_upper_prefix && right_is_upper_chunk && has_digit)
+            {
                 has_sep = true;
                 k -= 1;
                 continue;
@@ -2617,7 +2651,11 @@ fn read_digit_value(
             break;
         }
     }
-    if digits < min_digits || real_digits < 2 || followed_by_unit(text, end) {
+    if digits < min_digits
+        || real_digits < 2
+        || followed_by_amount_unit(text, end)
+        || is_calendar_date(&text[start..end])
+    {
         return None;
     }
     // Avoid grabbing a word whose trailing letter happened to be `o`.
@@ -3015,6 +3053,7 @@ fn read_id_value(
 ) -> Option<Range<usize>> {
     let rest = &text[start..];
     let mut digits = 0usize;
+    let mut letters = 0usize;
     let mut chars = 0usize;
     let mut gap = 0usize;
     let mut i = 0usize;
@@ -3029,6 +3068,7 @@ fn read_id_value(
         } else if c.is_ascii_alphabetic() || matches!(c, '_' | 'Ç' | 'Ğ' | 'İ' | 'Ö' | 'Ş' | 'Ü')
         {
             gap = 0;
+            letters += 1;
             chars += 1;
             i += c.len_utf8();
             end = start + i;
@@ -3038,17 +3078,93 @@ fn read_id_value(
             }
             gap += 1;
             i += c.len_utf8();
-        } else if c == ' ' && gap == 0 && chars < 20 {
-            // Keep space-separated fragments like `C 44210` or `SZ 2026/0412` when followed by 3+ digits.
-            let after_space = &rest[i + 1..];
-            let next_digits = after_space.bytes().take_while(u8::is_ascii_digit).count();
-            let valid_prefix = digits > 0 || (1..=4).contains(&chars);
-            if valid_prefix && next_digits >= 3 {
-                gap += 1;
-                i += 1;
-            } else {
+        } else if matches!(c, ' ' | '\u{a0}' | '\u{202f}') && gap == 0 && chars < 32 {
+            let after_space = &rest[i + c.len_utf8()..];
+            let trimmed_after = after_space.trim_start_matches([' ', '\u{a0}', '\u{202f}']);
+            let sep_len = after_space.len() - trimmed_after.len();
+            // Spaced separator like `SZ - 2026 / 0412` (never swallow prose like ` - Ankara`).
+            if let Some(sep) = trimmed_after
+                .chars()
+                .next()
+                .filter(|&s| matches!(s, '-' | '/'))
+            {
+                let after_sep =
+                    trimmed_after[sep.len_utf8()..].trim_start_matches([' ', '\u{a0}', '\u{202f}']);
+                let next_ok = if after_sep
+                    .chars()
+                    .next()
+                    .is_some_and(|n| ascii_digit(n).is_some())
+                {
+                    !starts_with_calendar_date(after_sep)
+                } else {
+                    let ul = after_sep
+                        .chars()
+                        .take_while(|ch| {
+                            ch.is_ascii_uppercase()
+                                || matches!(ch, 'Ç' | 'Ğ' | 'İ' | 'Ö' | 'Ş' | 'Ü')
+                        })
+                        .map(char::len_utf8)
+                        .sum::<usize>();
+                    let uc = after_sep[..ul].chars().count();
+                    (1..=4).contains(&uc)
+                        && after_sep[ul..].starts_with(['-', '/', '.', ' ', '\u{a0}'])
+                };
+                if next_ok {
+                    gap += 1;
+                    i += c.len_utf8()
+                        + sep_len
+                        + sep.len_utf8()
+                        + (trimmed_after.len() - sep.len_utf8() - after_sep.len());
+                    continue;
+                }
+            }
+            // Do not absorb a trailing calendar date (`Sipariş No: 12345 01.01.2026`).
+            if starts_with_calendar_date(after_space) {
                 break;
             }
+            // Cross spaces into 2+ digit chunks unless immediately followed by a unit/year word.
+            let next_digits = after_space.bytes().take_while(u8::is_ascii_digit).count();
+            if next_digits >= 2 && (digits > 0 || (1..=4).contains(&chars)) {
+                let next_char = after_space.as_bytes().get(next_digits);
+                let chunk_is_boundary = next_char.is_none_or(|b| !b.is_ascii_alphabetic());
+                if chunk_is_boundary
+                    && !followed_by_unit(text, start + i + c.len_utf8() + next_digits)
+                {
+                    gap += 1;
+                    i += c.len_utf8();
+                    continue;
+                }
+            }
+            // Cross spaces into short uppercase code segments (`2026 KRM 0089`, `POL TR 2026 991`).
+            let upper_len = after_space
+                .chars()
+                .take_while(|ch| {
+                    ch.is_ascii_uppercase() || matches!(ch, 'Ç' | 'Ğ' | 'İ' | 'Ö' | 'Ş' | 'Ü')
+                })
+                .map(char::len_utf8)
+                .sum::<usize>();
+            let upper_chars = after_space[..upper_len].chars().count();
+            if (1..=4).contains(&upper_chars) {
+                let after_upper = &after_space[upper_len..];
+                let folded_upper = fold::loose(&after_space[..upper_len]);
+                let continues_code = !matches!(
+                    folded_upper.as_str(),
+                    "tl" | "try" | "usd" | "eur" | "gbp" | "kdv" | "ok"
+                ) && (after_upper.starts_with(['-', '/', '.'])
+                    || (after_upper.starts_with([' ', '\u{a0}'])
+                        && after_upper
+                            .trim_start_matches([' ', '\u{a0}'])
+                            .bytes()
+                            .take_while(u8::is_ascii_digit)
+                            .count()
+                            >= 2));
+                if continues_code {
+                    gap += 1;
+                    i += c.len_utf8();
+                    continue;
+                }
+            }
+            break;
         } else {
             break;
         }
@@ -3057,14 +3173,22 @@ fn read_id_value(
         }
     }
     let min_digits = if has_colon_or_eq { 2 } else { 3 };
-    if digits < min_digits || chars < 3 || followed_by_unit(text, end) {
+    if digits < min_digits || chars < 3 {
+        return None;
+    }
+    let slice = &text[start..end];
+    if is_calendar_date(slice) {
+        return None;
+    }
+    // Only apply unit filtering to purely numeric matches so codes like `SZ-2026-0412 yıllık` stay masked.
+    if letters == 0 && followed_by_unit(text, end) {
         return None;
     }
     // Reject bare Turkish years like `2025` or `2026` unless introduced by `no`/`kodu`/`numarası`.
     if (!has_colon_or_eq || !has_no_word)
         && digits == 4
         && chars == 4
-        && matches!(&text[start..end], s if s.starts_with("19") || s.starts_with("20"))
+        && matches!(slice, s if s.starts_with("19") || s.starts_with("20"))
     {
         return None;
     }
@@ -3259,13 +3383,101 @@ fn prev_word_folded(text: &str, start: usize) -> Option<String> {
     (!word.is_empty()).then(|| fold::loose(word))
 }
 
-fn followed_by_unit(text: &str, end: usize) -> bool {
+fn is_private_or_large_ipv4(ip: &str) -> bool {
+    let Ok(addr) = ip.parse::<std::net::Ipv4Addr>() else {
+        return false;
+    };
+    let [a, b, c, d] = addr.octets();
+    addr.is_private()
+        || addr.is_loopback()
+        || addr.is_link_local()
+        || a >= 100
+        || b >= 100
+        || c >= 100
+        || d >= 100
+}
+
+fn parse_calendar_date_prefix(s: &str) -> Option<usize> {
+    static DATE_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
+        regex(
+            r"^(?:(\d{1,2})([./-])(\d{1,2})([./-])(\d{2}|\d{4})|(\d{4})([./-])(\d{1,2})([./-])(\d{1,2}))\b",
+        )
+    });
+    let bounded = bounded_prefix(s, 16);
+    let caps = DATE_PREFIX_RE.captures(bounded)?;
+    let whole = caps.get(0)?;
+    let (day, month, year_ok): (u32, u32, bool) =
+        if let (Some(d), Some(s1), Some(m), Some(s2), Some(y)) = (
+            caps.get(1),
+            caps.get(2),
+            caps.get(3),
+            caps.get(4),
+            caps.get(5),
+        ) {
+            if s1.as_str() != s2.as_str() {
+                return None;
+            }
+            let ys = y.as_str();
+            let y_ok = ys.len() == 2 || ys.starts_with("19") || ys.starts_with("20");
+            (d.as_str().parse().ok()?, m.as_str().parse().ok()?, y_ok)
+        } else {
+            let ys = caps.get(6)?.as_str();
+            let s1 = caps.get(7)?.as_str();
+            let m: u32 = caps.get(8)?.as_str().parse().ok()?;
+            let s2 = caps.get(9)?.as_str();
+            let d: u32 = caps.get(10)?.as_str().parse().ok()?;
+            if s1 != s2 {
+                return None;
+            }
+            let y_ok = ys.starts_with("19") || ys.starts_with("20");
+            (d, m, y_ok)
+        };
+    (year_ok && (1..=12).contains(&month) && (1..=31).contains(&day)).then_some(whole.end())
+}
+
+fn starts_with_calendar_date(s: &str) -> bool {
+    parse_calendar_date_prefix(s).is_some()
+}
+
+fn is_calendar_date(s: &str) -> bool {
+    parse_calendar_date_prefix(s).is_some_and(|len| len == s.len())
+}
+
+fn has_amount_unit_at(text: &str, end: usize) -> bool {
+    const AMOUNT_UNITS: &[&str] = &[
+        "tl", "try", "lira", "lirasi", "kurus", "usd", "dolar", "eur", "euro", "gbp", "sterlin",
+        "adet", "kg", "gr", "gram", "ton", "lt", "litre", "ml", "cm", "mm", "km", "mt", "metre",
+        "m2", "m3",
+    ];
     let rest = bounded_prefix(text[end..].trim_start_matches([' ', '\t', '\u{a0}']), 32);
     if rest.starts_with(['%', '₺', '$', '€', '£']) {
         return true;
     }
-    // Decimal currency/amount marker directly after a number (`1.234,50 TL`).
-    if text[end..].starts_with(',') && rest.chars().nth(1).is_some_and(|c| c.is_ascii_digit()) {
+    let word_end = rest
+        .find(|c: char| !c.is_alphanumeric())
+        .unwrap_or(rest.len());
+    let next = fold::loose(&rest[..word_end]);
+    AMOUNT_UNITS.contains(&next.as_str())
+}
+
+fn followed_by_decimal_currency(text: &str, end: usize) -> bool {
+    let Some(after_comma) = text[end..].strip_prefix(',') else {
+        return false;
+    };
+    let dec_digits = after_comma.bytes().take_while(u8::is_ascii_digit).count();
+    (1..=2).contains(&dec_digits) && has_amount_unit_at(text, end + 1 + dec_digits)
+}
+
+fn followed_by_amount_unit(text: &str, end: usize) -> bool {
+    followed_by_decimal_currency(text, end) || has_amount_unit_at(text, end)
+}
+
+fn followed_by_unit(text: &str, end: usize) -> bool {
+    if followed_by_decimal_currency(text, end) {
+        return true;
+    }
+    let rest = bounded_prefix(text[end..].trim_start_matches([' ', '\t', '\u{a0}']), 32);
+    if rest.starts_with(['%', '₺', '$', '€', '£']) {
         return true;
     }
     let word_end = rest
