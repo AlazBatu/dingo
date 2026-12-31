@@ -332,7 +332,9 @@ fn numeric_and_iban_spans(text: &str, add: &mut impl FnMut(Range<usize>, &str)) 
 
         // Fast skip for isolated single digits glued to letters (e.g. `Ali2Kaya7`).
         let next = text[at + c.len_utf8()..].chars().next();
-        if next.is_some_and(|n| n.is_alphabetic() && !matches!(n, 'O' | 'o')) {
+        if next
+            .is_some_and(|n| n.is_alphabetic() && !matches!(n, 'O' | 'o' | '\u{ff2f}' | '\u{ff4f}'))
+        {
             continue;
         }
 
@@ -362,15 +364,13 @@ fn numeric_and_iban_spans(text: &str, add: &mut impl FnMut(Range<usize>, &str)) 
 }
 
 fn network_and_code_spans(text: &str, add: &mut impl FnMut(Range<usize>, &str)) {
-    if !text.bytes().any(|b| b.is_ascii_digit()) {
-        return;
-    }
+    let has_digit = text.bytes().any(|b| b.is_ascii_digit());
     let has_dot = text.contains('.');
     let has_colon = text.contains(':');
     let has_dash = text.contains('-');
     let has_space = text.contains(' ');
 
-    if has_dot {
+    if has_digit && has_dot {
         for found in IPV4_RE.find_iter(text) {
             let start = found.start();
             let end = found.end();
@@ -420,17 +420,28 @@ fn network_and_code_spans(text: &str, add: &mut impl FnMut(Range<usize>, &str)) 
 
     if has_colon || has_dash || has_dot {
         for found in MAC_RE.find_iter(text) {
-            let before = text[..found.start()].chars().next_back();
-            let after = text[found.end()..].chars().next();
-            let is_hex_sep = |c: char| matches!(c, ':' | '-' | '.');
-            if before.is_some_and(is_hex_sep) || after.is_some_and(is_hex_sep) {
+            let start = found.start();
+            let end = found.end();
+            let before_continues = {
+                let mut prev = text[..start].chars().rev();
+                prev.next()
+                    .is_some_and(|sep| matches!(sep, ':' | '-' | '.'))
+                    && prev.next().is_some_and(|c| c.is_ascii_hexdigit())
+            };
+            let after_continues = {
+                let mut next = text[end..].chars();
+                next.next()
+                    .is_some_and(|sep| matches!(sep, ':' | '-' | '.'))
+                    && next.next().is_some_and(|c| c.is_ascii_hexdigit())
+            };
+            if before_continues || after_continues {
                 continue;
             }
             add(found.range(), MAC);
         }
     }
 
-    if has_dash {
+    if has_digit && has_dash {
         for found in IMEI_DASHED_RE.find_iter(text) {
             let digits: Vec<u8> = found
                 .as_str()
@@ -444,7 +455,7 @@ fn network_and_code_spans(text: &str, add: &mut impl FnMut(Range<usize>, &str)) 
         }
     }
 
-    if has_space || has_dash {
+    if has_digit && (has_space || has_dash) {
         for caps in PLATE_SPACED_RE.captures_iter(text) {
             let whole = caps.get(0).unwrap();
             let letters = caps.get(1).unwrap().as_str();
@@ -455,7 +466,7 @@ fn network_and_code_spans(text: &str, add: &mut impl FnMut(Range<usize>, &str)) 
         }
     }
 
-    if text.bytes().any(|b| b.is_ascii_uppercase()) {
+    if has_digit && text.bytes().any(|b| b.is_ascii_uppercase()) {
         for caps in PLATE_JOINED_RE.captures_iter(text) {
             let whole = caps.get(0).unwrap();
             let letters = caps.get(1).unwrap().as_str();
@@ -499,7 +510,7 @@ fn ascii_digit(c: char) -> Option<u8> {
 fn digit_or_o(c: char) -> Option<(u8, bool)> {
     if let Some(d) = ascii_digit(c) {
         Some((d, false))
-    } else if matches!(c, 'O' | 'o') {
+    } else if matches!(c, 'O' | 'o' | '\u{ff2f}' | '\u{ff4f}') {
         Some((0, true))
     } else {
         None
@@ -548,14 +559,14 @@ fn tckn_end(text: &str, at: usize) -> Option<usize> {
             }
             end = at + offset + c.len_utf8();
             gap = 0;
-        } else if is_digit_sep(c) && gap < 2 && count < 11 {
+        } else if (is_digit_sep(c) || c == '/') && gap < 4 && count < 11 {
             gap += 1;
         } else {
             break;
         }
     }
 
-    if count != 11 || real_digits < 3 || !is_tckn(&digits) {
+    if count != 11 || real_digits < 2 || !is_tckn(&digits) {
         return None;
     }
     // Reject if another digit touches the end with no separator.
@@ -567,7 +578,7 @@ fn tckn_end(text: &str, at: usize) -> Option<usize> {
         return None;
     }
     // Avoid grabbing trailing letters of a word if the last char was `O`.
-    if text[..end].ends_with(['O', 'o'])
+    if text[..end].ends_with(['O', 'o', '\u{ff2f}', '\u{ff4f}'])
         && text[end..].chars().next().is_some_and(char::is_alphabetic)
     {
         return None;
@@ -583,10 +594,15 @@ fn card_end(text: &str, at: usize) -> Option<usize> {
     let mut count = 0usize;
     let mut gap = 0usize;
     let mut has_dot = false;
+    let mut overflow_after_gap = false;
 
     for (offset, c) in text[at..].char_indices() {
         if let Some(d) = ascii_digit(c) {
             if count == 20 {
+                if gap > 0 {
+                    overflow_after_gap = true;
+                    break;
+                }
                 return None;
             }
             digits[count] = d;
@@ -595,7 +611,7 @@ fn card_end(text: &str, at: usize) -> Option<usize> {
             count += 1;
             gap = 0;
         } else if matches!(c, ' ' | '\u{a0}' | '\u{202f}' | '-' | '–' | '—')
-            && gap < 2
+            && gap < 4
             && count < 20
         {
             gap += 1;
@@ -607,29 +623,34 @@ fn card_end(text: &str, at: usize) -> Option<usize> {
         }
     }
 
-    if !(13..=19).contains(&count) {
+    if count < 13 {
         return None;
     }
     // Amounts like `1.234.567.890.123` rarely look like cards; require no decimal comma right after.
     let last_end = ends[count - 1];
-    if text[last_end..].starts_with(',') && has_dot {
+    if !overflow_after_gap && text[last_end..].starts_with(',') && has_dot {
         return None;
     }
     // Require the scan to stop at a digit boundary (not inside a 20+ digit run).
-    if text[last_end..]
-        .chars()
-        .next()
-        .is_some_and(|c| ascii_digit(c).is_some())
+    if !overflow_after_gap
+        && text[last_end..]
+            .chars()
+            .next()
+            .is_some_and(|c| ascii_digit(c).is_some())
     {
         return None;
     }
     // Try exact length if all grouped cleanly.
-    if is_card_digits(&digits[..count]) && (!has_dot || is_card_grouping(&apart[..count])) {
+    if count <= 19
+        && !overflow_after_gap
+        && is_card_digits(&digits[..count])
+        && (!has_dot || is_card_grouping(&apart[..count]))
+    {
         return Some(last_end);
     }
-    // If a trailing digit belonged to another token after a space (e.g. "4111 1111 1111 1111 2"),
-    // check valid card prefix lengths ending at a group boundary.
-    for len in [16, 15, 19, 14, 13] {
+    // If trailing digits belonged to another token after a separator (e.g.
+    // "4111 1111 1111 1111 2027"), check valid card lengths ending at a group boundary.
+    for len in [19, 16, 15, 14, 13] {
         if len < count && apart[len] && is_card_digits(&digits[..len]) {
             return Some(ends[len - 1]);
         }
@@ -648,15 +669,18 @@ fn is_card_digits(digits: &[u8]) -> bool {
     }
     let d0 = digits[0];
     let d2 = d0 * 10 + digits[1];
-    let d4 = d2 as u16 * 100 + (digits[2] * 10 + digits[3]) as u16;
+    let d3 = d2 as u16 * 10 + digits[2] as u16;
+    let d4 = d3 * 10 + digits[3] as u16;
+    let d6 = d4 as u32 * 100 + (digits[4] * 10 + digits[5]) as u32;
     let known_prefix = d0 == 4
-        || (51..=55).contains(&d2)
+        || (50..=58).contains(&d2)
         || (2221..=2720).contains(&d4)
-        || d2 == 34
-        || d2 == 37
-        || d4 == 6011
-        || d2 == 65
-        || d4 == 9792;
+        || matches!(d2, 34 | 36 | 37 | 38 | 39 | 62 | 65 | 67)
+        || (300..=305).contains(&d3)
+        || (644..=649).contains(&d3)
+        || (3528..=3589).contains(&d4)
+        || matches!(d4, 6011 | 6304 | 9792)
+        || (622_126..=622_925).contains(&d6);
     known_prefix && is_luhn(digits)
 }
 
@@ -1716,10 +1740,11 @@ fn read_clue_value(
     allow_without_colon: bool,
     has_colon_or_eq: bool,
 ) -> Option<Range<usize>> {
-    // Allow `kart <12-19 digits>` even without `no` or `:`, since it cannot be an amount.
+    // Allow `kart <12-19 digits>` or spoken card digits even without `no` or `:`.
     if !allow_without_colon && !has_colon_or_eq {
         if kind == ClueKind::Card {
-            return read_digit_value(text, start, 12, 19, false);
+            return read_digit_value(text, start, 12, 19, false)
+                .or_else(|| read_word_value(text, tokens, tok_idx, 5, 10, 20));
         }
         return None;
     }
@@ -1800,17 +1825,17 @@ fn read_digit_value(
             }
             end = start + offset + c.len_utf8();
             gap = 0;
-        } else if is_digit_sep(c) && gap < 2 && digits > 0 {
+        } else if is_digit_sep(c) && gap < 4 && digits > 0 {
             gap += 1;
         } else {
             break;
         }
     }
-    if digits < min_digits || real_digits < 3 || followed_by_unit(text, end) {
+    if digits < min_digits || real_digits < 2 || followed_by_unit(text, end) {
         return None;
     }
     // Avoid grabbing a word whose trailing letter happened to be `o`.
-    if text[..end].ends_with(['O', 'o'])
+    if text[..end].ends_with(['O', 'o', '\u{ff2f}', '\u{ff4f}'])
         && text[end..].chars().next().is_some_and(char::is_alphabetic)
     {
         return None;
@@ -2284,16 +2309,17 @@ fn read_password_clue_value(
     start: usize,
     has_colon_or_eq: bool,
 ) -> Option<Range<usize>> {
-    let rest = bounded_prefix(&text[start..], 128);
+    const MAX_PW_BYTES: usize = 512;
+    let rest = bounded_prefix(&text[start..], MAX_PW_BYTES + 2);
     // Quoted password right after the clue (`şifre "gizli!123"`).
     if let Some(quote) = rest
         .chars()
         .next()
         .filter(|&c| matches!(c, '"' | '\'' | '`'))
     {
-        let inner = bounded_prefix(&rest[quote.len_utf8()..], 65);
+        let inner = bounded_prefix(&rest[quote.len_utf8()..], MAX_PW_BYTES + 1);
         if let Some(close) = inner.find(quote) {
-            if close > 0 && close <= 64 {
+            if close > 0 && close <= MAX_PW_BYTES {
                 let s = start + quote.len_utf8();
                 return Some(s..s + close);
             }
@@ -2308,7 +2334,7 @@ fn read_password_clue_value(
     } else {
         raw.trim_end_matches([',', ';', '.', ')', ']', '"', '\''])
     };
-    if token.len() < 3 || token.len() > 64 {
+    if token.len() < 3 || token.len() > MAX_PW_BYTES {
         return None;
     }
     let has_digit = token.bytes().any(|b| b.is_ascii_digit());
