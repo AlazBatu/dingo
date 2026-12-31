@@ -452,8 +452,6 @@
     .private-name-row .private-row-head { justify-content: flex-start; gap: 4px 8px; }
     .private-name-row .meta-chip { font-variant-numeric: tabular-nums; }
     .private-name-also, .private-name-like { color: var(--muted); font-size: var(--t2); overflow-wrap: anywhere; }
-    .private-name-state { font-size: var(--t2); font-weight: 500; color: var(--amber); }
-    .private-name-row:not(.is-seen) .private-name-state { color: var(--muted); }
     .private-names-foot-meta { display: inline-flex; align-items: center; gap: 6px; margin-right: auto; min-width: 0; font-size: var(--t2); color: var(--muted); font-variant-numeric: tabular-nums; }
     .private-names-foot-meta.has-open { color: var(--amber); font-weight: 500; }
     .private-names-foot-meta .quiet-btn { padding: 0 8px; }
@@ -8336,19 +8334,18 @@
         openNames.forEach(function (item) {
           p.nameAnswers[item.name] = privateNameAnswer(p, item);
         });
-        /* A word stands where its own answer puts it. The rows stay in place while the user answers. */
+        /* A word stands where its own answer puts it, and moves when the answer changes. */
         var isSeen = function (item) { return privateNameAnswer(p, item) === 'harmless'; };
-        var hiddenOrdered = privateOrderNameSection(openNames.filter(function (item) { return !isSeen(item); }));
-        var harmlessOrdered = privateOrderNameSection(openNames.filter(isSeen));
+        var rowOf = new Map();
         var scroller = el('div', 'private-names');
         var footMeta = el('div', 'private-names-foot-meta');
         var footSummary = el('span', '');
         footSummary.setAttribute('role', 'status');
         var footShowBtn = plainButton('quiet-btn', 'Show', function () {
-          var row = scroller.querySelector('.private-name-row.is-seen');
-          if (!row) return;
-          row.scrollIntoView({ block: 'center' });
-          row.querySelector('button[data-option="harmless"]').focus();
+          var button = scroller.querySelector('.private-name-section-harmless button[data-option="harmless"]');
+          if (!button) return;
+          button.closest('.private-name-row').scrollIntoView({ block: 'center' });
+          button.focus();
         });
         footShowBtn.setAttribute('aria-label', 'Show the first word the agent sees');
         footMeta.append(footSummary, footShowBtn);
@@ -8358,7 +8355,20 @@
           footMeta.classList.toggle('has-open', seen > 0);
           footShowBtn.hidden = seen === 0;
         }
-        function buildNameRow(entry, inHarmlessSection) {
+        /* Redraws both lists. After a press the list stays where it is; from the keyboard it follows the word. */
+        function chooseName(item, value, follow) {
+          var row = rowOf.get(item);
+          var near = row.nextElementSibling || row.previousElementSibling;
+          var nearItem = near && openNames.find(function (one) { return rowOf.get(one) === near; });
+          var top = near ? near.getBoundingClientRect().top : 0;
+          p.nameAnswers[item.name] = value;
+          drawNames();
+          row = rowOf.get(item);
+          row.querySelector('button[data-option="' + value + '"]').focus({ preventScroll: true });
+          if (follow) row.scrollIntoView({ block: 'nearest' });
+          else if (nearItem) scroller.scrollTop += rowOf.get(nearItem).getBoundingClientRect().top - top;
+        }
+        function buildNameRow(entry) {
           var item = entry.item;
           var row = el('li', 'private-row private-name-row' + (entry.isVariant ? ' is-variant' : ''));
           var main = el('div', 'private-name-main');
@@ -8368,27 +8378,16 @@
           if (also.length) head.appendChild(el('span', 'private-name-also', 'Also: ' + also.join(', ')));
           main.appendChild(head);
           if (entry.like) main.appendChild(el('div', 'private-name-like', 'Perhaps the same as ' + entry.like));
-          var stateNote = el('div', 'private-name-state');
-          stateNote.hidden = true;
-          main.appendChild(stateNote);
           var example = item.example;
           if (example && (example.before || example.name || example.after)) {
             var sentence = [example.before || '', example.name || item.name, example.after || ''].join(' ').replace(/\s+/g, ' ').trim();
             if (sentence) main.appendChild(el('div', 'private-examples private-example-sentence', sentence));
-          }
-          function updateRowState(val) {
-            var seen = val === 'harmless';
-            row.classList.toggle('is-seen', seen);
-            stateNote.hidden = seen === inHarmlessSection;
-            stateNote.textContent = stateNote.hidden ? '' : seen ? 'Not hidden: the agent will see this word.' : 'Hidden from the agent.';
           }
           row.appendChild(main);
           var seg = el('div', 'segmented private-options');
           seg.setAttribute('role', 'group');
           seg.setAttribute('aria-label', 'What ' + item.name + ' is');
           var chosen = privateNameAnswer(p, item);
-          updateRowState(chosen);
-          var buttons = [];
           NAME_OPTIONS.forEach(function (option, idx) {
             var b = el('button', 'seg-btn', option[1]);
             b.type = 'button';
@@ -8397,31 +8396,23 @@
             b.setAttribute('aria-pressed', String(active));
             b.tabIndex = active ? 0 : -1;
             b.disabled = !!p.busy;
-            b.addEventListener('click', function () {
-              p.nameAnswers[item.name] = option[0];
-              buttons.forEach(function (one) {
-                var isOn = one.dataset.option === option[0];
-                one.setAttribute('aria-pressed', String(isOn));
-                one.tabIndex = isOn ? 0 : -1;
-              });
-              updateRowState(option[0]);
-              updateSeenCount();
-            });
+            /* A press with a pointer counts its clicks, one from the keyboard has none. */
+            b.addEventListener('click', function (ev) { chooseName(item, option[0], ev.detail === 0); });
             b.addEventListener('keydown', function (ev) {
               var nextIdx = -1;
-              if (ev.key === 'ArrowRight') nextIdx = (idx + 1) % buttons.length;
-              else if (ev.key === 'ArrowLeft') nextIdx = (idx - 1 + buttons.length) % buttons.length;
+              var last = NAME_OPTIONS.length - 1;
+              if (ev.key === 'ArrowRight') nextIdx = idx === last ? 0 : idx + 1;
+              else if (ev.key === 'ArrowLeft') nextIdx = idx === 0 ? last : idx - 1;
               else if (ev.key === 'Home') nextIdx = 0;
-              else if (ev.key === 'End') nextIdx = buttons.length - 1;
+              else if (ev.key === 'End') nextIdx = last;
               if (nextIdx < 0) return;
               ev.preventDefault();
-              buttons[nextIdx].click();
-              buttons[nextIdx].focus();
+              chooseName(item, NAME_OPTIONS[nextIdx][0], true);
             });
-            buttons.push(b);
             seg.appendChild(b);
           });
           row.appendChild(seg);
+          rowOf.set(item, row);
           return row;
         }
         function buildNameSection(id, title, rows, cls, isHarmless) {
@@ -8432,17 +8423,21 @@
           sec.appendChild(h);
           if (isHarmless) sec.appendChild(el('p', 'private-section-note', 'The agent sees these words. Choose Person or Company to hide one.'));
           var list = el('ul', 'private-list private-name-list');
-          rows.forEach(function (entry) { list.appendChild(buildNameRow(entry, isHarmless)); });
+          rows.forEach(function (entry) { list.appendChild(buildNameRow(entry)); });
           sec.appendChild(list);
           return sec;
         }
-        if (hiddenOrdered.length) {
-          scroller.appendChild(buildNameSection('private-names-hidden-title', 'Hidden from the agent', hiddenOrdered, '', false));
+        function drawNames() {
+          var at = scroller.scrollTop;
+          scroller.textContent = '';
+          var hidden = privateOrderNameSection(openNames.filter(function (item) { return !isSeen(item); }));
+          var seen = privateOrderNameSection(openNames.filter(isSeen));
+          if (hidden.length) scroller.appendChild(buildNameSection('private-names-hidden-title', 'Hidden from the agent', hidden, '', false));
+          if (seen.length) scroller.appendChild(buildNameSection('private-names-harmless-title', 'Not names', seen, 'private-name-section-harmless', true));
+          scroller.scrollTop = at;
+          updateSeenCount();
         }
-        if (harmlessOrdered.length) {
-          scroller.appendChild(buildNameSection('private-names-harmless-title', 'Not names', harmlessOrdered, 'private-name-section-harmless', true));
-        }
-        updateSeenCount();
+        drawNames();
         root.appendChild(scroller);
         var footN = el('div', 'modal-foot');
         var cancelN = plainButton('btn-secondary', 'Cancel', function () { cancelPrivatePrep(); });

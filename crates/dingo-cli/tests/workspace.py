@@ -9424,21 +9424,33 @@ def test_private_names_guesses_and_sections():
         expect(hakan_person).to_have_attribute("aria-pressed", "false")
         page.keyboard.press("End")
         expect(foot_meta).to_contain_text("5 hidden · 3 seen by the agent")
+        moved = harmless_sec.locator(".private-row", has_text="Hakan Terzioğlu").get_by_role("button", name="Not a name")
+        expect(moved).to_be_focused()
+        expect(moved).to_be_in_viewport()
         page.keyboard.press("ArrowLeft")
         expect(hakan_row.get_by_role("button", name="Company")).to_have_attribute("aria-pressed", "true")
         expect(foot_meta).to_contain_text("6 hidden · 2 seen by the agent")
 
-        # Marking a hidden row as not a name says so on the row, and Show leads to it.
+        # A word moves to the section of its new answer at once, and Show leads to the first seen word.
         unknown_row.get_by_role("button", name="Not a name").click()
-        expect(unknown_row).to_contain_text("Not hidden: the agent will see this word.")
+        expect(harmless_sec.locator(".private-row", has_text="Bilinmeyen")).to_have_count(1)
+        expect(hidden_sec.locator(".private-row", has_text="Bilinmeyen")).to_have_count(0)
         expect(foot_meta).to_contain_text("5 hidden · 3 seen by the agent")
         show_open.click()
-        expect(unknown_row.get_by_role("button", name="Not a name")).to_be_focused()
+        expect(first_seen).to_be_focused()
 
-        # Hiding a harmless row updates both counts and marks the row hidden.
-        marti_row = harmless_sec.locator(".private-row", has_text="Martı")
-        marti_row.get_by_role("button", name="Person").click()
-        expect(marti_row).to_contain_text("Hidden from the agent.")
+        # A press leaves the list where it is: the row below the pressed one does not jump.
+        scroller = box.locator(".private-names")
+        scroller.evaluate("el => { el.scrollTop = 130; }")
+        below = hidden_sec.locator(".private-row", has_text="Eksik Alan")
+        before = below.bounding_box()["y"]
+        hidden_sec.locator(".private-row", has_text="Vega Lojistik").get_by_role("button", name="Not a name").click()
+        expect(harmless_sec.locator(".private-row", has_text="Vega Lojistik")).to_have_count(1)
+        after = below.bounding_box()["y"]
+        assert abs(after - before) <= 2, (before, after)
+        harmless_sec.locator(".private-row", has_text="Vega Lojistik").get_by_role("button", name="Company").click()
+        harmless_sec.locator(".private-row", has_text="Martı").get_by_role("button", name="Person").click()
+        expect(hidden_sec.locator(".private-row", has_text="Martı")).to_have_count(1)
         expect(foot_meta).to_contain_text("6 hidden · 2 seen by the agent")
 
         # No horizontal overflow at 900x600 and Save button is visible without scrolling.
