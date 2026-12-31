@@ -11,6 +11,9 @@ use crate::trust::sha256_hex;
 /// Files by their path inside a folder, with `/` between its parts, and the SHA-256 of each.
 pub(super) type Hashes = BTreeMap<String, String>;
 
+/// Temporary place for a new file while it is written atomically.
+pub(super) const NEW: &str = ".dingo-yeni";
+
 /// Something in a folder that is no folder to look into.
 pub(super) struct Entry {
     /// The path inside the folder, with `/` between its parts.

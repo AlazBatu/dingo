@@ -33,6 +33,7 @@ pub(crate) struct Place {
     session: Option<String>,
     _closed: Option<SandboxGuard>,
     _turn: Option<std::fs::File>,
+    notice: Option<String>,
 }
 
 /// What wants to start.
@@ -54,9 +55,11 @@ impl Place {
                 session: None,
                 _closed: None,
                 _turn: None,
+                notice: None,
             });
         };
         start.check()?;
+        let notice = bring_added(&found.data, &found.session);
         let turn = PrivateWorkspaces::new(&found.data).begin_turn(&found.session);
         let turn = turn.map_err(refused)?;
         let closed = close(&found, start).map_err(|_| refused(Error::CannotClose))?;
@@ -64,6 +67,7 @@ impl Place {
             session: Some(found.session),
             _closed: Some(enter_private_folders(closed)),
             _turn: Some(turn),
+            notice,
         })
     }
 
@@ -74,11 +78,17 @@ impl Place {
             session: None,
             _closed: None,
             _turn: None,
+            notice: None,
         }
     }
 
     pub fn is_private(&self) -> bool {
         self.session.is_some()
+    }
+
+    /// Count-only notice about files added or waiting before this turn, without real names.
+    pub fn added_notice(&self) -> Option<&str> {
+        self.notice.as_deref()
     }
 
     /// Brings what the agent made in this turn back to the folder of the user. Call it when the
@@ -115,6 +125,22 @@ impl Start<'_> {
             return Err(EngineError::PrivateFolders(only_the_user("This")));
         }
         Ok(())
+    }
+}
+
+fn bring_added(data_dir: &Path, session: &str) -> Option<String> {
+    match PrivateWorkspaces::new(data_dir).add_new_files(session) {
+        Ok(added)
+            if added.added.is_empty()
+                && added.waiting.is_empty()
+                && added.not_added.is_empty() =>
+        {
+            None
+        }
+        Ok(added) => Some(format!("{added}.")),
+        Err(why) => Some(format!(
+            "new files in your folder were not added for this turn: {why} The turn goes on with the old copy."
+        )),
     }
 }
 

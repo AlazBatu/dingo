@@ -13,7 +13,7 @@ use std::sync::{Mutex, OnceLock};
 use dingo_core::private_chat;
 use dingo_core::private_workspace::columns::{self, Holds, Place};
 use dingo_core::private_workspace::names::Answered;
-use dingo_core::private_workspace::{Error, Prepared, PrivateWorkspaces, Report, StartLock};
+use dingo_core::private_workspace::{Added, Error, Prepared, PrivateWorkspaces, Report, StartLock};
 use serde_json::{json, Value};
 
 use super::{expand_home, json_error, parse_json_body};
@@ -318,7 +318,33 @@ pub(super) fn answer_names(data_dir: &Path, body: &str) -> Reply {
     })
 }
 
-/// Applies one answer, prepares the copy again, and gives what is still open.
+/// Checks a started private session for files added after the copy was made, moves ready ones in,
+/// and reports waiting files with their open questions.
+pub(super) fn added(data_dir: &Path, body: &str) -> Reply {
+    let val = match parse_body(body) {
+        Ok(val) => val,
+        Err(err) => return err,
+    };
+    let session = match session_of(&val) {
+        Ok(session) => session,
+        Err(err) => return err,
+    };
+    let _guard = match SessionGuard::acquire(data_dir, &session) {
+        Ok(guard) => guard,
+        Err(err) => return err,
+    };
+    let all = PrivateWorkspaces::new(data_dir);
+    if let Err(err) = require_existing(&all, &session) {
+        return err;
+    }
+    match all.add_new_files(&session) {
+        Ok(added) => (200, added_json(&session, &added)),
+        Err(err) => failed(err),
+    }
+}
+
+/// Applies one answer, prepares the copy again (or re-checks waiting files when a chat already
+/// exists), and gives what is still open.
 fn change(
     data_dir: &Path,
     session: &str,
@@ -333,15 +359,36 @@ fn change(
     if let Err(err) = require_existing(&all, session) {
         return err;
     }
-    let prepared = match all.prepare(session, folder) {
-        Ok(prepared) => prepared,
-        Err(err) => return failed(err),
-    };
-    if let Err(err) = answer(&all, &prepared, folder) {
-        return failed(err);
-    }
-    match all.prepare(session, folder) {
-        Ok(prepared) => (200, prepared_json(session, &prepared)),
+    match all.has_chat(session) {
+        Ok(true) => {
+            let added = match all.add_new_files(session) {
+                Ok(added) => added,
+                Err(err) => return failed(err),
+            };
+            let Some(pending) = added.pending else {
+                return (409, json_error("No new files are waiting for answers."));
+            };
+            if let Err(err) = answer(&all, &pending, folder) {
+                return failed(err);
+            }
+            match all.add_new_files(session) {
+                Ok(added) => (200, added_json(session, &added)),
+                Err(err) => failed(err),
+            }
+        }
+        Ok(false) => {
+            let prepared = match all.prepare(session, folder) {
+                Ok(prepared) => prepared,
+                Err(err) => return failed(err),
+            };
+            if let Err(err) = answer(&all, &prepared, folder) {
+                return failed(err);
+            }
+            match all.prepare(session, folder) {
+                Ok(prepared) => (200, prepared_json(session, &prepared)),
+                Err(err) => failed(err),
+            }
+        }
         Err(err) => failed(err),
     }
 }
@@ -443,7 +490,7 @@ fn report_json(report: &Report) -> Value {
 }
 
 /// The things the user has to see, with the names: only for the page, never for a log.
-fn prepared_json(session: &str, prepared: &Prepared) -> String {
+fn prepared_value(prepared: &Prepared) -> Value {
     let open_columns: Vec<&str> = prepared
         .open_columns()
         .map(|one| one.name.as_str())
@@ -464,7 +511,6 @@ fn prepared_json(session: &str, prepared: &Prepared) -> String {
         }
     }
     json!({
-        "session": session,
         "work": prepared.work,
         "ready": prepared.ready,
         "unconfirmed_tables": unconfirmed,
@@ -472,6 +518,27 @@ fn prepared_json(session: &str, prepared: &Prepared) -> String {
         "columns": columns,
         "names": prepared.names,
         "report": report_json(&prepared.report),
+    })
+}
+
+fn prepared_json(session: &str, prepared: &Prepared) -> String {
+    let mut value = prepared_value(prepared);
+    if let Some(map) = value.as_object_mut() {
+        map.insert("session".to_owned(), json!(session));
+    }
+    value.to_string()
+}
+
+fn added_json(session: &str, added: &Added) -> String {
+    let pending = added.pending.as_ref().map(prepared_value);
+    json!({
+        "session": session,
+        "added": added.added,
+        "waiting": added.waiting,
+        "not_added": added.not_added,
+        "changed_originals": added.changed_originals,
+        "ready": added.pending.is_none(),
+        "pending": pending,
     })
     .to_string()
 }

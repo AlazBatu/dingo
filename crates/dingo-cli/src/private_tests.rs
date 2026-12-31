@@ -2047,3 +2047,90 @@ fn simultaneous_starts_send_one_start_and_keep_the_copy() {
         .unwrap_err();
     assert!(refused.contains("has a chat"), "{refused}");
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn private_added_endpoint_handles_ready_and_waiting_files_after_start() {
+    let desk = PrepDesk::new(&[("notlar.md", "Ayşe Yılmaz aradı.\n")]);
+    let prepared = desk
+        .post("/api/private/prepare", json!({"folder": desk.real}))
+        .unwrap();
+    let session = prepared["session"].as_str().unwrap().to_owned();
+    let open = prepared["names"]["open"].as_array().unwrap();
+    let answers: Vec<_> = open
+        .iter()
+        .map(|one| {
+            let name = one["name"].as_str().unwrap();
+            json!({
+                "name": name,
+                "answer": if name == "Ayşe Yılmaz" { "person" } else { "harmless" }
+            })
+        })
+        .collect();
+    let ready = desk
+        .post(
+            "/api/private/names",
+            json!({"session": session, "folder": desk.real, "answers": answers}),
+        )
+        .unwrap();
+    assert_eq!(ready["ready"], true, "{ready}");
+    let work = PathBuf::from(ready["work"].as_str().unwrap());
+    let code = UserText::from("Ayşe Yılmaz")
+        .accept(&desk.data, &work)
+        .unwrap()
+        .into_text();
+
+    // Mark the session as started by recording a completed run in the masked copy.
+    let store = SqliteStore::open(&desk.data.join("state.db")).unwrap();
+    let run: RunRecord = serde_json::from_value(json!({
+        "id": "run-added-1", "role_name": "alpha", "project_root": work, "prompt": "merhaba",
+        "provider": ProviderId::CLAUDE, "watchdog": null, "status": "completed",
+        "merge_policy": "manual_approval", "input_tokens": 0, "output_tokens": 0,
+        "cache_read_tokens": 0, "cache_write_tokens": 0, "session_id": null,
+        "compacted_context": null, "created_at_ms": 1, "updated_at_ms": 1, "summary": null,
+        "error": null, "worktree_path": null, "branch_name": null, "base_branch": null
+    }))
+    .unwrap();
+    store.insert_run(&run).unwrap();
+
+    fs::create_dir_all(desk.real.join("notlar")).unwrap();
+    fs::write(desk.real.join("notlar/notlar.md"), "Ayşe Yılmaz aradı.\n").unwrap();
+    fs::write(desk.real.join("sorulu.md"), "Caner Demir aradı.\n").unwrap();
+
+    let first = desk
+        .post("/api/private/added", json!({"session": session}))
+        .unwrap();
+    assert_eq!(first["added"], json!(["notlar/notlar.md"]));
+    assert_eq!(first["waiting"], json!(["sorulu.md"]));
+    assert_eq!(first["ready"], json!(false));
+    assert!(work.join("notlar/notlar.md").exists());
+    assert!(!work.join("sorulu.md").exists());
+    assert!(fs::read_to_string(work.join("notlar/notlar.md"))
+        .unwrap()
+        .contains(&code));
+
+    let open = first["pending"]["names"]["open"].as_array().unwrap();
+    let answers: Vec<_> = open
+        .iter()
+        .map(|one| {
+            let name = one["name"].as_str().unwrap();
+            json!({
+                "name": name,
+                "answer": if name == "Caner Demir" { "person" } else { "harmless" }
+            })
+        })
+        .collect();
+    let answered = desk
+        .post(
+            "/api/private/names",
+            json!({"session": session, "folder": desk.real, "answers": answers}),
+        )
+        .unwrap();
+    assert_eq!(answered["added"], json!(["sorulu.md"]));
+    assert_eq!(answered["waiting"], json!([]));
+    assert_eq!(answered["ready"], json!(true));
+    assert!(answered["pending"].is_null());
+    let masked = fs::read_to_string(work.join("sorulu.md")).unwrap();
+    assert!(masked.contains("Kişi_"), "{masked}");
+    assert!(!masked.contains("Caner"), "{masked}");
+}

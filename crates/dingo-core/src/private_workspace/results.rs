@@ -8,15 +8,13 @@ use std::path::{Path, PathBuf};
 use dingo_mask::{unmask, Existing, Rules, Vault};
 use serde::{Deserialize, Serialize};
 
-use super::files::{self, Entry};
+use super::files::{self, Entry, NEW};
 use super::record::{Record, ResultFolder, Returned};
 use super::{private_folder, step, Busy, Error, PrivateWorkspaces, Result, RESULTS};
 use crate::clock;
 
 /// At the end of the name of a result folder while files are written into it.
 const UNFINISHED: &str = " (yarım)";
-/// The place for a new file in the result folder until it is complete.
-const NEW: &str = ".dingo-yeni";
 
 /// What came back from the copy. It has real names of files.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -212,7 +210,7 @@ fn changed(work: &Path, record: &Record, results: &mut Results) -> Result<Vec<(E
             continue;
         }
         // The Finder makes it when the user looks at the copy.
-        if file.path.ends_with(".DS_Store") {
+        if file.path.ends_with(".DS_Store") || file.name == NEW {
             continue;
         }
         let hash = match files::hash(&file.path) {
@@ -225,7 +223,11 @@ fn changed(work: &Path, record: &Record, results: &mut Results) -> Result<Vec<(E
         };
         let old = returned.and_then(|files| files.get(&file.name));
         let is_known = record.copy.get(&file.name) == Some(&hash);
-        if !is_known && !old.is_some_and(|old| old.masked == hash) {
+        let is_adding = record
+            .adding
+            .iter()
+            .any(|one| one.copy == file.name && one.copy_hash == hash);
+        if !is_known && !is_adding && !old.is_some_and(|old| old.masked == hash) {
             changed.push((file, hash));
         }
     }
@@ -233,7 +235,7 @@ fn changed(work: &Path, record: &Record, results: &mut Results) -> Result<Vec<(E
     Ok(changed)
 }
 
-fn changed_originals(record: &Record) -> Vec<String> {
+pub(super) fn changed_originals(record: &Record) -> Vec<String> {
     let files = record.originals.iter();
     let changed = files.filter(|(name, hash)| {
         let path = record.folder.join(name);

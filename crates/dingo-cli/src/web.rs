@@ -756,6 +756,10 @@ fn handle_connection(
             let (status, body) = private_sessions::delete(data_dir, &request.body);
             respond_json(&mut stream, status, &body);
         }
+        ("POST", Route::PrivateAdded) => {
+            let (status, body) = private_sessions::added(data_dir, &request.body);
+            respond_json(&mut stream, status, &body);
+        }
         ("GET", Route::Dictation) => {
             respond_json(
                 &mut stream,
@@ -1434,6 +1438,7 @@ enum Route {
     PrivateHidden,
     PrivateNames,
     PrivateDelete,
+    PrivateAdded,
     MicScript,
     Dictation,
     DictationQuiet,
@@ -1620,6 +1625,7 @@ static ROUTES: &[(&str, RouteBuilder)] = &[
     ("/api/private/hidden", |_| Some(Route::PrivateHidden)),
     ("/api/private/names", |_| Some(Route::PrivateNames)),
     ("/api/private/delete", |_| Some(Route::PrivateDelete)),
+    ("/api/private/added", |_| Some(Route::PrivateAdded)),
     ("/api/memory/:id", |p| {
         Some(Route::MemoryDetail(p[0].parse().ok()?))
     }),
@@ -11225,6 +11231,7 @@ mod tests {
             "/api/private/hidden",
             "/api/private/names",
             "/api/private/delete",
+            "/api/private/added",
         ] {
             let request = format!(
                 "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"

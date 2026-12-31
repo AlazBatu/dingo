@@ -45,6 +45,23 @@ pub(super) struct Record {
     /// The files of the copy before an agent saw it.
     pub copy: Hashes,
     pub results: Option<ResultFolder>,
+    /// Files being moved into the copy before they are recorded in `originals` and `copy`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub adding: Vec<AddingFile>,
+}
+
+/// A new file staged to enter the copy, kept until `originals` and `copy` are updated.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct AddingFile {
+    /// Its real path inside `folder`.
+    pub original: String,
+    /// Its SHA-256 when it was masked.
+    pub original_hash: String,
+    /// Its path inside the masked copy.
+    pub copy: String,
+    /// The SHA-256 of the masked file.
+    pub copy_hash: String,
 }
 
 /// The folder in `Dingo sonuçları/` that belongs to a session.
@@ -96,6 +113,7 @@ impl Record {
             originals: Hashes::new(),
             copy: Hashes::new(),
             results: None,
+            adding: Vec::new(),
         })
     }
 

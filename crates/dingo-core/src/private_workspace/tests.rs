@@ -1097,4 +1097,247 @@ mod on_macos {
             }
         }
     }
+
+    #[test]
+    fn added_file_is_masked_with_the_same_code_and_second_call_changes_nothing() {
+        let desk = Desk::new();
+        desk.ready("s1");
+        let person = desk.person();
+        // Existing result folder must never be treated as a new source file.
+        desk.write("Gizem/Dingo sonuçları/eski/rapor.md", "Ayşe Yılmaz\n");
+        // Reuse words already known harmless in `Desk::new` so only the added-file flow is tested.
+        desk.write("Gizem/notlar.md", "Ayşe Yılmaz aradı.\n");
+
+        let first = desk.all().add_new_files("s1").unwrap();
+        assert_eq!(first.added, vec!["notlar.md"]);
+        assert!(first.waiting.is_empty());
+        assert!(first.not_added.is_empty());
+        assert!(first.changed_originals.is_empty());
+        assert!(first.pending.is_none());
+        let masked = desk.text(&desk.work("notlar.md"));
+        assert!(masked.contains(&person), "{masked}");
+        assert!(!masked.contains("Ayşe"), "{masked}");
+
+        let debug = format!("{first:?} | {first}");
+        assert!(!debug.contains("notlar.md"), "{debug}");
+        assert!(!debug.contains("Ayşe"), "{debug}");
+
+        // Results must not treat the added file as work of the agent.
+        let results = desk.results().unwrap();
+        assert!(results.written.is_empty(), "{:?}", results.written);
+        assert!(results.deleted.is_empty(), "{:?}", results.deleted);
+
+        // Second call sees nothing new and changes nothing.
+        let record_path = desk.path("data/private-vault/sessions/s1.json");
+        let before = fs::read(&record_path).unwrap();
+        let second = desk.all().add_new_files("s1").unwrap();
+        assert!(second.added.is_empty());
+        assert!(second.waiting.is_empty());
+        assert!(second.not_added.is_empty());
+        assert_eq!(fs::read(&record_path).unwrap(), before);
+    }
+
+    #[test]
+    fn added_file_with_unknown_name_waits_until_answered() {
+        let desk = Desk::new();
+        desk.ready("s1");
+        desk.write("Gizem/mektup.md", "Mehmet Özkan aradı.\n");
+
+        let waiting = desk.all().add_new_files("s1").unwrap();
+        assert!(waiting.added.is_empty());
+        assert_eq!(waiting.waiting, vec!["mektup.md"]);
+        assert!(!desk.path(&desk.work("mektup.md")).exists());
+        let pending = waiting.pending.as_ref().expect("pending questions");
+        assert!(
+            pending
+                .names
+                .open
+                .iter()
+                .any(|one| one.name == "Mehmet Özkan"),
+            "{:?}",
+            pending.names.open
+        );
+        let debug = format!("{waiting:?} | {waiting}");
+        assert!(!debug.contains("mektup.md"), "{debug}");
+        assert!(!debug.contains("Mehmet"), "{debug}");
+
+        let answers: Vec<_> = pending
+            .names
+            .open
+            .iter()
+            .map(|one| Answered {
+                name: one.name.clone(),
+                answer: match one.name == "Mehmet Özkan" {
+                    true => Answer::Person,
+                    false => Answer::Harmless,
+                },
+            })
+            .collect();
+        desk.all().answer_names(pending, &answers).unwrap();
+
+        let added = desk.all().add_new_files("s1").unwrap();
+        assert_eq!(added.added, vec!["mektup.md"]);
+        assert!(added.waiting.is_empty());
+        assert!(added.pending.is_none());
+        let masked = desk.text(&desk.work("mektup.md"));
+        assert!(masked.contains("Kişi_"), "{masked}");
+        assert!(!masked.contains("Mehmet"), "{masked}");
+    }
+
+    #[test]
+    fn added_table_waits_for_headers_and_columns_until_answered() {
+        let desk = Desk::new();
+        desk.ready("s1");
+        let person = desk.person();
+        desk.write("Gizem/ek.csv", "Sorumlu,Puan\nAyşe Yılmaz,9\n");
+
+        let first = desk.all().add_new_files("s1").unwrap();
+        assert!(first.added.is_empty());
+        assert_eq!(first.waiting, vec!["ek.csv"]);
+        assert!(!desk.path(&desk.work("ek.csv")).exists());
+        let pending = first.pending.as_ref().expect("unconfirmed table");
+        let tables: Vec<_> = pending
+            .unconfirmed_tables()
+            .map(|one| one.place.clone())
+            .collect();
+        assert_eq!(tables.len(), 1);
+        desk.all()
+            .confirm_headers(pending, &desk.path("Gizem"), &tables)
+            .unwrap();
+
+        let second = desk.all().add_new_files("s1").unwrap();
+        assert!(second.added.is_empty());
+        assert_eq!(second.waiting, vec!["ek.csv"]);
+        assert!(!desk.path(&desk.work("ek.csv")).exists());
+        let pending = second.pending.as_ref().expect("open columns");
+        let answers: Vec<_> = pending
+            .open_columns()
+            .map(|one| columns::Answer {
+                column: one.name.clone(),
+                place: None,
+                holds: match one.name.as_str() {
+                    "Sorumlu" => Holds::Person,
+                    _ => Holds::Keep,
+                },
+            })
+            .collect();
+        assert_eq!(answers.len(), 2);
+        desk.all().answer_columns(pending, &answers).unwrap();
+
+        let third = desk.all().add_new_files("s1").unwrap();
+        assert_eq!(third.added, vec!["ek.csv"]);
+        assert!(third.waiting.is_empty());
+        assert!(third.pending.is_none());
+        let masked = desk.text(&desk.work("ek.csv"));
+        assert!(masked.contains(&person), "{masked}");
+        assert!(!masked.contains("Ayşe"), "{masked}");
+    }
+
+    #[test]
+    fn added_file_never_overwrites_a_file_already_in_the_copy() {
+        let desk = Desk::new();
+        desk.ready("s1");
+        desk.write(&desk.work("rapor.md"), "ajanın dosyası\n");
+        desk.write("Gizem/rapor.md", "kullanıcının yeni dosyası\n");
+
+        let added = desk.all().add_new_files("s1").unwrap();
+        assert!(added.added.is_empty());
+        assert!(added.waiting.is_empty());
+        assert_eq!(added.not_added.len(), 1);
+        assert_eq!(added.not_added[0].0, "rapor.md");
+        assert_eq!(desk.text(&desk.work("rapor.md")), "ajanın dosyası\n");
+        let debug = format!("{added:?} | {added}");
+        assert!(!debug.contains("rapor.md"), "{debug}");
+    }
+
+    #[test]
+    fn changed_original_is_only_reported_and_not_copied_again() {
+        let desk = Desk::new();
+        desk.ready("s1");
+        let before = desk.text(&desk.work("alt/notlar.md"));
+        desk.write("Gizem/alt/notlar.md", "Ayşe Yılmaz yeni satır.\n");
+
+        let added = desk.all().add_new_files("s1").unwrap();
+        assert!(added.added.is_empty());
+        assert!(added.waiting.is_empty());
+        assert_eq!(added.changed_originals, vec!["alt/notlar.md"]);
+        assert_eq!(desk.text(&desk.work("alt/notlar.md")), before);
+    }
+
+    #[test]
+    fn a_crash_while_adding_new_files_leaves_old_or_finished_state() {
+        let desk = Desk::new();
+        let run_step = |step: usize| {
+            files::remove(&desk.path("Gizem/notlar.md")).unwrap();
+            files::remove(&desk.path("Gizem/alt/liste.md")).unwrap();
+            files::remove(&desk.path("data/private/s1")).unwrap();
+            desk.ready("s1");
+            let person = desk.person();
+            desk.write("Gizem/notlar.md", "Ayşe Yılmaz aradı.\n");
+            desk.write("Gizem/alt/liste.md", "Mert Karataş aradı.\n");
+
+            let crashed = crash_at(step, || drop(desk.all().add_new_files("s1").unwrap()));
+            if crashed {
+                // Results must never take an in-flight added file for agent work or deleted.
+                let results = desk.results().unwrap();
+                assert!(
+                    results.written.is_empty(),
+                    "step {step}: {:?}",
+                    results.written
+                );
+                assert!(
+                    results.deleted.is_empty(),
+                    "step {step}: {:?}",
+                    results.deleted
+                );
+                for (file, must_hide) in [("notlar.md", "Ayşe"), ("alt/liste.md", "Mert")] {
+                    let path = desk.path(&desk.work(file));
+                    if path.exists() {
+                        let text = desk.text(&desk.work(file));
+                        assert!(text.contains("Kişi_"), "step {step}: {text}");
+                        assert!(!text.contains(must_hide), "step {step}: {text}");
+                    }
+                }
+                desk.all().add_new_files("s1").unwrap();
+            }
+            let first = desk.text(&desk.work("notlar.md"));
+            assert!(first.contains(&person), "step {step}: {first}");
+            let second = desk.text(&desk.work("alt/liste.md"));
+            assert!(second.contains("Kişi_"), "step {step}: {second}");
+            assert!(!second.contains("Mert"), "step {step}: {second}");
+            assert!(desk.files("data/private-vault/staging").is_empty());
+            let results = desk.results().unwrap();
+            assert!(
+                results.written.is_empty(),
+                "step {step}: {:?}",
+                results.written
+            );
+            assert!(
+                results.deleted.is_empty(),
+                "step {step}: {:?}",
+                results.deleted
+            );
+            crashed
+        };
+        let steps = (0..).take_while(|step| run_step(*step)).count();
+        assert!(steps >= 3, "expected multiple crash steps, got {steps}");
+    }
+
+    #[test]
+    fn ordinary_sessions_are_untouched_by_added_file_check() {
+        let desk = Desk::new();
+        desk.write("plain/a.md", "hello\n");
+        let start = crate::private_run::Start {
+            run_id: "plain-run",
+            data_dir: &desk.path("data"),
+            project_root: &desk.path("plain"),
+            provider: crate::adapter::ProviderId::CLAUDE,
+            parent: None,
+            trigger: None,
+        };
+        let place = crate::private_run::Place::enter(&start).unwrap();
+        assert!(!place.is_private());
+        assert!(place.added_notice().is_none());
+        assert_eq!(desk.text("plain/a.md"), "hello\n");
+    }
 }
