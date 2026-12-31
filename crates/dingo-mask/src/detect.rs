@@ -8,7 +8,13 @@ use crate::fold;
 use crate::pseudonym::{self, Part, PERSON};
 use crate::whose::{self, Fit, Fits, Near, Question};
 
-pub use crate::patterns::patterns;
+/// Fixed patterns and street/postal addresses together, in order and without overlap.
+pub fn patterns(text: &str) -> Vec<Span> {
+    join(
+        crate::patterns::patterns(text),
+        crate::address::address_spans(text),
+    )
+}
 
 /// Which value a part of a text is. Numbers are places in the vault.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

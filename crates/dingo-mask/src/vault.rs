@@ -16,7 +16,7 @@ use crate::names::{Answer, Answered};
 use crate::number::Factor;
 use crate::pseudonym::{Found, Labels, Part, COMPANY, PERSON};
 use crate::suspects::Harmless;
-use crate::{alias, edit, files, fold, patterns, pseudonym, Error, Result};
+use crate::{address, alias, edit, files, fold, patterns, pseudonym, Error, Result};
 
 const MAGIC: &[u8] = b"dingo-mask vault 3\n";
 /// Before a value had several spellings, and before the vault had answers of the user. A program
@@ -826,6 +826,9 @@ impl Vault {
 
 /// What the spellings of a value with this label share.
 fn value_key(value: &str, label: &str) -> String {
+    if label == pseudonym::ADDRESS {
+        return address::value_key(value);
+    }
     patterns::value_key(value, label).unwrap_or_else(|| alias::identity_key(value, label))
 }
 

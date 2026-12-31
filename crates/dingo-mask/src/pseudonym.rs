@@ -36,8 +36,9 @@ pub const PIN: &str = "PIN";
 pub const CVV: &str = "CVV";
 pub const IMEI: &str = "IMEI";
 pub const VIN: &str = "ŞasiNo";
+pub const ADDRESS: &str = "Adres";
 
-const BUILT_IN: [&str; 31] = [
+const BUILT_IN: [&str; 32] = [
     PERSON,
     COMPANY,
     NUMBER,
@@ -69,6 +70,7 @@ const BUILT_IN: [&str; 31] = [
     CVV,
     IMEI,
     VIN,
+    ADDRESS,
 ];
 
 /// What a pseudonym stands for. A part of a name has the number of the whole one, so that an agent

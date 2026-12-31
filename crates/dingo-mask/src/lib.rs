@@ -15,6 +15,7 @@
 //! [`columns::answer`], and both keep it in [`Rules`]. [`chat`] turns the messages of a talk about
 //! the copy.
 
+pub(crate) mod address;
 mod alias;
 mod apart;
 pub mod chat;
