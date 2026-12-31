@@ -391,7 +391,7 @@ fn turn_file(
     if turn.has_key_in(&text) {
         return Err(holds_key());
     }
-    let (mark, body) = match text.strip_prefix('\u{feff}') {
+    let (mut mark, body) = match text.strip_prefix('\u{feff}') {
         Some(rest) => ("\u{feff}", rest),
         None => ("", &*text),
     };
@@ -399,6 +399,10 @@ fn turn_file(
         Kind::Csv => csv::turn(turn, body, &rules.table(&path, None), notes)?,
         _ => turn.free(body).unwrap_or_else(|| body.to_owned()),
     };
+    // Keep a UTF-8 mark if stripping a UTF-16 BOM would leave bytes ambiguous with Windows-1254.
+    if mark.is_empty() && encoding::needs_utf8_bom(turned.as_bytes()) {
+        mark = "\u{feff}";
+    }
     Ok(format!("{mark}{turned}").into_bytes())
 }
 

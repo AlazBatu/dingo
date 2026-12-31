@@ -338,7 +338,10 @@ fn ambiguous_utf8_and_foreign_single_byte_encodings_are_refused() {
         ("amb_c.txt", b"KILI\xc7\x92a"),
         ("amb_s.txt", b"TA\xde\x92a"),
         ("amb_g.txt", b"DA\xd0\x92dan"),
+        ("amb_g_pair.txt", b"DA\xd0\x92\xd0\x92"),
         ("amb_s_quote.txt", b"BA\xde\x94"),
+        ("amb_hebrew.txt", b"10\xd7\x92"),
+        ("amb_u_hat.txt", b"U\xdb\x92a"),
         // Broken or truncated UTF-8 across scripts and symbols.
         ("broken_ru.txt", b"\xd0\x98\xd0\xb2\xd0\xb0\xd0\xbd \xfe"),
         ("broken_el.txt", b"\xce\xb1\xce\xb2 \xfe"),
@@ -367,6 +370,11 @@ fn ambiguous_utf8_and_foreign_single_byte_encodings_are_refused() {
         ("cp857_cag.txt", b"\x80a\xa7"),
         ("mac_omer.txt", b"\x85mer"),
         ("mac_can.txt", b"\x82an"),
+        ("mac_yilmaz.txt", b"Y\xddlmaz"),
+        ("mac_oguz.txt", b"O\xdbuz"),
+        ("mac_cinar.txt", b"\x82\xddnar"),
+        ("mac_kapi.txt", b"kap\xdd"),
+        ("mac_dag.txt", b"da\xdb"),
         // Raw non-Turkish bytes.
         ("ff.txt", b"\xff"),
         ("fffe.csv", b"Yetkili\n\xff\xfe\n"),
@@ -390,6 +398,42 @@ fn ambiguous_utf8_and_foreign_single_byte_encodings_are_refused() {
         "{:?}",
         found.refused
     );
+}
+
+#[test]
+fn utf16_text_with_ambiguous_utf8_pairs_survives_second_read() {
+    let desk = Desk::new(RULES);
+    let text = "Şükrü Çoğalır ve ALݒnin KILIǒa DAВdan TAޒa.\n";
+    desk.write("real/a.csv", encode_utf16_le(CSV_TEXT));
+    desk.write("real/le.txt", encode_utf16_le(text));
+    desk.write("real/be.md", encode_utf16_be(text));
+    desk.mask();
+
+    for file in ["le.txt", "be.md"] {
+        let masked = desk.text(&format!("masked/{file}"));
+        assert!(masked.starts_with('\u{feff}'), "{file}: {masked:?}");
+        assert_eq!(
+            holds(masked.as_bytes(), &["Şükrü", "Çoğalır"]),
+            None,
+            "{file}: {masked}"
+        );
+    }
+
+    let rules = Rules::parse(RULES).unwrap();
+    let vault = Vault::open(
+        &desk.path("safe/vault"),
+        &KeySource::Given(Key::from_hex(common::KEY).unwrap()),
+    )
+    .unwrap();
+    let listed = names::list(&desk.path("masked"), &rules, &vault).unwrap();
+    assert!(listed.unread.is_empty(), "{:?}", listed.unread);
+
+    desk.unmask();
+    assert_eq!(
+        desk.text("back/le.txt").strip_prefix('\u{feff}'),
+        Some(text)
+    );
+    assert_eq!(desk.text("back/be.md").strip_prefix('\u{feff}'), Some(text));
 }
 
 #[test]

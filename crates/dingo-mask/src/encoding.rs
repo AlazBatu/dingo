@@ -84,10 +84,17 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Cow<'_, str>, &'static str> {
             .copied()
             .any(|byte| byte >= 0x80 && !is_turkish_win1254(byte))
         || has_misplaced_win1254_symbol(bytes)
+        || has_mac_turkish_case_pattern(bytes)
     {
         return Err(UNCLEAR);
     }
     Ok(Cow::Owned(decode_windows_1254(bytes)))
+}
+
+/// Whether valid UTF-8 `bytes` need a UTF-8 BOM so a later read does not treat them as ambiguous
+/// with Turkish Windows-1254.
+pub(crate) fn needs_utf8_bom(bytes: &[u8]) -> bool {
+    is_ambiguous_utf8_or_win1254(bytes)
 }
 
 fn decode_utf16(bytes: &[u8], pair: fn([u8; 2]) -> u16) -> Result<String, &'static str> {
@@ -196,34 +203,59 @@ fn is_win1254_continuation_symbol(byte: u8) -> bool {
     (0x80..=0xBF).contains(&byte) && is_win1254_symbol(byte)
 }
 
-fn is_cyrillic_2byte(bytes: &[u8], at: usize) -> bool {
+fn is_non_ambiguous_cyrillic_2byte(bytes: &[u8], at: usize) -> bool {
     matches!(
         (bytes.get(at), bytes.get(at + 1)),
-        (Some(0xD0..=0xD3), Some(0x80..=0xBF))
+        (Some(0xD0), Some(0x90 | 0x95 | 0x98..=0xBF)) | (Some(0xD1), Some(0x80..=0xBF))
     )
+}
+
+fn is_letter_byte(byte: u8) -> bool {
+    byte.is_ascii_alphabetic() || is_turkish_win1254_letter(byte)
+}
+
+fn is_lowercase_letter_byte(byte: u8) -> bool {
+    byte.is_ascii_lowercase()
+        || matches!(
+            byte,
+            0xE2 | 0xE7 | 0xEE | 0xF0 | 0xF6 | 0xFB | 0xFC | 0xFD | 0xFE
+        )
+}
+
+fn is_ambiguous_win1254_pair(bytes: &[u8], at: usize, in_valid_utf8: bool) -> bool {
+    let (Some(&lead), Some(&next)) = (bytes.get(at), bytes.get(at + 1)) else {
+        return false;
+    };
+    if !is_win1254_continuation_symbol(next) {
+        return false;
+    }
+    match lead {
+        0xC7 | 0xD6 | 0xDC | 0xDD | 0xDE => true,
+        0xD0 if !in_valid_utf8
+            || matches!(next, 0x80 | 0x82 | 0x84 | 0x85 | 0x91..=0x94 | 0x96 | 0x97) =>
+        {
+            let prev_cyrillic = at >= 2 && is_non_ambiguous_cyrillic_2byte(bytes, at - 2);
+            let next_cyrillic = is_non_ambiguous_cyrillic_2byte(bytes, at + 2);
+            !prev_cyrillic && !next_cyrillic
+        }
+        0xD7 => {
+            let prev_same = at >= 2 && bytes.get(at - 2) == Some(&0xD7);
+            let next_same = bytes.get(at + 2) == Some(&0xD7);
+            !prev_same && !next_same
+        }
+        0xDB => {
+            let prev_same = at >= 2 && matches!(bytes.get(at - 2), Some(0xD8..=0xDB));
+            let next_same = matches!(bytes.get(at + 2), Some(0xD8..=0xDB));
+            !prev_same && !next_same
+        }
+        _ => false,
+    }
 }
 
 /// Catches valid UTF-8 byte pairs that are also common Turkish Windows-1254 sequences, such as
 /// `ALİ’nin` (`DD 92`), `KILIÇ’a` (`C7 92`), `TAŞ’a` (`DE 92`), or `DAĞ’dan` (`D0 92`).
 fn is_ambiguous_utf8_or_win1254(bytes: &[u8]) -> bool {
-    let mut at = 0;
-    while at + 1 < bytes.len() {
-        let (lead, next) = (bytes[at], bytes[at + 1]);
-        let ambiguous = match lead {
-            0xC7 | 0xD6 | 0xDC | 0xDD | 0xDE => is_win1254_continuation_symbol(next),
-            0xD0 if matches!(next, 0x80 | 0x82 | 0x84 | 0x85 | 0x91..=0x94 | 0x96 | 0x97) => {
-                let prev_cyrillic = at >= 2 && is_cyrillic_2byte(bytes, at - 2);
-                let next_cyrillic = is_cyrillic_2byte(bytes, at + 2);
-                !prev_cyrillic && !next_cyrillic
-            }
-            _ => false,
-        };
-        if ambiguous {
-            return true;
-        }
-        at += 1;
-    }
-    false
+    (0..bytes.len()).any(|at| is_ambiguous_win1254_pair(bytes, at, true))
 }
 
 /// Catches damaged, truncated, or mixed UTF-8 across all lead bytes so Turkish text like `Yılmaz`
@@ -254,18 +286,8 @@ fn looks_like_broken_utf8(bytes: &[u8]) -> bool {
         };
         let chunk = at.checked_add(width).and_then(|end| bytes.get(at..end));
         if chunk.is_some_and(|slice| std::str::from_utf8(slice).is_ok()) {
-            let allowed_win1254_pair = width == 2
-                && is_win1254_continuation_symbol(bytes[at + 1])
-                && match lead {
-                    0xC7 | 0xD6 | 0xDC | 0xDD | 0xDE => true,
-                    0xD0 => {
-                        let prev_cyrillic = at >= 2 && is_cyrillic_2byte(bytes, at - 2);
-                        let next_cyrillic = is_cyrillic_2byte(bytes, at + 2);
-                        !prev_cyrillic && !next_cyrillic
-                    }
-                    _ => false,
-                };
-            if !allowed_win1254_pair {
+            let allowed = width == 2 && is_ambiguous_win1254_pair(bytes, at, false);
+            if !allowed {
                 return true;
             }
             at += 2;
@@ -276,14 +298,14 @@ fn looks_like_broken_utf8(bytes: &[u8]) -> bool {
     false
 }
 
-/// Rejects Windows-1254 symbols sitting inside ASCII words where they actually come from another
-/// code page such as CP857 (`ö` = `0x94`, `Ö` = `0x99`, `Ç` = `0x80`, `ğ` = `0xA7`) or MacTurkish
+/// Rejects Windows-1254 symbols sitting inside words where they actually come from another code
+/// page such as CP857 (`ö` = `0x94`, `Ö` = `0x99`, `Ç` = `0x80`, `ğ` = `0xA7`) or MacTurkish
 /// (`Ö` = `0x85`, `Ç` = `0x82`).
 fn has_misplaced_win1254_symbol(bytes: &[u8]) -> bool {
-    let is_ascii_letter = |at: usize| bytes.get(at).is_some_and(u8::is_ascii_alphabetic);
+    let is_letter = |at: usize| bytes.get(at).copied().is_some_and(is_letter_byte);
     for (at, &byte) in bytes.iter().enumerate() {
-        let prev_letter = at > 0 && is_ascii_letter(at - 1);
-        let next_letter = is_ascii_letter(at + 1);
+        let prev_letter = at > 0 && is_letter(at - 1);
+        let next_letter = is_letter(at + 1);
         let bad = match byte {
             0x84 | 0x8B | 0x91 | 0x93 | 0xAB => prev_letter && next_letter,
             0x94 | 0x99 | 0xA9 | 0xAE | 0x85 | 0xBB | 0x9B => next_letter,
@@ -293,6 +315,25 @@ fn has_misplaced_win1254_symbol(bytes: &[u8]) -> bool {
             _ => false,
         };
         if bad {
+            return true;
+        }
+    }
+    false
+}
+
+/// Rejects MacTurkish `ı` (`0xDD`, which is `İ` in Windows-1254) and `ğ` (`0xDB`, which is `Û`
+/// in Windows-1254) when they sit inside lowercase/titlecase words.
+fn has_mac_turkish_case_pattern(bytes: &[u8]) -> bool {
+    for (at, &byte) in bytes.iter().enumerate() {
+        if !matches!(byte, 0xDD | 0xDB) {
+            continue;
+        }
+        let prev = at.checked_sub(1).and_then(|i| bytes.get(i)).copied();
+        let next = bytes.get(at + 1).copied();
+        let prev_lower = prev.is_some_and(is_lowercase_letter_byte);
+        let prev_letter = prev.is_some_and(is_letter_byte);
+        let next_lower = next.is_some_and(is_lowercase_letter_byte);
+        if prev_lower || (prev_letter && next_lower) {
             return true;
         }
     }
