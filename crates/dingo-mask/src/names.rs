@@ -86,10 +86,14 @@ pub struct List {
 pub fn list(masked: &Path, rules: &Rules, vault: &Vault) -> Result<List> {
     let harmless = vault.harmless();
     let labels = rules.labels().chain(vault.own_labels());
-    let mut reader = Reader {
-        listing: Listing::new(labels, &harmless),
-        vault,
-    };
+    let mut listing = Listing::new(labels, &harmless);
+    listing.add_known_words(
+        vault
+            .answers()
+            .filter(|one| one.answer != Answer::Harmless)
+            .map(|one| one.name.as_str()),
+    );
+    let mut reader = Reader { listing, vault };
     let unread = read_masked(masked, rules, vault, &mut reader)?;
     let is_open = |one: &Suspect| !vault.has_answer(&one.name, one.small);
     let (open, still_there) = reader.listing.finish().into_iter().partition(is_open);
@@ -116,7 +120,9 @@ pub fn answer(list: &List, answers: &[Answered], vault: &mut Vault) -> Result<us
     let mut known = Vec::new();
     for (one, number) in answers.iter().zip(1..) {
         known.push(match listed.get(&fold::same_value_key(&one.name)) {
-            // The word goes into the vault as the copy writes it.
+            // The word goes into the vault as the copy writes it. Never store `also` entries
+            // separately: doing so gives the same person a second pseudonym and leaves stale
+            // short-form answers behind when the parent answer changes.
             Some(listed) => (&listed.name, one.answer, listed.small),
             None if vault.answer(&one.name).is_some() => (&one.name, one.answer, false),
             None => {
@@ -127,8 +133,8 @@ pub fn answer(list: &List, answers: &[Answered], vault: &mut Vault) -> Result<us
     }
     let new = known
         .iter()
-        .filter(|(name, answer, small)| vault.keep_answer(name, *answer, *small));
-    let new = new.count();
+        .filter(|(name, answer, small)| vault.keep_answer(name, *answer, *small))
+        .count();
     vault.save()?;
     Ok(new)
 }

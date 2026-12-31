@@ -1,6 +1,6 @@
 //! What the list "Are these names?" asks about, and what it leaves out. All names are invented.
 
-use dingo_mask::suspects::{list, Harmless, Reason, Suspect};
+use dingo_mask::suspects::{list, Guess, Harmless, Reason, Suspect};
 
 fn ask(text: &str) -> Vec<Suspect> {
     list([text], &[], &Harmless::default())
@@ -334,4 +334,424 @@ fn debug_output_hides_the_name() {
         !shown.contains("vestell") && !shown.contains("görüştük"),
         "{shown}"
     );
+}
+
+fn find<'a>(all: &'a [Suspect], name: &str) -> &'a Suspect {
+    all.iter().find(|one| one.name == name).unwrap_or_else(|| {
+        let names: Vec<_> = all.iter().map(|one| one.name.as_str()).collect();
+        panic!("missing {name:?} in {names:?}")
+    })
+}
+
+#[test]
+fn short_forms_group_under_unique_full_names() {
+    let text = "Toplantıya Defne Aksoy ve Mert Korkmaz katıldı. \
+        Defne onayladı, Aksoy imzaladı, D. Aksoy not aldı, defne.a gönderdi. \
+        Mert aradı. Ece Korkmaz da geldi, Ece yazdı. Korkmaz karar verecek.";
+    let all = ask(text);
+    let defne = find(&all, "Defne Aksoy");
+    assert_eq!(defne.guess, Guess::Person);
+    for alt in ["Defne", "Aksoy", "D. Aksoy", "defne.a"] {
+        assert!(
+            defne.also.iter().any(|a| a == alt),
+            "{alt} missing from {:?}",
+            defne.also
+        );
+    }
+    assert_eq!(defne.places, 5);
+    assert!(all.iter().all(|one| one.name != "Defne"));
+    assert!(all.iter().all(|one| one.name != "Aksoy"));
+    assert!(all.iter().all(|one| one.name != "D. Aksoy"));
+    assert!(all.iter().all(|one| one.name != "defne.a"));
+
+    let mert = find(&all, "Mert Korkmaz");
+    assert!(mert.also.iter().any(|a| a == "Mert"));
+    let ece = find(&all, "Ece Korkmaz");
+    assert!(ece.also.iter().any(|a| a == "Ece"));
+    // Shared last name stays an entry of its own.
+    let korkmaz = find(&all, "Korkmaz");
+    assert!(korkmaz.also.is_empty());
+}
+
+#[test]
+fn company_short_forms_and_chains_group_unless_ambiguous() {
+    let text = "Poyraz Tekstil Sanayi A.Ş. ödeme yaptı. \
+        Poyraz Tekstil onayladı. Poyraz aradı. \
+        Çınar Lojistik ve Çınar Tekstil ile görüştük. Çınar yazdı.";
+    let all = ask(text);
+    let poyraz = find(&all, "Poyraz Tekstil Sanayi A.Ş.");
+    assert_eq!(poyraz.guess, Guess::Company);
+    assert!(poyraz.also.iter().any(|a| a == "Poyraz Tekstil"));
+    assert!(poyraz.also.iter().any(|a| a == "Poyraz"));
+    assert_eq!(poyraz.places, 3);
+    assert!(all.iter().all(|one| one.name != "Poyraz"));
+    assert!(all.iter().all(|one| one.name != "Poyraz Tekstil"));
+    // Ambiguous short form stays separate.
+    find(&all, "Çınar");
+}
+
+#[test]
+fn like_hints_typing_mistakes_without_merging() {
+    let text = "Ahmet aradı. Ahmet geldi. Ahmt yazdı. Ahmat sordu. Ahmmet döndü. \
+        Yılmaz aradı. Yılmaz geldi. Yılmza yazdı. \
+        Kaan aradı. Kaan geldi. Kana yazdı. \
+        Raporu Mert yazdı. Raporu Merd yazdı. \
+        Raporu Kaya yazdı. Raporu Kay yazdı.";
+    let all = ask(text);
+    assert_eq!(find(&all, "Ahmt").like.as_deref(), Some("Ahmet"));
+    assert_eq!(find(&all, "Ahmat").like.as_deref(), Some("Ahmet"));
+    assert_eq!(find(&all, "Ahmmet").like.as_deref(), Some("Ahmet"));
+    assert_eq!(find(&all, "Yılmza").like.as_deref(), Some("Yılmaz"));
+    assert_eq!(find(&all, "Kana").like.as_deref(), Some("Kaan"));
+    // 4-letter substitution and 3-vs-4 missing are NOT suggested.
+    assert_eq!(find(&all, "Merd").like, None);
+    assert_eq!(find(&all, "Kay").like, None);
+    // Original names remain untouched and never merged.
+    assert_eq!(find(&all, "Ahmet").places, 2);
+    assert_eq!(find(&all, "Yılmaz").places, 2);
+}
+
+#[test]
+fn suspect_json_includes_guess_unlikely_also_and_like() {
+    let one = only("Dün Vestell geldi.");
+    let json = serde_json::to_value(&one).unwrap();
+    assert_eq!(json.get("guess"), Some(&serde_json::json!("company")));
+    assert_eq!(json.get("unlikely"), Some(&serde_json::json!(false)));
+    assert_eq!(json.get("also"), Some(&serde_json::json!([])));
+    assert_eq!(json.get("like"), Some(&serde_json::Value::Null));
+}
+
+#[test]
+fn unlikely_flag_is_strict_and_entries_stand_last() {
+    let cased = "Bu iş için bizden ayda 85 ton istiyor. \
+        Şirket eylül ayında teklif verdi. Ödeme kasım ayında olacak. \
+        Fiyat sabit kalacak. Teminat mektubu nakde çevrilecek. Dün Vestell aradı.";
+    let all = ask(cased);
+    for word in ["ayda", "eylül", "kasım", "sabit", "nakde"] {
+        assert!(find(&all, word).unlikely, "{word}");
+    }
+    // `guess` is only `person` or `company`.
+    for one in &all {
+        assert!(matches!(one.guess, Guess::Person | Guess::Company));
+    }
+    // Unlikely entries stand last in the list.
+    let first_unlikely = all.iter().position(|s| s.unlikely).unwrap();
+    assert!(all[first_unlikely..].iter().all(|s| s.unlikely));
+    assert!(all[..first_unlikely].iter().all(|s| !s.unlikely));
+
+    // Common first or company names are never marked unlikely.
+    for word in ["güven", "umut", "deniz", "barış", "kale"] {
+        let text = format!("Raporu {word} ile kontrol ettik.");
+        let found = ask(&text);
+        if let Some(one) = found.iter().find(|s| s.name == word) {
+            assert!(!one.unlikely, "{word} in {text}");
+        }
+    }
+
+    // In a text without proper capitals, nothing is marked unlikely.
+    let lower = "dün ayda eylül kasım sabit nakde için ödeme yaptık.";
+    for one in ask(lower) {
+        assert!(!one.unlikely, "{}", one.name);
+    }
+
+    // Capitalized words are never marked unlikely.
+    for word in ["Ayda", "Eylül", "Kasım", "Sabit"] {
+        let text = format!("Raporu dün {word} gönderdi.");
+        assert!(!find(&ask(&text), word).unlikely, "{word}");
+    }
+
+    // A word shared by suspected multi-word names stays open and is never unlikely.
+    let text = "Eylül Gıda teklif verdi. Eylül Tekstil aradı. Ödeme eylül ayında yapılacak.";
+    let found = ask(text);
+    assert!(!find(&found, "eylül").unlikely);
+}
+
+#[test]
+fn careless_text_uses_sentence_position_and_keeps_trade_words() {
+    let cases = [
+        ("dün güven plastik ile anlaşma imzaladık.", "güven plastik"),
+        (
+            "dün örnek lojistik ile anlaşma imzaladık.",
+            "örnek lojistik",
+        ),
+        ("dün mert çelik aradı.", "mert çelik"),
+        ("satın alma müdürü burak kaya geldi.", "burak kaya"),
+        ("dün aslı hanım ile görüştük.", "aslı"),
+    ];
+    for (text, expected) in cases {
+        let all = ask(text);
+        assert!(
+            all.iter().any(|one| one.name.contains(expected)),
+            "{text}: {:?}",
+            all.iter().map(|one| &one.name).collect::<Vec<_>>()
+        );
+    }
+
+    // Company with trade word includes the trade word in the entry.
+    let gp = ask("dün güven plastik ile anlaşma imzaladık.");
+    let one = find(&gp, "güven plastik");
+    assert_eq!(one.guess, Guess::Company);
+
+    // Two or three capital initials that sign or approve something.
+    for (text, expected) in [
+        ("AY onayladı", "AY"),
+        ("Teklifi MK imzaladı.", "MK"),
+        ("onay: SB", "SB"),
+    ] {
+        let all = ask(text);
+        let one = find(&all, expected);
+        assert_eq!(one.reason, Reason::ShortForm, "{text}");
+        assert_eq!(one.guess, Guess::Person, "{text}");
+    }
+}
+
+#[test]
+fn plain_turkish_text_without_names_stays_quiet() {
+    let cased = "Müşterilerimizin bekleyen siparişlerini yarın sevk edeceğiz. \
+        Ürünler kara yoluyla gönderilecek. Fiyatlar bu ay düştü, yeni teklifleri paylaşacağız. \
+        Kalite ekibi raporları inceledi ve depoya bilgi verdi. \
+        Ödeme planını muhasebe ile birlikte güncelledik.";
+    assert!(ask(cased).is_empty());
+
+    let lower = "müşterilerimizin bekleyen siparişlerini yarın sevk edeceğiz. \
+        yeni sistem ile çalışıyoruz. müşteri ile anlaşma yaptık. \
+        şirket ödedi ve ekip onayladı. yeni plastik malzemeleri inceledik.";
+    let found = ask(lower);
+    assert!(
+        found.len() <= 2,
+        "{:?}",
+        found.iter().map(|s| &s.name).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn different_people_never_merge_together() {
+    for (text, must_stay_apart) in [
+        (
+            "Dün Can Er geldi. Sonra Caner ve Ercan aradı.",
+            &["Can Er", "Caner", "Ercan"][..],
+        ),
+        ("Dün Ali Su geldi. Sonra Asu aradı.", &["Ali Su", "Asu"]),
+        (
+            "Dün Selin Ay geldi. Sonra Selina aradı.",
+            &["Selin Ay", "Selina"],
+        ),
+        (
+            "Dün Ali Han geldi. Sonra Alihan aradı.",
+            &["Ali Han", "Alihan"],
+        ),
+        (
+            "Dün Şen Kaya geldi. Raporu Sen yazdı.",
+            &["Şen Kaya", "Sen"],
+        ),
+        (
+            "Dün Can Kaya geldi. Sonra Can Kaya Lojistik aradı.",
+            &["Can Kaya", "Can Kaya Lojistik"],
+        ),
+        ("dün ahmet ve mehmet ile görüştük.", &["ahmet", "mehmet"]),
+    ] {
+        let all = ask(text);
+        for name in must_stay_apart {
+            let one = find(&all, name);
+            assert!(
+                one.also.is_empty(),
+                "{text}: {name} unexpectedly absorbed {:?}",
+                one.also
+            );
+        }
+    }
+
+    // Glued CamelCase still folds into the matching full name.
+    let glued = ask("Dün Ayşe Yılmaz geldi. Dosyayı AyşeYılmaz yükledi.");
+    assert!(find(&glued, "Ayşe Yılmaz")
+        .also
+        .iter()
+        .any(|a| a == "AyşeYılmaz"));
+
+    // Missing space before capitalized pronoun `O` must not create `Ahmet.O`.
+    let o_case = ask("Toplantıya Ahmet.O da katıldı.");
+    assert!(o_case.iter().all(|s| s.name != "Ahmet.O"));
+}
+
+#[test]
+fn person_names_stay_open_or_non_harmless_in_mixed_casing() {
+    // Lowercase ordinary-word surname before `bey`/`hanım` on a capitalized line.
+    let bey = ask("Dün genç bey geldi.");
+    let genc = find(&bey, "genç");
+    assert_eq!(genc.reason, Reason::Title);
+    assert_eq!(genc.guess, Guess::Person);
+
+    let full_bey = ask("Dün ali genç hanım geldi.");
+    assert!(full_bey.iter().any(|s| s.name == "ali genç"));
+
+    // Lowercase two-word name after a role or before `ile görüştük` on a capitalized line.
+    let role = ask("Hukuktan avukat ali genç geldi.");
+    assert!(role.iter().any(|s| s.name.contains("ali")));
+    let ile = ask("Dün mert karaca ile görüştük.");
+    assert!(ile.iter().any(|s| s.name == "mert karaca"));
+
+    // Candidate unlikely words used as actors are NEVER marked unlikely.
+    for (text, word) in [
+        ("Dün eylül onayladı.", "eylül"),
+        ("Faturayı sabit ödedi.", "sabit"),
+        ("Dün ayda aradı.", "ayda"),
+        ("Bugün kasım imzaladı.", "kasım"),
+        ("Dün ayda ile görüştük.", "ayda"),
+    ] {
+        let found = ask(text);
+        let one = find(&found, word);
+        assert!(!one.unlikely, "{text}");
+    }
+
+    // Bare `müdür` followed by an ordinary dative noun must not become a false positive.
+    let plain = ask("genel müdür toplantıya katıldı.");
+    assert!(
+        plain.iter().all(|s| s.name != "toplantıya"),
+        "{:?}",
+        plain.iter().map(|s| &s.name).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn answering_main_entry_keeps_one_identity_and_consistent_answers() {
+    use dingo_mask::{mask, names, Existing, Key, KeySource, Rules, Vault};
+    use std::fs;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "dingo-mask-short-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let real = dir.join("real");
+    let masked = dir.join("masked");
+    let vault_path = dir.join("vault");
+    fs::create_dir_all(&real).unwrap();
+
+    let text = "Dün Kuzey Lojistik teklif verdi. Kuzey aradı. \
+        Poyraz Tekstil Sanayi A.Ş. onayladı. Poyraz Tekstil yazdı. Poyraz ödedi. \
+        Ahmet Yılmaz geldi. Ahmet aradı. Yılmaz onayladı. A. Yılmaz yazdı. ahmet.y imzaladı.\n";
+    fs::write(real.join("not.txt"), text).unwrap();
+
+    let key = KeySource::Given(
+        Key::from_hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f").unwrap(),
+    );
+    let rules = Rules::parse("").unwrap();
+    let mut vault = Vault::create(&vault_path, &key).unwrap();
+    mask(&real, &masked, &rules, &mut vault, Existing::Overwrite).unwrap();
+
+    let first = names::list(&masked, &rules, &vault).unwrap();
+    assert_eq!(
+        first.open.len(),
+        3,
+        "{:?}",
+        first.open.iter().map(|s| &s.name).collect::<Vec<_>>()
+    );
+    let answers = vec![
+        names::Answered {
+            name: "Kuzey Lojistik".to_owned(),
+            answer: names::Answer::Company,
+        },
+        names::Answered {
+            name: "Poyraz Tekstil Sanayi A.Ş.".to_owned(),
+            answer: names::Answer::Company,
+        },
+        names::Answered {
+            name: "Ahmet Yılmaz".to_owned(),
+            answer: names::Answer::Person,
+        },
+    ];
+    names::answer(&first, &answers, &mut vault).unwrap();
+    mask(&real, &masked, &rules, &mut vault, Existing::Overwrite).unwrap();
+
+    let second = names::list(&masked, &rules, &vault).unwrap();
+    // Only the exact entries the user answered are stored — no hidden extra short-form records.
+    assert_eq!(second.answered.len(), 3, "{:?}", second.answered);
+    let out = fs::read_to_string(masked.join("not.txt")).unwrap();
+    // Linked person short forms share the person's single `Kişi_` pseudonym and are not re-asked.
+    let re = regex::Regex::new(r"Kişi_(\d+) geldi").unwrap();
+    let digits = &re.captures(&out).expect(&out)[1];
+    assert!(out.contains(&format!("KişiAd_{digits} aradı")), "{out}");
+    assert!(
+        out.contains(&format!("KişiSoyad_{digits} onayladı")),
+        "{out}"
+    );
+    assert!(out.contains(&format!("KişiKısa_{digits} yazdı")), "{out}");
+    assert_eq!(out.matches("Kişi_").count(), 1, "{out}");
+    for linked in ["Ahmet", "Yılmaz", "A. Yılmaz"] {
+        assert!(!out.contains(linked), "{linked} left open in: {out}");
+        assert!(
+            second.open.iter().all(|s| s.name != linked),
+            "{linked} re-asked"
+        );
+    }
+
+    // Unlinked company short forms (`Kuzey`, `Poyraz`) are NOT silently given a second identity
+    // or hidden behind stale vault answers: they remain open until `alias.rs` links them.
+    // For `ahmet.y`, `detect.rs` already replaces `ahmet` with `KişiAd_{digits}` (no second `Kişi_`).
+    assert!(!out.contains("ahmet"), "ahmet left open in: {out}");
+    for unlinked in ["Kuzey", "Poyraz"] {
+        assert!(
+            second.open.iter().any(|s| s.name == unlinked),
+            "{unlinked} should stay askable without alias link: {:?}",
+            second.open.iter().map(|s| &s.name).collect::<Vec<_>>()
+        );
+    }
+
+    // Changing parent answers leaves no stale short-form entries in `answered`.
+    let revised = vec![
+        names::Answered {
+            name: "Kuzey Lojistik".to_owned(),
+            answer: names::Answer::Harmless,
+        },
+        names::Answered {
+            name: "Poyraz Tekstil Sanayi A.Ş.".to_owned(),
+            answer: names::Answer::Harmless,
+        },
+        names::Answered {
+            name: "Ahmet Yılmaz".to_owned(),
+            answer: names::Answer::Harmless,
+        },
+    ];
+    names::answer(&second, &revised, &mut vault).unwrap();
+    let after_change = names::list(&masked, &rules, &vault).unwrap();
+    assert_eq!(
+        after_change.answered.len(),
+        3,
+        "{:?}",
+        after_change.answered
+    );
+    assert!(
+        after_change
+            .answered
+            .iter()
+            .all(|a| a.answer == names::Answer::Harmless),
+        "{:?}",
+        after_change.answered
+    );
+
+    // Vault-known competing person prevents folding a new short form into one suspect.
+    names::answer(&after_change, &answers[2..3], &mut vault).unwrap();
+    let real2 = dir.join("real2");
+    let masked2 = dir.join("masked2");
+    fs::create_dir_all(&real2).unwrap();
+    fs::write(
+        real2.join("not.txt"),
+        "Raporu Ahmet Demir yazdı. Ahmet onayladı.\n",
+    )
+    .unwrap();
+    mask(&real2, &masked2, &rules, &mut vault, Existing::Overwrite).unwrap();
+    let list2 = names::list(&masked2, &rules, &vault).unwrap();
+    assert!(
+        list2.open.iter().any(|s| s.name == "Ahmet"),
+        "Ahmet should stay separate when Ahmet Yılmaz is in vault: {:?}",
+        list2
+            .open
+            .iter()
+            .map(|s| (&s.name, &s.also))
+            .collect::<Vec<_>>()
+    );
+
+    let _ = fs::remove_dir_all(&dir);
 }
