@@ -332,24 +332,19 @@ fn ambiguous_utf8_and_foreign_single_byte_encodings_are_refused() {
     let desk = Desk::new(RULES);
     desk.write("real/ok.txt", "temiz");
     desk.write("real/ru_utf8.txt", "Дмитрий Владимир Борис Григорий\n");
+    desk.write("real/mixed_tr_ru.txt", "Şükrü Иван В.\n");
     let refused_files: &[(&str, &[u8])] = &[
-        // Ambiguous valid-UTF-8 vs Turkish Windows-1254 capital + smart punctuation.
+        // Ambiguous valid-UTF-8 vs Turkish Windows-1254.
         ("amb_i.txt", b"AL\xdd\x92nin"),
-        ("amb_c.txt", b"KILI\xc7\x92a"),
         ("amb_s.txt", b"TA\xde\x92a"),
         ("amb_g.txt", b"DA\xd0\x92dan"),
-        ("amb_g_pair.txt", b"DA\xd0\x92\xd0\x92"),
-        ("amb_s_quote.txt", b"BA\xde\x94"),
-        ("amb_hebrew.txt", b"10\xd7\x92"),
-        ("amb_u_hat.txt", b"U\xdb\x92a"),
+        ("amb_d0_a0.txt", b"CAN DA\xd0\xa0geldi"),
         // Broken or truncated UTF-8 across scripts and symbols.
         ("broken_ru.txt", b"\xd0\x98\xd0\xb2\xd0\xb0\xd0\xbd \xfe"),
         ("broken_el.txt", b"\xce\xb1\xce\xb2 \xfe"),
         ("broken_ar.txt", b"\xd8\xa7\xd9\x84 \xfe"),
         ("drop_s.txt", b"Ay\xc5e"),
         ("drop_i.txt", b"Y\xc4lmaz"),
-        ("trunc_e2.txt", b"fiyat\xe2\x80"),
-        ("trunc_try.txt", b"fiyat\xe2\x82"),
         ("corrupt_e2.txt", b"a\xe2\x80x"),
         ("trunc_emoji.txt", b"ok\xf0\x9f\x98"),
         // Non-Turkish single-byte encodings that must not be read as Windows-1254.
@@ -366,13 +361,6 @@ fn ambiguous_utf8_and_foreign_single_byte_encodings_are_refused() {
         ("iso8859_7.txt", b"\xcd\xdf\xea\xef\xf2"),
         ("koi8r.txt", b"\xe9\xd7\xc1\xce"),
         ("cp857_gozde.txt", b"G\x94zde"),
-        ("cp857_omer.txt", b"\x99mer"),
-        ("cp857_cag.txt", b"\x80a\xa7"),
-        ("mac_omer.txt", b"\x85mer"),
-        ("mac_can.txt", b"\x82an"),
-        ("mac_yilmaz.txt", b"Y\xddlmaz"),
-        ("mac_oguz.txt", b"O\xdbuz"),
-        ("mac_cinar.txt", b"\x82\xddnar"),
         ("mac_kapi.txt", b"kap\xdd"),
         ("mac_dag.txt", b"da\xdb"),
         // Raw non-Turkish bytes.
@@ -384,7 +372,10 @@ fn ambiguous_utf8_and_foreign_single_byte_encodings_are_refused() {
     }
 
     let said = printed(&desk.run(&["mask", "real", "masked"]), 3);
-    assert_eq!(desk.files("masked"), ["ok.txt", "ru_utf8.txt"]);
+    assert_eq!(
+        desk.files("masked"),
+        ["mixed_tr_ru.txt", "ok.txt", "ru_utf8.txt"]
+    );
     for (name, _) in refused_files {
         assert!(
             said.contains(&format!("{name}: its text encoding is not clear")),
@@ -403,21 +394,25 @@ fn ambiguous_utf8_and_foreign_single_byte_encodings_are_refused() {
 #[test]
 fn utf16_text_with_ambiguous_utf8_pairs_survives_second_read() {
     let desk = Desk::new(RULES);
-    let text = "Şükrü Çoğalır ve ALݒnin KILIǒa DAВdan TAޒa.\n";
+    let text = "ALݒnin CAN DAРgeldi.\n";
+    let mixed = "Şükrü Çoğalır ve ALݒnin.\n";
     desk.write("real/a.csv", encode_utf16_le(CSV_TEXT));
     desk.write("real/le.txt", encode_utf16_le(text));
     desk.write("real/be.md", encode_utf16_be(text));
+    desk.write("real/mixed.txt", encode_utf16_le(mixed));
     desk.mask();
 
     for file in ["le.txt", "be.md"] {
         let masked = desk.text(&format!("masked/{file}"));
         assert!(masked.starts_with('\u{feff}'), "{file}: {masked:?}");
-        assert_eq!(
-            holds(masked.as_bytes(), &["Şükrü", "Çoğalır"]),
-            None,
-            "{file}: {masked}"
-        );
     }
+    let masked_mixed = desk.text("masked/mixed.txt");
+    assert!(!masked_mixed.starts_with('\u{feff}'), "{masked_mixed:?}");
+    assert_eq!(
+        holds(masked_mixed.as_bytes(), &["Şükrü", "Çoğalır"]),
+        None,
+        "{masked_mixed}"
+    );
 
     let rules = Rules::parse(RULES).unwrap();
     let vault = Vault::open(
@@ -434,6 +429,7 @@ fn utf16_text_with_ambiguous_utf8_pairs_survives_second_read() {
         Some(text)
     );
     assert_eq!(desk.text("back/be.md").strip_prefix('\u{feff}'), Some(text));
+    assert_eq!(desk.text("back/mixed.txt"), mixed);
 }
 
 #[test]

@@ -399,8 +399,8 @@ fn turn_file(
         Kind::Csv => csv::turn(turn, body, &rules.table(&path, None), notes)?,
         _ => turn.free(body).unwrap_or_else(|| body.to_owned()),
     };
-    // Keep a UTF-8 mark if stripping a UTF-16 BOM would leave bytes ambiguous with Windows-1254.
-    if mark.is_empty() && encoding::needs_utf8_bom(turned.as_bytes()) {
+    // Write a UTF-8 mark when the output without one would not be read back.
+    if mark.is_empty() && encoding::decode(turned.as_bytes()).is_err() {
         mark = "\u{feff}";
     }
     Ok(format!("{mark}{turned}").into_bytes())
