@@ -385,6 +385,16 @@ impl Finder {
         start: usize,
         is_apart: &dyn Fn() -> bool,
     ) -> (Option<Match<'_>>, Vec<Match<'_>>) {
+        self.starting_with(text, start, is_apart, true)
+    }
+
+    fn starting_with(
+        &self,
+        text: &str,
+        start: usize,
+        is_apart: &dyn Fn() -> bool,
+        allow_prefix: bool,
+    ) -> (Option<Match<'_>>, Vec<Match<'_>>) {
         let mut all = Vec::new();
         self.follow(0, text, start, is_apart, &mut all);
         if is_apart() {
@@ -398,11 +408,37 @@ impl Finder {
             found.has_title = title == Some(found.last);
         }
         all.sort_by_key(|found| (std::cmp::Reverse(found.range.end), found.known.form));
-        let hide = all.iter().position(|found| found.certain);
+        let hide = all.iter().position(|found| {
+            if !found.certain {
+                return false;
+            }
+            if found.known.form.shape == Shape::Prefix {
+                return allow_prefix && !self.covers_start(text, found);
+            }
+            true
+        });
         let hide = hide.map(|at| all.remove(at));
         all.retain(|found| !found.certain);
         all.dedup_by_key(|found| found.range.end);
         (hide, all)
+    }
+
+    /// Whether a company prefix spans over the start of a later non-prefix match that goes past it.
+    fn covers_start(&self, text: &str, found: &Match<'_>) -> bool {
+        text[found.range.clone()]
+            .char_indices()
+            .skip(1)
+            .any(|(offset, c)| {
+                if !c.is_alphanumeric() {
+                    return false;
+                }
+                let at = found.range.start + offset;
+                let is_apart = || apart::touch(text, at) == Touch::Apart;
+                let (Some(later), _) = self.starting_with(text, at, &is_apart, false) else {
+                    return false;
+                };
+                later.range.end > found.range.end
+            })
     }
 
     /// Goes along the letters of `text` from `start` as long as a value goes on with them and

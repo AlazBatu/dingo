@@ -620,6 +620,45 @@ fn a_unique_company_prefix_links_as_short_and_shared_prefix_is_unclear() {
 }
 
 #[test]
+fn a_company_prefix_never_leaves_part_of_another_full_company_open() {
+    for (rows, text, open) in [
+        (
+            "Müşteri\nMervaka Enerji Lojistik\nEnerji Holding A.Ş.\n",
+            "Mervaka Enerji Holding A.Ş.\n",
+            &["Mervaka", "Enerji", "Holding", "A.Ş."][..],
+        ),
+        (
+            "Müşteri\nMervaka Enerji Lojistik\nEnerji Holding\n",
+            "Mervaka Enerji Holding\n",
+            &["Mervaka", "Enerji", "Holding"][..],
+        ),
+        (
+            "Müşteri\nMervaka Enerji Lojistik\nEnerjiKimya A.Ş.\n",
+            "Mervaka EnerjiKimya A.Ş.\n",
+            &["Mervaka", "Enerji", "Kimya", "A.Ş."][..],
+        ),
+        (
+            "Müşteri\nMervaka Enerji Lojistik\nEnerji A.Ş.\n",
+            "Mervaka Enerji A.Ş.\n",
+            &["Mervaka", "Enerji", "A.Ş."][..],
+        ),
+        (
+            "Müşteri\nÖrnek Zerkova Lojistik\nZerkova Holding A.Ş.\n",
+            "Örnek Zerkova Holding A.Ş.\n",
+            &["Zerkova", "Holding", "A.Ş."][..],
+        ),
+    ] {
+        let desk = Desk::new(RULES);
+        desk.write("real/a.csv", rows);
+        desk.write("real/b.txt", text);
+        desk.mask();
+        let copy = desk.text("masked/b.txt");
+        assert_eq!(holds(copy.as_bytes(), open), None, "{rows} => {copy}");
+        comes_back(&desk);
+    }
+}
+
+#[test]
 fn a_confirmed_person_is_hidden_with_first_name_and_last_initial() {
     let desk = Desk::new(RULES);
     let text = "Selin Demir geldi. Selin D. imzaladı. Selin D.'nin notu. Selin D gitti.\n";
