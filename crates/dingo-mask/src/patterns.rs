@@ -3676,16 +3676,6 @@ fn read_password_clue_value(
         if PASSWORD_PROSE_WORDS.contains(&folded.as_str()) {
             return None;
         }
-        // A plain word followed by more lowercase Turkish prose on the same line (without `=`)
-        // is a policy sentence (e.g. `Şifre: büyük harf içermelidir`), not a secret value.
-        let is_eq = text[..start].trim_end().ends_with('=');
-        if !is_eq {
-            let line_rest = &text[start + token.len()..];
-            let next_non_ws = line_rest.trim_start_matches([' ', '\t', '\u{a0}']);
-            if next_non_ws.chars().next().is_some_and(char::is_lowercase) {
-                return None;
-            }
-        }
     }
     if has_colon_or_eq || has_digit || has_symbol || has_mixed_upper {
         Some(start..start + token.len())
