@@ -1,8 +1,12 @@
 //! Turns a whole folder into another one.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+
+#[path = "encoding.rs"]
+mod encoding;
 
 use crate::leak::{Numbers, Search, Seen, Text};
 use crate::names::Reader;
@@ -312,9 +316,9 @@ fn look_at(
         }
         return Ok(seen);
     }
-    let text = std::str::from_utf8(bytes).map_err(|_| Refusal::new("it is not saved as UTF-8"))?;
+    let text = text_of(bytes)?;
     if matches!(Kind::of(parts), Some(Kind::Csv)) {
-        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
         for cell in csv::cells(text, &rules.table(&parts.join("/"), None))? {
             let is_number = csv::is_number(&cell);
             let numbers = if is_number {
@@ -325,7 +329,7 @@ fn look_at(
             seen += look(search, vault, &cell, numbers);
         }
     } else {
-        seen += look(search, vault, text, Numbers::All);
+        seen += look(search, vault, &text, Numbers::All);
     }
     if seen.leaks > 0 {
         return Err(Refusal::new("a real value is left in its text"));
@@ -384,17 +388,21 @@ fn turn_file(
         return xlsx::turn(turn, bytes, &path, rules, notes);
     }
     let text = text_of(bytes)?;
-    if turn.has_key_in(text) {
+    if turn.has_key_in(&text) {
         return Err(holds_key());
     }
-    let (mark, text) = match text.strip_prefix('\u{feff}') {
+    let (mut mark, body) = match text.strip_prefix('\u{feff}') {
         Some(rest) => ("\u{feff}", rest),
-        None => ("", text),
+        None => ("", &*text),
     };
     let turned = match kind {
-        Kind::Csv => csv::turn(turn, text, &rules.table(&path, None), notes)?,
-        _ => turn.free(text).unwrap_or_else(|| text.to_owned()),
+        Kind::Csv => csv::turn(turn, body, &rules.table(&path, None), notes)?,
+        _ => turn.free(body).unwrap_or_else(|| body.to_owned()),
     };
+    // Write a UTF-8 mark when the output without one would not be read back.
+    if mark.is_empty() && encoding::decode(turned.as_bytes()).is_err() {
+        mark = "\u{feff}";
+    }
     Ok(format!("{mark}{turned}").into_bytes())
 }
 
@@ -402,10 +410,8 @@ fn unknown_kind() -> Refusal {
     Refusal::new("it is not a csv, xlsx, txt or md file")
 }
 
-fn text_of(bytes: &[u8]) -> Result<&str, Refusal> {
-    let text = std::str::from_utf8(bytes).ok();
-    let text = text.filter(|text| !text.contains('\0'));
-    text.ok_or(Refusal::new("it is not saved as UTF-8"))
+fn text_of(bytes: &[u8]) -> Result<Cow<'_, str>, Refusal> {
+    encoding::decode(bytes).map_err(Refusal::new)
 }
 
 /// What a real file holds, for the question what its columns are.
@@ -433,7 +439,7 @@ pub(crate) fn read_real(
                 Kind::Text => text_of(&bytes).map(|_| Content::Text)?,
                 Kind::Csv => {
                     let text = text_of(&bytes)?;
-                    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+                    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
                     Content::Csv(text.to_owned())
                 }
             })
