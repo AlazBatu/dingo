@@ -8262,7 +8262,7 @@
             row.classList.toggle('is-excluded', excluded);
             outcome.textContent = excluded
               ? "This table is left out of the agent's copy."
-              : 'Row ' + rowNum + ' stays visible; cell data is masked next.';
+              : 'Row ' + rowNum + ' stays visible; choose which columns to hide next.';
           }
           [['Use headers', false], ['Exclude table', true]].forEach(function (option) {
             var b = el('button', 'seg-btn', option[0]);
