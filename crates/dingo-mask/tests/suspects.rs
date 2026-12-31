@@ -727,17 +727,36 @@ fn answering_main_entry_keeps_one_identity_and_consistent_answers() {
         );
     }
 
-    // Unlinked company short forms (`Kuzey`, `Poyraz`) are NOT silently given a second identity
-    // or hidden behind stale vault answers: they remain open until `alias.rs` links them.
-    // For `ahmet.y`, `detect.rs` already replaces `ahmet` with `KişiAd_{digits}` (no second `Kişi_`).
-    assert!(!out.contains("ahmet"), "ahmet left open in: {out}");
-    for unlinked in ["Kuzey", "Poyraz"] {
+    // Linked non-ordinary company short forms (`Poyraz Tekstil`, `Poyraz`) now share the
+    // company's single `Firma_` identity via `alias.rs` (`Shape::Prefix`) and are not re-asked.
+    let company_re = regex::Regex::new(r"Firma_(\d+) onayladı").unwrap();
+    let company_digits = &company_re.captures(&out).expect(&out)[1];
+    assert!(
+        out.contains(&format!("FirmaKısa_{company_digits} yazdı")),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!("FirmaKısa_{company_digits}v2 ödedi")),
+        "{out}"
+    );
+    assert_eq!(out.matches("Firma_").count(), 2, "{out}");
+    for linked in ["Poyraz Tekstil", "Poyraz"] {
+        assert!(!out.contains(linked), "{linked} left open in: {out}");
         assert!(
-            second.open.iter().any(|s| s.name == unlinked),
-            "{unlinked} should stay askable without alias link: {:?}",
-            second.open.iter().map(|s| &s.name).collect::<Vec<_>>()
+            second.open.iter().all(|s| s.name != linked),
+            "{linked} re-asked"
         );
     }
+
+    // Ordinary-word company prefix (`Kuzey`) is NOT linked by `alias.rs` and is NOT silently
+    // given a second identity or hidden behind stale vault answers: it stays open.
+    // For `ahmet.y`, `detect.rs` already replaces `ahmet` with `KişiAd_{digits}` (no second `Kişi_`).
+    assert!(!out.contains("ahmet"), "ahmet left open in: {out}");
+    assert!(
+        second.open.iter().any(|s| s.name == "Kuzey"),
+        "Kuzey should stay askable without alias link: {:?}",
+        second.open.iter().map(|s| &s.name).collect::<Vec<_>>()
+    );
 
     // Changing parent answers leaves no stale short-form entries in `answered`.
     let revised = vec![
