@@ -338,6 +338,8 @@ fn ambiguous_utf8_and_foreign_single_byte_encodings_are_refused() {
     desk.write("real/latin_az.txt", "Məmmədov DAРgeldi\n");
     desk.write("real/latin_ligature.txt", "ﬁyat DAРgeldi\n");
     desk.write("real/latin_fullwidth.txt", "ＡＢＣ DAРgeldi\n");
+    desk.write("real/latin_angstrom.txt", "10 Å\n");
+    desk.write("real/latin_turned_f.txt", "Ⅎ\n");
     let refused_files: &[(&str, &[u8])] = &[
         // Ambiguous valid-UTF-8 vs Turkish Windows-1254.
         ("amb_i.txt", b"AL\xdd\x92nin"),
@@ -368,6 +370,11 @@ fn ambiguous_utf8_and_foreign_single_byte_encodings_are_refused() {
         ("cp857_gozde.txt", b"G\x94zde"),
         ("mac_kapi.txt", b"kap\xdd"),
         ("mac_dag.txt", b"da\xdb"),
+        // Signs outside the accepted list are not read as Windows-1254 text.
+        ("win1254_mu.txt", b"10 \xb5m\n"),
+        ("win1254_para.txt", b"a\xb6b\n"),
+        ("win1254_plusminus.txt", b"10 \xb1\n"),
+        ("win1254_divide.txt", b"6 \xf7 2\n"),
         // Raw non-Turkish bytes.
         ("ff.txt", b"\xff"),
         ("fffe.csv", b"Yetkili\n\xff\xfe\n"),
@@ -380,11 +387,13 @@ fn ambiguous_utf8_and_foreign_single_byte_encodings_are_refused() {
     assert_eq!(
         desk.files("masked"),
         [
+            "latin_angstrom.txt",
             "latin_az.txt",
             "latin_ext_c.txt",
             "latin_fullwidth.txt",
             "latin_ligature.txt",
             "latin_sub.txt",
+            "latin_turned_f.txt",
             "mixed_tr_ru.txt",
             "ok.txt",
             "ru_utf8.txt",
