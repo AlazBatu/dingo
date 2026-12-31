@@ -31,6 +31,7 @@ pub mod key_store;
 mod leak;
 pub mod names;
 mod number;
+mod patterns;
 mod product;
 mod pseudonym;
 mod rules;

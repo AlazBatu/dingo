@@ -1,15 +1,14 @@
 //! Finds real values in free text: first those that the vault knows, then patterns.
 
 use std::ops::Range;
-use std::sync::LazyLock;
-
-use regex::Regex;
 
 use crate::alias::{self, Form, Legal, Reading, Shape};
 use crate::apart::{self, Touch};
 use crate::fold;
-use crate::pseudonym::{self, Part, EMAIL, IBAN, PERSON, PHONE, TCKN};
+use crate::pseudonym::{self, Part, PERSON};
 use crate::whose::{self, Fit, Fits, Near, Question};
+
+pub use crate::patterns::patterns;
 
 /// Which value a part of a text is. Numbers are places in the vault.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -603,181 +602,6 @@ fn run(text: &str, fits: impl Fn(char) -> bool) -> usize {
     text.len() - text.trim_start_matches(fits).len()
 }
 
-static EMAILS: LazyLock<Regex> =
-    LazyLock::new(|| pattern(r"[\w.+%'-]*[\w+%-]@[\w-]+(?:\.[\w-]+)+"));
-fn pattern(pattern: &str) -> Regex {
-    Regex::new(pattern).expect("the pattern is constant")
-}
-
-/// Turkish identity numbers, IBANs, phone numbers and e-mail addresses in `text`. Each place where
-/// one can start is tried by itself, so that a wrong guess never hides the number after it. The
-/// results can overlap.
-pub fn patterns(text: &str) -> Vec<Span> {
-    let mut spans = Vec::new();
-    let mut add = |range: Range<usize>, label: &str| {
-        spans.push(Span {
-            range,
-            label: label.to_owned(),
-            who: Who::New,
-        });
-    };
-    for found in EMAILS.find_iter(text) {
-        add(found.range(), EMAIL);
-    }
-    let bytes = text.as_bytes();
-    let is_digit = |at: usize| bytes.get(at).is_some_and(u8::is_ascii_digit);
-    for at in (0..bytes.len()).filter(|at| is_digit(*at)) {
-        let letters = at.checked_sub(2).and_then(|start| text.get(start..at));
-        if let Some(country) = letters.filter(|country| country.is_ascii()) {
-            if let Some(length) = iban_length(country, &text[at - 2..]) {
-                add(at - 2..at - 2 + length, IBAN);
-            }
-        }
-        if at > 0 && is_digit(at - 1) {
-            continue;
-        }
-        let run = text[at..].bytes().take_while(u8::is_ascii_digit).count();
-        if is_tckn(&text[at..at + run]) {
-            add(at..at + run, TCKN);
-        }
-        if let Some(range) = phone(text, at) {
-            add(range, PHONE);
-        }
-    }
-    spans
-}
-
-struct Digit {
-    value: u8,
-    end: usize,
-    /// Whether something stands between it and the digit before.
-    apart: bool,
-}
-
-/// The phone number whose first digit is at `at`.
-fn phone(text: &str, at: usize) -> Option<Range<usize>> {
-    let mut digits: Vec<Digit> = Vec::new();
-    let mut gap = 0;
-    for (index, c) in text[at..].char_indices() {
-        if c.is_ascii_digit() {
-            digits.push(Digit {
-                value: c as u8,
-                end: at + index + 1,
-                apart: gap > 0,
-            });
-            gap = 0;
-        } else if " \u{a0}\u{202f}\t().-/".contains(c) && gap < 3 && digits.len() < 20 {
-            gap += 1;
-        } else {
-            break;
-        }
-    }
-    let before = text[..at].strip_suffix(' ').unwrap_or(&text[..at]);
-    let has_plus = before.ends_with('+');
-    let length = turkish_length(&digits).or_else(|| foreign_length(&digits, has_plus))?;
-    let end = digits[length - 1].end;
-    let mut start = if has_plus { before.len() - 1 } else { at };
-    if text[..start].ends_with('(') && text[start..end].contains(')') {
-        start -= 1;
-    }
-    Some(start..end)
-}
-
-/// Ten digits after `0`, `90` or both, or alone in the usual groups.
-fn turkish_length(digits: &[Digit]) -> Option<usize> {
-    let values: Vec<u8> = digits.iter().map(|digit| digit.value).collect();
-    ["00900", "0090", "900", "90", "0", ""]
-        .iter()
-        .find_map(|prefix| {
-            let number = digits.get(prefix.len()..prefix.len() + 10)?;
-            let next = digits.get(prefix.len() + 10);
-            let area = matches!(number[0].value, b'2'..=b'5' | b'8') && !number[1].apart;
-            let fits = values.starts_with(prefix.as_bytes())
-                && area
-                && !number[2].apart
-                && next.is_none_or(|next| next.apart);
-            let gaps = |at: &usize| number[*at].apart;
-            let is_usual = (1..10).filter(gaps).all(|at| matches!(at, 3 | 6 | 8))
-                && ((1..10).any(|at| gaps(&at)) || number[0].value == b'5');
-            (fits && (!prefix.is_empty() || is_usual)).then_some(prefix.len() + 10)
-        })
-}
-
-/// 8 to 15 digits after `+` or `00`, up to the end of a group.
-fn foreign_length(digits: &[Digit], has_plus: bool) -> Option<usize> {
-    let zeros = digits
-        .iter()
-        .take_while(|digit| digit.value == b'0')
-        .count();
-    let prefix = match (has_plus, zeros) {
-        (true, 0) => 0,
-        (false, 2) => 2,
-        _ => return None,
-    };
-    let is_end = |length: &usize| digits.get(*length).is_none_or(|next| next.apart);
-    let most = digits.len().min(prefix + 15);
-    (prefix + 8..=most).rev().find(is_end)
-}
-
-/// The checksum of a Turkish identity number.
-fn is_tckn(digits: &str) -> bool {
-    let digits: Vec<u32> = digits.chars().filter_map(|c| c.to_digit(10)).collect();
-    let [d1, d2, d3, d4, d5, d6, d7, d8, d9, tenth, eleventh] = digits[..] else {
-        return false;
-    };
-    if d1 == 0 {
-        return false;
-    }
-    let odd = d1 + d3 + d5 + d7 + d9;
-    let even = d2 + d4 + d6 + d8;
-    (odd * 7 + 10 * 9 - even) % 10 == tenth && (odd + even + tenth) % 10 == eleventh
-}
-
-/// How many signs the IBANs of each country have.
-const IBAN_LENGTHS: &str = "AD24 AE23 AL28 AT20 AZ28 BA20 BE16 BG22 BH22 BI27 BR29 BY28 CH21 CR22 \
-    CY28 CZ24 DE22 DJ27 DK18 DO28 EE20 EG29 ES24 FI18 FK18 FO18 FR27 GB22 GE22 GI23 GL18 GR27 GT28 \
-    HN28 HR21 HU28 IE22 IL23 IQ23 IS26 IT27 JO30 KW30 KZ20 LB28 LC32 LI21 LT20 LU20 LV21 LY25 MC27 \
-    MD24 ME22 MK19 MN20 MR27 MT31 MU30 NI28 NL18 NO15 OM23 PK24 PL28 PS29 PT25 QA29 RO24 RS22 RU33 \
-    SA24 SC31 SD18 SE24 SI19 SK24 SM27 SO23 ST25 SV28 TL23 TN24 TR26 UA29 VA22 VG24 XK20 YE30";
-
-/// The length of the IBAN at the start of `text`, which begins with `country`. Any signs can stand
-/// between its groups, also the end of a line. A Turkish one with a wrong checksum counts too: 24
-/// digits after TR are nothing else, and a mistyped one still tells a lot.
-fn iban_length(country: &str, text: &str) -> Option<usize> {
-    let country = country.to_ascii_uppercase();
-    let mut lengths = IBAN_LENGTHS.split_whitespace();
-    let length: usize = lengths.find_map(|entry| entry.strip_prefix(&country)?.parse().ok())?;
-    let mut signs = String::new();
-    let mut gap = 0;
-    for (at, c) in text.char_indices() {
-        if !c.is_ascii_alphanumeric() {
-            gap += 1;
-            if gap > 3 || c.is_alphanumeric() {
-                return None;
-            }
-            continue;
-        }
-        gap = 0;
-        signs.push(c.to_ascii_uppercase());
-        if signs.len() == length {
-            let next = text[at + 1..].bytes().next();
-            let ends = !next.is_some_and(|next| next.is_ascii_digit());
-            let turkish = country == "TR" && signs[2..].bytes().all(|sign| sign.is_ascii_digit());
-            return (ends && (turkish || has_iban_checksum(&signs))).then_some(at + 1);
-        }
-    }
-    None
-}
-
-fn has_iban_checksum(signs: &str) -> bool {
-    let (start, rest) = signs.split_at(4);
-    let value = rest.chars().chain(start.chars()).fold(0, |value, c| {
-        let digit = c.to_digit(36).unwrap_or(0);
-        (value * if digit < 10 { 10 } else { 100 } + digit) % 97
-    });
-    value == 1
-}
-
 /// Known values and patterns together, in order and without overlap. Where two touch the same
 /// text, the longer one takes it all.
 pub fn all(finder: &Finder, text: &str, near: &Near) -> Vec<Span> {
@@ -1003,7 +827,7 @@ mod tests {
         assert_eq!(spans.len(), 1);
         assert_eq!(
             (spans[0].range.clone(), spans[0].label.as_str()),
-            (0..text.len(), EMAIL)
+            (0..text.len(), crate::pseudonym::EMAIL)
         );
     }
 }

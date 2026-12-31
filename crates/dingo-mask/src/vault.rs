@@ -14,9 +14,9 @@ use crate::key::{random_bytes, to_hex, Key, KeySource};
 use crate::leak::{Care, Search};
 use crate::names::{Answer, Answered};
 use crate::number::Factor;
-use crate::pseudonym::{Found, Labels, Part, COMPANY, IBAN, PERSON, PHONE, TCKN};
+use crate::pseudonym::{Found, Labels, Part, COMPANY, PERSON};
 use crate::suspects::Harmless;
-use crate::{alias, edit, files, fold, pseudonym, Error, Result};
+use crate::{alias, edit, files, fold, patterns, pseudonym, Error, Result};
 
 const MAGIC: &[u8] = b"dingo-mask vault 3\n";
 /// Before a value had several spellings, and before the vault had answers of the user. A program
@@ -824,18 +824,9 @@ impl Vault {
     }
 }
 
-/// What the spellings of a value with this label share. A phone number, an IBAN and an identity
-/// number are the same however their digits are grouped.
+/// What the spellings of a value with this label share.
 fn value_key(value: &str, label: &str) -> String {
-    if ![PHONE, IBAN, TCKN].contains(&label) {
-        return alias::identity_key(value, label);
-    }
-    let signs = fold::loose(value).replace(|c: char| !c.is_alphanumeric(), "");
-    let number = signs.trim_start_matches('0');
-    match number.strip_prefix("90") {
-        Some(turkish) if label == PHONE && turkish.len() == 10 => turkish.to_owned(),
-        _ => number.to_owned(),
-    }
+    patterns::value_key(value, label).unwrap_or_else(|| alias::identity_key(value, label))
 }
 
 /// No value has a key like this one.
