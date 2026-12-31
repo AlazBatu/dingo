@@ -434,7 +434,14 @@
     .private-row:first-child { padding-top: 0; border-top: 0; }
     .private-row-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; min-width: 0; }
     .private-row-title { font-weight: 500; overflow-wrap: anywhere; }
-    .private-examples { color: var(--muted); font-size: var(--t2); overflow-wrap: anywhere; }
+    .private-examples { color: var(--muted); font-size: var(--t2); overflow-wrap: anywhere; transition: opacity .15s ease-out; }
+    .private-heading-chips { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
+    .private-heading-chip { padding: 2px 8px; border-radius: var(--r0); border: 1px solid var(--line); background: var(--fill); color: var(--text-2); font-size: var(--t1); overflow-wrap: anywhere; }
+    .private-heading-chip.is-empty { color: var(--faint); font-style: italic; }
+    .private-header-controls { display: flex; align-items: center; gap: 8px 12px; flex-wrap: wrap; min-width: 0; }
+    .private-header-controls .private-options { flex: none; }
+    .private-header-outcome { flex: 1 1 200px; min-width: 0; margin: 0; color: var(--muted); font-size: var(--t2); line-height: 1.4; overflow-wrap: anywhere; }
+    .private-row.is-excluded .private-examples { opacity: .55; }
     .private-example-sentence { color: var(--text-2); font-size: var(--t3); }
     .private-options { max-width: 100%; flex-wrap: wrap; height: auto; }
     #modal-backdrop #modal-box:has(.private-names) { width: min(840px, 100%); max-height: min(88vh, 860px); overflow: hidden; }
@@ -8223,22 +8230,24 @@
 
       if (p.step === 'headers') {
         if (titleEl) titleEl.textContent = 'Confirm headers';
-        root.appendChild(el('p', 'field-hint', 'Check that each row holds headings and not data. The agent sees the headings as they are. A hidden table gives the agent nothing from it.'));
+        root.appendChild(el('p', 'field-hint', "Check whether each row holds column headers or real data. Use headers keeps the row visible and masks cell data next. Exclude table leaves the whole table out of the agent's copy."));
         var tables = Array.isArray(p.data.unconfirmed_tables) ? p.data.unconfirmed_tables : [];
         var tableList = el('div', 'private-list');
         tables.forEach(function (table) {
           var place = table.place || {};
+          var rowNum = table.header_row || 1;
           var row = el('div', 'private-row');
           var head = el('div', 'private-row-head');
           var where = String(place.file || '') + (place.sheet ? ' · ' + place.sheet : '');
-          head.append(el('strong', 'private-row-title', where), el('span', 'meta-chip', 'Row ' + (table.header_row || 1)));
+          head.append(el('strong', 'private-row-title', where), el('span', 'meta-chip', 'Row ' + rowNum));
           row.appendChild(head);
           var examples = el('div', 'private-examples');
           var headings = Array.isArray(table.headings) ? table.headings : [];
           if (headings.length) {
-            headings.forEach(function (word, i) {
-              if (i) examples.appendChild(document.createTextNode(' · '));
-              examples.appendChild(el('span', '', word === '' ? '(empty)' : word));
+            examples.classList.add('private-heading-chips');
+            headings.forEach(function (word) {
+              var isEmpty = word === '';
+              examples.appendChild(el('span', isEmpty ? 'private-heading-chip is-empty' : 'private-heading-chip', isEmpty ? '(empty)' : word));
             });
           } else examples.textContent = 'No headings found in the row.';
           row.appendChild(examples);
@@ -8246,7 +8255,15 @@
           var seg = el('div', 'segmented private-options');
           seg.setAttribute('role', 'group');
           seg.setAttribute('aria-label', 'What the row in ' + where + ' is');
-          [['Headings', false], ['Hide table', true]].forEach(function (option) {
+          var outcome = el('p', 'private-header-outcome');
+          function syncHeaderRow() {
+            var excluded = !!p.tableHidden[key];
+            row.classList.toggle('is-excluded', excluded);
+            outcome.textContent = excluded
+              ? "This table is left out of the agent's copy."
+              : 'Row ' + rowNum + ' stays visible; cell data is masked next.';
+          }
+          [['Use headers', false], ['Exclude table', true]].forEach(function (option) {
             var b = el('button', 'seg-btn', option[0]);
             b.type = 'button';
             b.setAttribute('aria-pressed', String(!!p.tableHidden[key] === option[1]));
@@ -8254,10 +8271,14 @@
             b.addEventListener('click', function () {
               p.tableHidden[key] = option[1];
               seg.querySelectorAll('button').forEach(function (one) { one.setAttribute('aria-pressed', String(one === b)); });
+              syncHeaderRow();
             });
             seg.appendChild(b);
           });
-          row.appendChild(seg);
+          syncHeaderRow();
+          var controls = el('div', 'private-header-controls');
+          controls.append(seg, outcome);
+          row.appendChild(controls);
           tableList.appendChild(row);
         });
         root.appendChild(tableList);
