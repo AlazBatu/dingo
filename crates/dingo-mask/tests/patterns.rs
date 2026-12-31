@@ -311,3 +311,35 @@ toplantı 14.03.26
         "toplantı 14.03.26\nvade 14.03.85\n"
     );
 }
+
+#[test]
+fn valid_card_tckn_mac_and_long_password_are_not_left_open() {
+    let desk = Desk::new(RULES);
+    let long_pw = format!("Ornek!{}", "aB3x".repeat(25));
+    let long_quoted = format!("uzun-parola-{}", "x9Y".repeat(25));
+    let text = format!(
+        "AA:BB:CC:DD:EE:FF.\n\
+         fe-dc-ba-ab-cd-ef\n\
+         4111 1111 1111 1111 2027\n\
+         4111 - 1111 - 1111 - 1111\n\
+         100 - 000 - 001 - 46\n\
+         100/000/001/46\n\
+         5OOOOOOOO5O\n\
+         şifre: {long_pw}\n\
+         parola: \"{long_quoted}\"\n"
+    );
+    desk.write("real/a.txt", &text);
+    desk.mask();
+    let masked = desk.text("masked/a.txt");
+    assert_eq!(find_pseudonyms(&masked, "MAC").len(), 2, "{masked}");
+    assert_eq!(find_pseudonyms(&masked, "Kart").len(), 2, "{masked}");
+    assert_eq!(find_pseudonyms(&masked, "TCKN").len(), 3, "{masked}");
+    assert_eq!(find_pseudonyms(&masked, "Şifre").len(), 2, "{masked}");
+    assert!(!masked.contains("AA:BB:CC:DD:EE:FF"), "{masked}");
+    assert!(!masked.contains("4111"), "{masked}");
+    assert!(!masked.contains("5OOOOOOOO5O"), "{masked}");
+    assert!(!masked.contains(&long_pw), "{masked}");
+    assert!(!masked.contains(&long_quoted), "{masked}");
+    assert!(masked.contains(" 2027\n"), "{masked}");
+    assert_round_trip(&desk);
+}
