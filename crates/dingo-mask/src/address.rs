@@ -1056,7 +1056,7 @@ fn match_clue_at(line: &str, tokens: &[Word], i: usize) -> Option<usize> {
         (c.is_whitespace() && !matches!(c, '\n' | '\r')) || matches!(c, '*' | '_' | '`')
     });
     if let Some(paren_inner) = rest_trimmed.strip_prefix('(') {
-        if let Some(close) = paren_inner.find(')') {
+        if let Some(close) = prefix_slice(paren_inner, 48).find(')') {
             let inside = paren_inner[..close].trim();
             let inside_words = fold::words(inside);
             let ok_inside = !inside_words.is_empty()
@@ -2554,8 +2554,12 @@ fn has_adjacent_postal_city_matching(line: &str, tokens: &[Word], cluster: &[Mar
             && pair[1].kind == MarkerKind::DistrictCity
             && pair[1].tok_start <= pair[0].tok_end + 1
         {
-            let code_raw = &line[tokens[pair[0].tok_start].range.clone()];
-            let Ok(plate) = code_raw[..2].parse::<u8>() else {
+            let code_tok = pair[0].tok_end.saturating_sub(1);
+            let code_raw = &line[tokens[code_tok].range.clone()];
+            let Some(first_two) = code_raw.get(..2) else {
+                continue;
+            };
+            let Ok(plate) = first_two.parse::<u8>() else {
                 continue;
             };
             let w1 = tokens[pair[1].tok_start].folded.as_str();

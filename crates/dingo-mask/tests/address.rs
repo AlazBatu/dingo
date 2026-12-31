@@ -336,8 +336,9 @@ fn adversarial_repeated_inputs_run_in_linear_time() {
         "Adres: - | Adres: Moda Cad. No: 12 Kadıköy/İstanbul | ".repeat(1_500)
     );
     let colons = format!("Mah. {} Cad.\n", ":".repeat(20_000));
+    let unclosed_parens = format!("{}\n", "Adres ( ".repeat(10_000));
     let prose = "mahalle bakkalı sokakta yürüdük kat sayısı 3 daire alanı no problem ".repeat(3000);
-    let text = format!("{dots}{rejected}{many_clues}{colons}{prose}\n");
+    let text = format!("{dots}{rejected}{many_clues}{colons}{unclosed_parens}{prose}\n");
     desk.write("real/a.txt", text);
     let start = std::time::Instant::now();
     desk.mask();
@@ -345,6 +346,18 @@ fn adversarial_repeated_inputs_run_in_linear_time() {
     assert!(elapsed.as_secs() < 10, "took {elapsed:?}");
     let masked = desk.text("masked/a.txt");
     assert!(masked.contains("mahalle bakkalı sokakta yürüdük"));
+}
+
+#[test]
+fn dotted_postal_prefix_does_not_panic_and_masks_address() {
+    let desk = Desk::new(RULES);
+    let text = "Kargo P.K. 34710 Kadıköy/İstanbul adresine gönderildi.\n";
+    desk.write("real/a.txt", text);
+    desk.mask();
+    let masked = desk.text("masked/a.txt");
+    assert_eq!(find_pseudonyms(&masked, "Adres").len(), 1, "{masked}");
+    assert!(!masked.contains("34710"), "{masked}");
+    assert_round_trip(&desk);
 }
 
 #[test]
