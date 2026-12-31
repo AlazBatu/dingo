@@ -18,7 +18,7 @@ const BAD_UTF16: &str =
 const UTF32: &str = "it is saved as UTF-32; save it as UTF-8, UTF-16 with BOM, or Windows-1254";
 
 const TURKISH_LETTERS: &str = "çğıöşüÇĞİÖŞÜâîûÂÎÛ";
-const COMMON_TYPOGRAPHY: &str = "\u{00A0}£§©«\u{00AD}®°±²³µ¶·»¼½¾×÷–—‘’‚“”„•…‰‹›€₺™№";
+const COMMON_TYPOGRAPHY: &str = "\u{00A0}£§©«\u{00AD}®°²³·»¼½¾×–—‘’‚“”„•…‰‹›€₺™№";
 const BETWEEN_LETTERS: &str = "’–—\u{00AD}·\u{00A0}";
 
 /// Maps Windows-1254 bytes `0x80..=0xFF` to Unicode scalar values. `0x0000` marks the seven bytes
@@ -181,6 +181,13 @@ fn is_latin_letter(c: char) -> bool {
                 | '\u{2071}'
                 | '\u{207F}'
                 | '\u{2090}'..='\u{209C}'
+                | '\u{2102}'
+                | '\u{210A}'..='\u{211D}'
+                | '\u{2128}'
+                | '\u{212A}'..='\u{2134}'
+                | '\u{2139}'
+                | '\u{2145}'..='\u{2149}'
+                | '\u{214E}'
                 | '\u{2184}'
                 | '\u{2C60}'..='\u{2C7F}'
                 | '\u{A720}'..='\u{A7FF}'
