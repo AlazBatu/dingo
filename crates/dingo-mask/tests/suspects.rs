@@ -1,6 +1,6 @@
 //! What the list "Are these names?" asks about, and what it leaves out. All names are invented.
 
-use dingo_mask::suspects::{list, Harmless, Reason, Suspect};
+use dingo_mask::suspects::{list, Guess, Harmless, Reason, Suspect};
 
 fn ask(text: &str) -> Vec<Suspect> {
     list([text], &[], &Harmless::default())
@@ -333,5 +333,184 @@ fn debug_output_hides_the_name() {
     assert!(
         !shown.contains("vestell") && !shown.contains("görüştük"),
         "{shown}"
+    );
+}
+
+fn find<'a>(all: &'a [Suspect], name: &str) -> &'a Suspect {
+    all.iter().find(|one| one.name == name).unwrap_or_else(|| {
+        let names: Vec<_> = all.iter().map(|one| one.name.as_str()).collect();
+        panic!("missing {name:?} in {names:?}")
+    })
+}
+
+#[test]
+fn short_forms_group_under_unique_full_names() {
+    let text = "Toplantıya Defne Aksoy ve Mert Korkmaz katıldı. \
+        Defne onayladı, Aksoy imzaladı, D. Aksoy not aldı, defne.a gönderdi. \
+        Mert aradı. Ece Korkmaz da geldi, Ece yazdı. Korkmaz karar verecek.";
+    let all = ask(text);
+    let defne = find(&all, "Defne Aksoy");
+    assert_eq!(defne.guess, Guess::Person);
+    for alt in ["Defne", "Aksoy", "D. Aksoy", "defne.a"] {
+        assert!(
+            defne.also.iter().any(|a| a == alt),
+            "{alt} missing from {:?}",
+            defne.also
+        );
+    }
+    assert_eq!(defne.places, 5);
+    assert!(all.iter().all(|one| one.name != "Defne"));
+    assert!(all.iter().all(|one| one.name != "Aksoy"));
+    assert!(all.iter().all(|one| one.name != "D. Aksoy"));
+    assert!(all.iter().all(|one| one.name != "defne.a"));
+
+    let mert = find(&all, "Mert Korkmaz");
+    assert!(mert.also.iter().any(|a| a == "Mert"));
+    let ece = find(&all, "Ece Korkmaz");
+    assert!(ece.also.iter().any(|a| a == "Ece"));
+    // Shared last name stays an entry of its own.
+    let korkmaz = find(&all, "Korkmaz");
+    assert!(korkmaz.also.is_empty());
+}
+
+#[test]
+fn company_short_forms_and_chains_group_unless_ambiguous() {
+    let text = "Poyraz Tekstil Sanayi A.Ş. ödeme yaptı. \
+        Poyraz Tekstil onayladı. Poyraz aradı. \
+        Çınar Lojistik ve Çınar Tekstil ile görüştük. Çınar yazdı.";
+    let all = ask(text);
+    let poyraz = find(&all, "Poyraz Tekstil Sanayi A.Ş.");
+    assert_eq!(poyraz.guess, Guess::Company);
+    assert!(poyraz.also.iter().any(|a| a == "Poyraz Tekstil"));
+    assert!(poyraz.also.iter().any(|a| a == "Poyraz"));
+    assert_eq!(poyraz.places, 3);
+    assert!(all.iter().all(|one| one.name != "Poyraz"));
+    assert!(all.iter().all(|one| one.name != "Poyraz Tekstil"));
+    // Ambiguous short form stays separate.
+    find(&all, "Çınar");
+}
+
+#[test]
+fn like_hints_typing_mistakes_without_merging() {
+    let text = "Ahmet aradı. Ahmet geldi. Ahmt yazdı. Ahmat sordu. Ahmmet döndü. \
+        Yılmaz aradı. Yılmaz geldi. Yılmza yazdı. \
+        Kaan aradı. Kaan geldi. Kana yazdı. \
+        Raporu Mert yazdı. Raporu Merd yazdı. \
+        Raporu Kaya yazdı. Raporu Kay yazdı.";
+    let all = ask(text);
+    assert_eq!(find(&all, "Ahmt").like.as_deref(), Some("Ahmet"));
+    assert_eq!(find(&all, "Ahmat").like.as_deref(), Some("Ahmet"));
+    assert_eq!(find(&all, "Ahmmet").like.as_deref(), Some("Ahmet"));
+    assert_eq!(find(&all, "Yılmza").like.as_deref(), Some("Yılmaz"));
+    assert_eq!(find(&all, "Kana").like.as_deref(), Some("Kaan"));
+    // 4-letter substitution and 3-vs-4 missing are NOT suggested.
+    assert_eq!(find(&all, "Merd").like, None);
+    assert_eq!(find(&all, "Kay").like, None);
+    // Original names remain untouched and never merged.
+    assert_eq!(find(&all, "Ahmet").places, 2);
+    assert_eq!(find(&all, "Yılmaz").places, 2);
+}
+
+#[test]
+fn suspect_json_includes_guess_also_and_like() {
+    let one = only("Dün Vestell geldi.");
+    let json = serde_json::to_value(&one).unwrap();
+    assert!(json.get("guess").is_some(), "{json}");
+    assert_eq!(json.get("also"), Some(&serde_json::json!([])));
+    assert_eq!(json.get("like"), Some(&serde_json::Value::Null));
+}
+
+#[test]
+fn harmless_guess_is_strict_and_conservative() {
+    let cased = "Bu iş için bizden ayda 85 ton istiyor. \
+        Şirket eylül ayında teklif verdi. Ödeme kasım ayında olacak. \
+        Fiyat sabit kalacak. Teminat mektubu nakde çevrilecek.";
+    let all = ask(cased);
+    for word in ["ayda", "eylül", "kasım", "sabit", "nakde"] {
+        assert_eq!(find(&all, word).guess, Guess::Harmless, "{word}");
+    }
+
+    // Common first or company names are never guessed harmless.
+    for word in ["güven", "umut", "deniz", "barış", "kale"] {
+        let text = format!("Raporu {word} ile kontrol ettik.");
+        let found = ask(&text);
+        if let Some(one) = found.iter().find(|s| s.name == word) {
+            assert_ne!(one.guess, Guess::Harmless, "{word} in {text}");
+        }
+    }
+
+    // In a text without proper capitals, nothing is guessed harmless.
+    let lower = "dün ayda eylül kasım sabit nakde için ödeme yaptık.";
+    for one in ask(lower) {
+        assert_ne!(one.guess, Guess::Harmless, "{}", one.name);
+    }
+
+    // Capitalized words are never guessed harmless.
+    for word in ["Ayda", "Eylül", "Kasım", "Sabit"] {
+        let text = format!("Raporu dün {word} gönderdi.");
+        assert_ne!(find(&ask(&text), word).guess, Guess::Harmless, "{word}");
+    }
+
+    // A word shared by suspected multi-word names stays open and is never harmless.
+    let text = "Eylül Gıda teklif verdi. Eylül Tekstil aradı. Ödeme eylül ayında yapılacak.";
+    let found = ask(text);
+    assert_ne!(find(&found, "eylül").guess, Guess::Harmless);
+}
+
+#[test]
+fn careless_text_uses_sentence_position_and_keeps_trade_words() {
+    let cases = [
+        ("dün güven plastik ile anlaşma imzaladık.", "güven plastik"),
+        (
+            "dün örnek lojistik ile anlaşma imzaladık.",
+            "örnek lojistik",
+        ),
+        ("dün mert çelik aradı.", "mert çelik"),
+        ("satın alma müdürü burak kaya geldi.", "burak kaya"),
+        ("dün aslı hanım ile görüştük.", "aslı"),
+    ];
+    for (text, expected) in cases {
+        let all = ask(text);
+        assert!(
+            all.iter().any(|one| one.name.contains(expected)),
+            "{text}: {:?}",
+            all.iter().map(|one| &one.name).collect::<Vec<_>>()
+        );
+    }
+
+    // Company with trade word includes the trade word in the entry.
+    let gp = ask("dün güven plastik ile anlaşma imzaladık.");
+    let one = find(&gp, "güven plastik");
+    assert_eq!(one.guess, Guess::Company);
+
+    // Two or three capital initials that sign or approve something.
+    for (text, expected) in [
+        ("AY onayladı", "AY"),
+        ("Teklifi MK imzaladı.", "MK"),
+        ("onay: SB", "SB"),
+    ] {
+        let all = ask(text);
+        let one = find(&all, expected);
+        assert_eq!(one.reason, Reason::ShortForm, "{text}");
+        assert_eq!(one.guess, Guess::Person, "{text}");
+    }
+}
+
+#[test]
+fn plain_turkish_text_without_names_stays_quiet() {
+    let cased = "Müşterilerimizin bekleyen siparişlerini yarın sevk edeceğiz. \
+        Ürünler kara yoluyla gönderilecek. Fiyatlar bu ay düştü, yeni teklifleri paylaşacağız. \
+        Kalite ekibi raporları inceledi ve depoya bilgi verdi. \
+        Ödeme planını muhasebe ile birlikte güncelledik.";
+    assert!(ask(cased).is_empty());
+
+    let lower = "müşterilerimizin bekleyen siparişlerini yarın sevk edeceğiz. \
+        yeni sistem ile çalışıyoruz. müşteri ile anlaşma yaptık. \
+        şirket ödedi ve ekip onayladı. yeni plastik malzemeleri inceledik.";
+    let found = ask(lower);
+    assert!(
+        found.len() <= 2,
+        "{:?}",
+        found.iter().map(|s| &s.name).collect::<Vec<_>>()
     );
 }

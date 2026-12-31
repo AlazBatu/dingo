@@ -3,13 +3,28 @@
 use std::ops::Range;
 
 use super::context::{
-    self, AFTER_A_PERSON, BEFORE_A_PERSON, DAYS, LEGAL, MONTHS, ROLES, SHORT_FORMS,
-    SMALL_IN_HEADINGS, STARTERS, STREET, SURELY_LEGAL, TRADES,
+    self, ACTION_VERBS_AFTER, AFTER_A_PERSON, AFTER_ILE_ENTITY, BEFORE_A_PERSON, DAYS, LEGAL,
+    MONTHS, NOT_A_NAME_IN_CONTEXT, ROLES, ROLES_BEFORE_LOWER, SHORT_FORMS, SIGN_BEFORE,
+    SIGN_VERBS_AFTER, SMALL_IN_HEADINGS, STARTERS, STREET, SURELY_LEGAL, TRADES,
 };
 use super::endings::Letters;
 use super::{words, Harmless, Reason};
 use crate::pseudonym::Labels;
 use crate::{alias, fold};
+
+/// One occurrence found on a line, with the signals needed to group and guess it.
+pub struct FoundSpan {
+    pub range: Range<usize>,
+    pub reason: Reason,
+    pub capital: bool,
+    pub cased_line: bool,
+    pub ordinary: bool,
+    pub context_hit: bool,
+    pub company_hit: bool,
+    pub person_hit: bool,
+    pub initial_form: bool,
+    pub sign_short: bool,
+}
 
 /// One word of a line.
 struct Token<'a> {
@@ -24,6 +39,8 @@ struct Token<'a> {
     /// An ending follows after an apostrophe; the text stops before it.
     has_ending: bool,
     known: bool,
+    /// Joined from `ahmet.y` style form.
+    initial_form: bool,
     letters: Letters,
     /// What stands between this word and the last one.
     gap: &'a str,
@@ -37,6 +54,10 @@ impl Token<'_> {
     /// The same with endings.
     fn is_with_endings(&self, list: &str) -> bool {
         context::has_with_endings(list, &self.small, self.letters)
+    }
+
+    fn starts_with_any(&self, list: &str) -> bool {
+        context::starts_with_any(list, &self.small, self.letters)
     }
 
     fn is_letter(&self) -> bool {
@@ -57,6 +78,18 @@ impl Token<'_> {
 
     fn is_place(&self) -> bool {
         words::is_place(self.text, self.letters)
+    }
+
+    fn is_stopword(&self) -> bool {
+        self.is(NOT_A_NAME_IN_CONTEXT)
+            || self.is(STARTERS)
+            || self.is(ROLES)
+            || self.is(BEFORE_A_PERSON)
+            || self.is(AFTER_A_PERSON)
+            || self.is(STREET)
+            || self.is_with_endings(DAYS)
+            || self.is_with_endings(MONTHS)
+            || self.is(SHORT_FORMS)
     }
 }
 
@@ -97,6 +130,37 @@ impl<'a> Line<'a> {
                 }
                 continue;
             }
+            // Merge `ahmet.y` into one token when `last` looks like a name, unknown word, or capital.
+            let after_rest = &line[range.end..];
+            let continues_dotted = after_rest.starts_with('.')
+                && after_rest[1..].starts_with(|c: char| c.is_alphanumeric());
+            let merge_initial = gap == "."
+                && !continues_dotted
+                && text.chars().count() == 1
+                && text.chars().all(char::is_alphabetic)
+                && tokens.last().is_some_and(|prev| {
+                    !prev.has_ending
+                        && !prev.initial_form
+                        && prev.text.chars().count() >= 2
+                        && !prev.is(BEFORE_A_PERSON)
+                        && !prev.is(LEGAL)
+                        && !prev.is(ROLES)
+                        && !prev.is(SHORT_FORMS)
+                        && (prev.capital
+                            || !prev.known
+                            || words::is_a_name(prev.text, prev.letters))
+                });
+            if merge_initial {
+                if let Some(prev) = tokens.last_mut() {
+                    prev.range.end = range.end;
+                    prev.end = range.end;
+                    prev.text = &line[prev.range.clone()];
+                    prev.small = fold::same_value_key(prev.text);
+                    prev.known = false;
+                    prev.initial_form = true;
+                }
+                continue;
+            }
             tokens.push(Token {
                 text,
                 small: fold::same_value_key(text),
@@ -104,6 +168,7 @@ impl<'a> Line<'a> {
                 starts_sentence: starts_sentence(last, gap) && !is_quoted(line, &range),
                 has_ending: false,
                 known: words::is_known(text, letters),
+                initial_form: false,
                 letters,
                 gap,
                 end: range.end,
@@ -123,16 +188,35 @@ impl<'a> Line<'a> {
         }
     }
 
-    pub fn suspects(&self, harmless: &Harmless) -> Vec<(Range<usize>, Reason)> {
+    pub fn suspects(&self, harmless: &Harmless) -> Vec<FoundSpan> {
+        let context_spans = self.ile_entity_spans();
         let mut found = Vec::new();
         let mut at = 0;
         while at < self.tokens.len() {
-            let Some((end, reason)) = self.run(at) else {
+            if let Some(span_end) = context_spans
+                .iter()
+                .find(|(s, _)| *s == at)
+                .map(|(_, e)| *e)
+            {
+                let span = self.build_ile_span(at, span_end);
+                if self.not_harmless(at, span_end, &span.range, harmless) {
+                    found.push(span);
+                }
+                at = span_end;
+                continue;
+            }
+            let Some((end, mut reason)) = self.run(at) else {
                 at += 1;
                 continue;
             };
+            // Don't swallow the start of an explicit `ile` company span that begins inside `at..end`.
+            let clamp = context_spans
+                .iter()
+                .map(|(s, _)| *s)
+                .find(|s| *s > at && *s < end);
+            let end = clamp.unwrap_or(end);
             let legal = self.legal_end(at..end);
-            let (end, reason) = match legal {
+            let (end, legal_reason) = match legal {
                 Some(legal) => {
                     let inside = |token: &&Token| token.range.start < legal;
                     let count = self.tokens[at..].iter().take_while(inside).count();
@@ -140,20 +224,171 @@ impl<'a> Line<'a> {
                 }
                 None => (end, reason),
             };
+            reason = legal_reason;
             let run = &self.tokens[at..end];
             let last = &run[run.len() - 1];
-            // The point of `A.Ş.` belongs to it.
-            let point = last.is("ş şti ltd tic san inc corp")
+            // The point of `A.Ş.` or trailing initial `Ahmet Y.` belongs to it.
+            let point = (last.is("ş şti ltd tic san inc corp")
+                || run.len() > 1 && last.is_letter())
                 && self.text[last.range.end..].starts_with('.');
-            let last = last.range.end + usize::from(point);
-            let range = run[0].range.start..last.max(legal.unwrap_or(0));
-            let whole = run.iter().map(|token| token.text).collect::<Vec<_>>();
-            if !harmless.has(&whole.join(" ")) && !harmless.has(&self.text[range.clone()]) {
-                found.push((range, reason));
+            let last_end = last.range.end + usize::from(point);
+            let range = run[0].range.start..last_end.max(legal.unwrap_or(0));
+            if self.not_harmless(at, end, &range, harmless) {
+                let single_ordinary = run.len() == 1
+                    && !last.initial_form
+                    && words::is_ordinary_for_guess(last.text, last.letters);
+                let any_sign = (at..end).any(|i| self.is_signing_initials(i));
+                let any_title = (at..end).any(|i| self.has_title(i));
+                let any_role_before = self.has_role_before_lower(at);
+                let any_action_after = self.has_action_verb_after(end - 1);
+                let any_company_trade =
+                    run.len() > 1 && run[run.len() - 1].is(TRADES) || legal.is_some();
+                let company_hit = reason == Reason::Company || any_company_trade;
+                let person_hit =
+                    any_title || any_role_before || any_sign || run.iter().any(|t| t.initial_form);
+                let context_hit = any_title || any_role_before || any_action_after || any_sign;
+                let capital = run.iter().any(|t| t.capital);
+                let initial_form =
+                    run.iter().any(|t| t.initial_form) || (run.len() > 1 && last.is_letter());
+                found.push(FoundSpan {
+                    range,
+                    reason,
+                    capital,
+                    cased_line: self.capitals_count,
+                    ordinary: single_ordinary,
+                    context_hit,
+                    company_hit,
+                    person_hit,
+                    initial_form,
+                    sign_short: any_sign,
+                });
             }
             at = end;
         }
         found
+    }
+
+    fn not_harmless(
+        &self,
+        at: usize,
+        end: usize,
+        range: &Range<usize>,
+        harmless: &Harmless,
+    ) -> bool {
+        let whole = self.tokens[at..end]
+            .iter()
+            .map(|token| token.text)
+            .collect::<Vec<_>>();
+        !harmless.has(&whole.join(" ")) && !harmless.has(&self.text[range.clone()])
+    }
+
+    /// Finds `<name> ile <anlaş-/görüş-/...>` spans in uncapitalized text.
+    fn ile_entity_spans(&self) -> Vec<(usize, usize)> {
+        if self.capitals_count || self.is_english {
+            return Vec::new();
+        }
+        let mut spans = Vec::new();
+        for (j, token) in self.tokens.iter().enumerate() {
+            if j == 0 || token.small != "ile" {
+                continue;
+            }
+            let Some(after) = self.tokens.get(j + 1) else {
+                continue;
+            };
+            if after.gap != " " || !after.starts_with_any(AFTER_ILE_ENTITY) {
+                continue;
+            }
+            // Walk backwards up to 10 tokens from `ile`.
+            let mut start = j;
+            let mut checked = 0;
+            while start > 0 && checked < 10 {
+                let prev = &self.tokens[start - 1];
+                let next = &self.tokens[start];
+                let close = matches!(next.gap, " " | "-" | "." | ". ");
+                if !close || prev.has_ending {
+                    break;
+                }
+                // Allow `ve` inside a multi-word company name (`gıda ve ticaret`), trimmed below.
+                let is_ve = prev.small == "ve";
+                let stop = !is_ve
+                    && !self.is_legal(start - 1)
+                    && !prev.is(TRADES)
+                    && (prev.is_stopword()
+                        || prev.is(ROLES_BEFORE_LOWER)
+                        || prev.is(ACTION_VERBS_AFTER));
+                if stop {
+                    break;
+                }
+                start -= 1;
+                checked += 1;
+            }
+            // Trim leading `ve` / `ile` / short connectors.
+            while start < j && matches!(self.tokens[start].small.as_str(), "ve" | "ile") {
+                start += 1;
+            }
+            // Trim trailing `ve` right before `ile`.
+            let mut end = j;
+            while end > start && matches!(self.tokens[end - 1].small.as_str(), "ve" | "ile") {
+                end -= 1;
+            }
+            if start >= end {
+                continue;
+            }
+            let run = &self.tokens[start..end];
+            // Single 1-char token or pure stopword/legal/trade alone isn't a company name.
+            if run.len() == 1
+                && (run[0].text.chars().count() < 2
+                    || run[0].is_stopword()
+                    || run[0].is(TRADES)
+                    || self.is_legal(start))
+            {
+                continue;
+            }
+            // Only keep if at least one token isn't purely a legal/trade word or stopword.
+            if run.iter().all(|t| t.is_stopword()) {
+                continue;
+            }
+            spans.push((start, end));
+        }
+        spans
+    }
+
+    fn build_ile_span(&self, start: usize, end: usize) -> FoundSpan {
+        let run = &self.tokens[start..end];
+        let last = &run[run.len() - 1];
+        let legal = self.legal_end(start..end);
+        let point =
+            last.is("ş şti ltd tic san inc corp") && self.text[last.range.end..].starts_with('.');
+        let last_end = last.range.end + usize::from(point);
+        let range = run[0].range.start..last_end.max(legal.unwrap_or(0));
+        let has_company_word = legal.is_some() || last.is(TRADES) || self.is_legal(end - 1);
+        let after_company_verb = self.tokens.get(end + 1).is_some_and(|after| {
+            after.starts_with_any("anlaşma anlaş sözleşme mutabakat protokol")
+        });
+        let all_names = run.iter().all(|t| t.is_a_name());
+        let company_hit = has_company_word || (after_company_verb && !all_names);
+        let person_hit = !company_hit && (all_names || run.iter().any(|t| t.is_a_name()));
+        let has_unknown = run.iter().any(|t| !t.known);
+        let reason = if company_hit && (has_company_word || run.len() > 1) {
+            Reason::Company
+        } else if has_unknown {
+            Reason::UnknownWord
+        } else {
+            Reason::PerhapsAName
+        };
+        let capital = run.iter().any(|t| t.capital);
+        FoundSpan {
+            range,
+            reason,
+            capital,
+            cased_line: self.capitals_count,
+            ordinary: false,
+            context_hit: true,
+            company_hit,
+            person_hit,
+            initial_form: false,
+            sign_short: false,
+        }
     }
 
     /// Where the legal ending of the company in `run` ends: `San. ve Tic. A.Ş.` goes on after its
@@ -185,8 +420,8 @@ impl<'a> Line<'a> {
             return None;
         }
         let ends_legally = self.is_legal(end - 1) && !(at..end).all(|at| self.is_legal(at));
-        let is_company =
-            ends_legally || self.capitals_count && run.len() > 1 && run[run.len() - 1].is(TRADES);
+        let ends_trade = run.len() > 1 && run[run.len() - 1].is(TRADES);
+        let is_company = ends_legally || ends_trade;
         let is_street = self
             .tokens
             .get(end)
@@ -209,9 +444,28 @@ impl<'a> Line<'a> {
         Some((end, reason))
     }
 
+    fn next_is_role_word(&self, at: usize) -> bool {
+        self.tokens
+            .get(at + 1)
+            .is_some_and(|next| next.gap == " " && (next.is(ROLES) || next.small == "ekibi"))
+    }
+
     /// Whether token `at` belongs to the name that the token before it is in.
     fn joins(&self, at: usize) -> bool {
         let (last, token) = (&self.tokens[at - 1], &self.tokens[at]);
+        // Join trailing initial in `Ahmet Y.` when followed by `.`.
+        if token.is_letter()
+            && token.gap == " "
+            && self.text[token.range.end..].starts_with('.')
+            && !self.text[token.range.end + 1..].starts_with(|c: char| c.is_alphanumeric())
+            && !last.has_ending
+            && !last.is(ROLES)
+            && !last.is(BEFORE_A_PERSON)
+            && !last.is(STARTERS)
+            && (last.capital || !last.known || last.is_a_name())
+        {
+            return true;
+        }
         let close = match token.gap {
             "" | " " | "-" | "'" | "\u{2019}" => true,
             "." | ". " => last.is_letter() || self.is_legal(at - 1),
@@ -231,6 +485,18 @@ impl<'a> Line<'a> {
         }
         if token.is_with_endings(AFTER_A_PERSON) {
             return false;
+        }
+        // Keep trade words attached to a suspected company name (`güven plastik`, `zerkova lojistik`).
+        if !token.capital
+            && token.is(TRADES)
+            && !self.next_is_role_word(at)
+            && (last.is_a_name()
+                || !last.known
+                || last.is(TRADES)
+                || self.has_action_verb_after(at))
+            && !last.is_stopword()
+        {
+            return true;
         }
         if self.capitals_count {
             last.capital && token.capital
@@ -272,7 +538,7 @@ impl<'a> Line<'a> {
             return token.gap != "." && next.capital && !self.is_legal(at + 1);
         }
         let plain_name = |token: &Token| token.known && !token.is_a_name();
-        self.capitals_count
+        if self.capitals_count
             && token.capital
             && !token.is(ROLES)
             && !token.is(BEFORE_A_PERSON)
@@ -280,6 +546,18 @@ impl<'a> Line<'a> {
             && plain_name(next)
             && self.reason(at + 1).is_some()
             && !token.is(STARTERS)
+        {
+            return true;
+        }
+        // In lowercase text, catch `<word> <trade> <action verb>` (e.g. `örnek plastik aradı`).
+        !self.capitals_count
+            && !token.is_stopword()
+            && !token.is(ROLES_BEFORE_LOWER)
+            && !token.has_ending
+            && next.gap == " "
+            && next.is(TRADES)
+            && !self.next_is_role_word(at + 1)
+            && self.has_action_verb_after(at + 1)
     }
 
     /// Whether token `at` is a part of `A.Ş.`, `Ltd.` and the like.
@@ -287,6 +565,63 @@ impl<'a> Line<'a> {
         let next = self.tokens.get(at + 1);
         self.tokens[at].is(LEGAL)
             || self.tokens[at].is("a") && next.is_some_and(|next| next.is("ş") && next.gap == ".")
+    }
+
+    /// Two or three capital initials that sign or approve something (`AY onayladı`, `onay: AY`).
+    fn is_signing_initials(&self, at: usize) -> bool {
+        let token = &self.tokens[at];
+        let len = token.text.chars().count();
+        if !(2..=3).contains(&len)
+            || !self.capitals_count
+            || !token.text.chars().all(char::is_uppercase)
+            || token.is(SHORT_FORMS)
+            || token.is(LEGAL)
+            || token.is_place()
+        {
+            return false;
+        }
+        let after = self.tokens.get(at + 1);
+        let before = at.checked_sub(1).map(|i| &self.tokens[i]);
+        after.is_some_and(|next| next.gap == " " && next.is_with_endings(SIGN_VERBS_AFTER))
+            || before.is_some_and(|prev| {
+                prev.is(SIGN_BEFORE) && matches!(token.gap, " " | ":" | ": " | " - ")
+            })
+    }
+
+    /// Lowercase text: directly after a role word (`müdürü`, `avukat`, `sahibi`, `ekibinden`).
+    fn has_role_before_lower(&self, at: usize) -> bool {
+        if self.capitals_count || self.is_english || at == 0 {
+            return false;
+        }
+        let token = &self.tokens[at];
+        let prev = &self.tokens[at - 1];
+        prev.is(ROLES_BEFORE_LOWER)
+            && matches!(token.gap, " " | ":" | ": ")
+            && token.text.chars().count() >= 2
+            && !token.is_stopword()
+            && !token.is(TRADES)
+            && !token.is(LEGAL)
+            && !token.is(ROLES_BEFORE_LOWER)
+            && !token.is(ACTION_VERBS_AFTER)
+    }
+
+    /// Lowercase text: directly before a strong actor verb (`aradı`, `ödedi`, `onayladı`).
+    fn has_action_verb_after(&self, at: usize) -> bool {
+        if self.capitals_count || self.is_english {
+            return false;
+        }
+        let token = &self.tokens[at];
+        let Some(next) = self.tokens.get(at + 1) else {
+            return false;
+        };
+        next.gap == " "
+            && next.is(ACTION_VERBS_AFTER)
+            && token.text.chars().count() >= 2
+            && !token.is_stopword()
+            && !token.is(TRADES)
+            && !token.is(LEGAL)
+            && !token.is(ROLES_BEFORE_LOWER)
+            && !token.is(ACTION_VERBS_AFTER)
     }
 
     /// Why token `at` alone can be a name.
@@ -301,8 +636,26 @@ impl<'a> Line<'a> {
         {
             return None;
         }
+        if token.initial_form {
+            return Some(if token.capital {
+                Reason::UnknownCapital
+            } else {
+                Reason::UnknownWord
+            });
+        }
+        if self.is_signing_initials(at) {
+            return Some(Reason::ShortForm);
+        }
         let also_a_name = token.is_a_name();
-        if self.has_title(at) && (!token.known || also_a_name || self.is_capital(token)) {
+        if self.has_title(at)
+            && (!token.known
+                || also_a_name
+                || self.is_capital(token)
+                || !token.is_stopword() && !self.capitals_count)
+        {
+            return Some(Reason::Title);
+        }
+        if self.has_role_before_lower(at) {
             return Some(Reason::Title);
         }
         let in_capitals = !token.text.contains(char::is_lowercase) && self.capitals_count;
@@ -318,6 +671,13 @@ impl<'a> Line<'a> {
         }
         if self.is_date(at) || token.is(ROLES) {
             return None;
+        }
+        if self.has_action_verb_after(at) {
+            return Some(if also_a_name {
+                Reason::AlsoAName
+            } else {
+                Reason::PerhapsAName
+            });
         }
         let beside = |other: Option<&Token>, gap: &str| {
             gap == " " && other.is_some_and(|other| other.capital && !other.is_place())

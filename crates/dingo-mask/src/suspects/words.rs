@@ -54,6 +54,8 @@ static FIRST_NAMES: LazyLock<List> = LazyLock::new(|| {
     List::new(names.filter_map(|name| name.strip_suffix('*')))
 });
 static PLACES: LazyLock<List> = LazyLock::new(|| List::new(words_in(include_str!("places.txt"))));
+static COMMON_WORDS_AS_NAMES: LazyLock<HashSet<&'static str>> =
+    LazyLock::new(|| include_str!("../words.txt").split_whitespace().collect());
 
 impl List {
     fn new(words: impl Iterator<Item = &'static str>) -> Self {
@@ -196,6 +198,45 @@ pub fn is_known(word: &str, letters: Letters) -> bool {
         Letters::Plain => PLAIN.know(&fold::loose(word), letters),
         Letters::English => true,
     }
+}
+
+/// Whether `word` is ordinary Turkish for guessing `harmless`. Also accepts voicing on
+/// vowel-dropping `NOUN_BEFORE_VOWEL` stems such as `nakit` -> `nakd` (`nakde`, `nakdi`).
+pub fn is_ordinary_for_guess(word: &str, letters: Letters) -> bool {
+    if is_known(word, letters) {
+        return true;
+    }
+    if letters != Letters::Turkish {
+        return false;
+    }
+    small(word).iter().any(|word| {
+        let signs: Vec<char> = word.chars().collect();
+        let ends = word.char_indices().map(|(at, _)| at).skip(1);
+        ends.enumerate().any(|(count, end)| {
+            let at = count + 1;
+            let stem = &word[..end];
+            if !signs.get(at).copied().is_some_and(is_vowel) {
+                return false;
+            }
+            let Some(hard) = stem.strip_suffix('d').map(|s| format!("{s}t")) else {
+                return false;
+            };
+            let dropped_front_i = hard
+                .strip_suffix('t')
+                .is_some_and(|prefix| TURKISH.0.contains_key(format!("{prefix}it").as_str()));
+            TURKISH.0.get(hard.as_str()).is_some_and(|kinds| {
+                let front = kinds & FRONT != 0 || dropped_front_i;
+                kinds & NOUN_BEFORE_VOWEL != 0
+                    && are_endings(&signs, at, After::Noun, front, letters)
+            })
+        })
+    })
+}
+
+/// Whether `word` is an ordinary word that is also a common first or company name.
+pub fn is_common_name_or_company_word(word: &str) -> bool {
+    let key = fold::same_value_key(word);
+    COMMON_WORDS_AS_NAMES.contains(key.as_str())
 }
 
 /// Whether `word` is a root without endings, such as `müşteri`.

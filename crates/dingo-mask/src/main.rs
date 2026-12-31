@@ -6,7 +6,7 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
 use dingo_mask::names::{self, Answer, Answered, List};
-use dingo_mask::suspects::Suspect;
+use dingo_mask::suspects::{Guess, Suspect};
 use dingo_mask::{key_store, mask, unmask, Error, Existing, KeySource, Report, Rules, Vault};
 
 /// The work is done, but some files were refused.
@@ -301,9 +301,27 @@ fn about(one: &Suspect) -> String {
         1 => "1 place".to_owned(),
         places => format!("{places} places"),
     };
+    let guess = match one.guess {
+        Guess::Person => "person",
+        Guess::Company => "company",
+        Guess::Harmless => "harmless",
+    };
+    let mut extras = String::new();
+    if !one.also.is_empty() {
+        let also = one
+            .also
+            .iter()
+            .map(|s| printable(s))
+            .collect::<Vec<_>>()
+            .join(", ");
+        extras.push_str(&format!("; also: {also}"));
+    }
+    if let Some(like) = &one.like {
+        extras.push_str(&format!("; like: {}", printable(like)));
+    }
     let example = &one.example;
     format!(
-        "{} ({places}): {}\n      {}«{}»{}",
+        "{} ({places}) [{guess}{extras}]: {}\n      {}«{}»{}",
         printable(&one.name),
         one.reason,
         printable(&example.before),

@@ -86,10 +86,14 @@ pub struct List {
 pub fn list(masked: &Path, rules: &Rules, vault: &Vault) -> Result<List> {
     let harmless = vault.harmless();
     let labels = rules.labels().chain(vault.own_labels());
-    let mut reader = Reader {
-        listing: Listing::new(labels, &harmless),
-        vault,
-    };
+    let mut listing = Listing::new(labels, &harmless);
+    listing.add_known_words(
+        vault
+            .answers()
+            .filter(|one| one.answer != Answer::Harmless)
+            .map(|one| one.name.as_str()),
+    );
+    let mut reader = Reader { listing, vault };
     let unread = read_masked(masked, rules, vault, &mut reader)?;
     let is_open = |one: &Suspect| !vault.has_answer(&one.name, one.small);
     let (open, still_there) = reader.listing.finish().into_iter().partition(is_open);
