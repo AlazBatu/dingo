@@ -9687,14 +9687,14 @@ def test_private_headers_are_answered_table_by_table():
         kitap_row = box.locator(".private-row", has_text="kitap.xlsx")
         expect(liste_row.locator(".private-heading-chip")).to_have_text(["Ayşe Yılmaz", "1250"])
         expect(liste_row).not_to_have_class(re.compile(r"\bis-excluded\b"))
-        expect(liste_row.locator(".private-header-outcome")).to_have_text("Row 1 stays visible; choose which columns to hide next.")
+        expect(liste_row.locator(".private-header-outcome")).to_have_text("Row 1 is shared as column names; table data follows your column rules.")
         expect(kitap_row).not_to_have_class(re.compile(r"\bis-excluded\b"))
-        expect(kitap_row.locator(".private-header-outcome")).to_have_text("Row 1 stays visible; choose which columns to hide next.")
+        expect(kitap_row.locator(".private-header-outcome")).to_have_text("Row 1 is shared as column names; table data follows your column rules.")
         kitap_row.get_by_role("button", name="Exclude table").click()
         expect(kitap_row).to_have_class(re.compile(r"\bis-excluded\b"))
         expect(kitap_row.locator(".private-header-outcome")).to_have_text("This table is left out of the agent's copy.")
         expect(liste_row).not_to_have_class(re.compile(r"\bis-excluded\b"))
-        expect(liste_row.locator(".private-header-outcome")).to_have_text("Row 1 stays visible; choose which columns to hide next.")
+        expect(liste_row.locator(".private-header-outcome")).to_have_text("Row 1 is shared as column names; table data follows your column rules.")
         ratios = page.evaluate("""() => {
             const parse = (s) => {
                 const m = s.match(/rgba?\\(([^)]+)\\)/);
@@ -9742,7 +9742,7 @@ def test_private_headers_are_answered_table_by_table():
             assert ratios[theme]["ratio"] >= 4.5, ratios
         kitap_row.get_by_role("button", name="Use headers").click()
         expect(kitap_row).not_to_have_class(re.compile(r"\bis-excluded\b"))
-        expect(kitap_row.locator(".private-header-outcome")).to_have_text("Row 1 stays visible; choose which columns to hide next.")
+        expect(kitap_row.locator(".private-header-outcome")).to_have_text("Row 1 is shared as column names; table data follows your column rules.")
         kitap_row.get_by_role("button", name="Exclude table").click()
         expect(kitap_row).to_have_class(re.compile(r"\bis-excluded\b"))
         box.get_by_role("button", name="Save answers").click()

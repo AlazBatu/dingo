@@ -8231,7 +8231,7 @@
 
       if (p.step === 'headers') {
         if (titleEl) titleEl.textContent = 'Confirm headers';
-        root.appendChild(el('p', 'field-hint', "Check whether each row holds column headers or real data. Use headers keeps the row visible and masks cell data next. Exclude table leaves the whole table out of the agent's copy."));
+        root.appendChild(el('p', 'field-hint', "Check whether each row holds column headers or real data. Use headers shares the row as column names; hidden columns are masked while open columns stay as they are. Exclude table leaves the whole table out of the agent's copy."));
         var tables = Array.isArray(p.data.unconfirmed_tables) ? p.data.unconfirmed_tables : [];
         var tableList = el('div', 'private-list');
         tables.forEach(function (table) {
@@ -8262,7 +8262,7 @@
             row.classList.toggle('is-excluded', excluded);
             outcome.textContent = excluded
               ? "This table is left out of the agent's copy."
-              : 'Row ' + rowNum + ' stays visible; choose which columns to hide next.';
+              : 'Row ' + rowNum + ' is shared as column names; table data follows your column rules.';
           }
           [['Use headers', false], ['Exclude table', true]].forEach(function (option) {
             var b = el('button', 'seg-btn', option[0]);
