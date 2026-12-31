@@ -73,10 +73,15 @@ pub const ROLES: &str =
 
 /// Roles and department forms that directly precede a person's name even in lowercase text.
 pub const ROLES_BEFORE_LOWER: &str =
-    "müdür müdürü avukat avukatı av başkan başkanı kurucu kurucusu sahibi temsilcisi temsilcimiz \
-    sorumlusu danışmanı müşaviri asistanı şefi uzmanı muhasebecisi mühendisi direktörü yöneticisi \
-    vekili ekibinden muhasebeden hukuktan kaliteden lojistikten planlamadan satıştan finanstan \
-    üretimden yönetimden pazarlamadan operasyondan";
+    "müdürü avukat avukatı av başkanı kurucusu sahibi temsilcisi temsilcimiz sorumlusu danışmanı \
+    müşaviri asistanı şefi uzmanı muhasebecisi mühendisi direktörü yöneticisi vekili ekibinden \
+    muhasebeden hukuktan kaliteden lojistikten planlamadan satıştan finanstan üretimden yönetimden \
+    pazarlamadan operasyondan";
+
+/// Possessive/plural generic actor stems that are never names before `ile`.
+pub const GENERIC_ACTOR_STEMS: &str =
+    "müşteri tedarikçi ekib ekip firma şirket banka yönetim bölüm birim departman takım kurum \
+    kardeş arkadaş aile ortak taraf";
 
 /// Stems after `ile` indicating the phrase before `ile` names a person or company.
 pub const AFTER_ILE_ENTITY: &str =

@@ -20,7 +20,7 @@ use crate::rules::{Rule, Rules};
 use crate::suspects::{Listing, Suspect};
 use crate::turn::{Cell, Turn, Turned, Unmasker};
 use crate::vault::Vault;
-use crate::{fold, Error, Result};
+use crate::{alias, fold, Error, Result};
 
 /// What the user says about a word.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -118,10 +118,31 @@ pub fn answer(list: &List, answers: &[Answered], vault: &mut Vault) -> Result<us
     let listed = listed.map(|one| (fold::same_value_key(&one.name), one));
     let listed: HashMap<_, _> = listed.collect();
     let mut known = Vec::new();
+    let mut extras: Vec<(&String, Answer, bool)> = Vec::new();
     for (one, number) in answers.iter().zip(1..) {
         known.push(match listed.get(&fold::same_value_key(&one.name)) {
             // The word goes into the vault as the copy writes it.
-            Some(listed) => (&listed.name, one.answer, listed.small),
+            Some(listed) => {
+                // Keep unlinked `also` spellings (e.g. `Zerkova` under `Zerkova Lojistik`,
+                // `ahmet.y` under `Ahmet Yılmaz`) so answering the entry hides them at once.
+                // Linked person short forms (`Selcen`, `Ardıçoğlu`, `A. Yılmaz`) are NOT stored
+                // separately, so the engine links them to the same person.
+                if let Some(label) = one.answer.label() {
+                    let parent_forms = alias::forms(&listed.name, label);
+                    for alt in &listed.also {
+                        let alt_key: String = fold::loose(alt)
+                            .chars()
+                            .filter(|c| c.is_alphanumeric())
+                            .collect();
+                        let linked = parent_forms.iter().any(|(form, _)| *form == alt_key);
+                        if !linked && vault.answer(alt).is_none() {
+                            let alt_small = !alt.contains(char::is_uppercase);
+                            extras.push((alt, one.answer, alt_small));
+                        }
+                    }
+                }
+                (&listed.name, one.answer, listed.small)
+            }
             None if vault.answer(&one.name).is_some() => (&one.name, one.answer, false),
             None => {
                 let why = format!("number {number} is not on the list");
@@ -131,8 +152,11 @@ pub fn answer(list: &List, answers: &[Answered], vault: &mut Vault) -> Result<us
     }
     let new = known
         .iter()
-        .filter(|(name, answer, small)| vault.keep_answer(name, *answer, *small));
-    let new = new.count();
+        .filter(|(name, answer, small)| vault.keep_answer(name, *answer, *small))
+        .count();
+    for (name, answer, small) in extras {
+        vault.keep_answer(name, answer, small);
+    }
     vault.save()?;
     Ok(new)
 }

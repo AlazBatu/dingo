@@ -416,6 +416,7 @@ fn the_list_can_be_read_by_a_program() {
                 "example": { "before": "Dün ", "name": "Vestell", "after": " geldi. Bugün Kutu geldi." },
                 "reason": "unknown-capital",
                 "guess": "company",
+                "unlikely": false,
                 "also": [],
                 "like": null,
             }],

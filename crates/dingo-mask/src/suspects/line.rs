@@ -3,9 +3,10 @@
 use std::ops::Range;
 
 use super::context::{
-    self, ACTION_VERBS_AFTER, AFTER_A_PERSON, AFTER_ILE_ENTITY, BEFORE_A_PERSON, DAYS, LEGAL,
-    MONTHS, NOT_A_NAME_IN_CONTEXT, ROLES, ROLES_BEFORE_LOWER, SHORT_FORMS, SIGN_BEFORE,
-    SIGN_VERBS_AFTER, SMALL_IN_HEADINGS, STARTERS, STREET, SURELY_LEGAL, TRADES,
+    self, ACTION_VERBS_AFTER, AFTER_A_PERSON, AFTER_ILE_ENTITY, BEFORE_A_PERSON, DAYS,
+    GENERIC_ACTOR_STEMS, LEGAL, MONTHS, NOT_A_NAME_IN_CONTEXT, ROLES, ROLES_BEFORE_LOWER,
+    SHORT_FORMS, SIGN_BEFORE, SIGN_VERBS_AFTER, SMALL_IN_HEADINGS, STARTERS, STREET, SURELY_LEGAL,
+    TRADES,
 };
 use super::endings::Letters;
 use super::{words, Harmless, Reason};
@@ -18,6 +19,7 @@ pub struct FoundSpan {
     pub reason: Reason,
     pub capital: bool,
     pub cased_line: bool,
+    pub plain_letters: bool,
     pub ordinary: bool,
     pub context_hit: bool,
     pub company_hit: bool,
@@ -91,6 +93,26 @@ impl Token<'_> {
             || self.is_with_endings(MONTHS)
             || self.is(SHORT_FORMS)
     }
+
+    /// Like [`Self::is_stopword`], except month names (`eylül`, `kasım`, `nisan`, ...) remain
+    /// eligible when used as a person subject (`eylül onayladı`, `eylül hanım`, `eylül ile görüştük`).
+    fn is_stopword_for_actor(&self) -> bool {
+        self.is(NOT_A_NAME_IN_CONTEXT)
+            || self.is(STARTERS)
+            || self.is(ROLES)
+            || self.is(BEFORE_A_PERSON)
+            || self.is(AFTER_A_PERSON)
+            || self.is(STREET)
+            || self.is_with_endings(DAYS)
+            || self.is(SHORT_FORMS)
+    }
+
+    fn is_generic_actor(&self) -> bool {
+        self.is_stopword_for_actor()
+            || self.is(ROLES_BEFORE_LOWER)
+            || self.is(ACTION_VERBS_AFTER)
+            || self.starts_with_any(GENERIC_ACTOR_STEMS)
+    }
 }
 
 pub struct Line<'a> {
@@ -139,7 +161,12 @@ impl<'a> Line<'a> {
                 && text.chars().count() == 1
                 && text.chars().all(char::is_alphabetic)
                 && tokens.last().is_some_and(|prev| {
-                    !prev.has_ending
+                    // Do not merge `Ahmet.O` when `O` is a capitalized sentence-starting pronoun.
+                    let sentence_o = prev.capital
+                        && text == "O"
+                        && prev.text.chars().skip(1).any(char::is_lowercase);
+                    !sentence_o
+                        && !prev.has_ending
                         && !prev.initial_form
                         && prev.text.chars().count() >= 2
                         && !prev.is(BEFORE_A_PERSON)
@@ -240,7 +267,7 @@ impl<'a> Line<'a> {
                 let any_sign = (at..end).any(|i| self.is_signing_initials(i));
                 let any_title = (at..end).any(|i| self.has_title(i));
                 let any_role_before = self.has_role_before_lower(at);
-                let any_action_after = self.has_action_verb_after(end - 1);
+                let any_action_after = self.action_verb_after_here(end - 1);
                 let any_company_trade =
                     run.len() > 1 && run[run.len() - 1].is(TRADES) || legal.is_some();
                 let company_hit = reason == Reason::Company || any_company_trade;
@@ -255,6 +282,7 @@ impl<'a> Line<'a> {
                     reason,
                     capital,
                     cased_line: self.capitals_count,
+                    plain_letters: last.letters == Letters::Plain,
                     ordinary: single_ordinary,
                     context_hit,
                     company_hit,
@@ -282,9 +310,11 @@ impl<'a> Line<'a> {
         !harmless.has(&whole.join(" ")) && !harmless.has(&self.text[range.clone()])
     }
 
-    /// Finds `<name> ile <anlaş-/görüş-/...>` spans in uncapitalized text.
+    /// Finds lowercase `<name> ile <anlaş-/görüş-/...>` spans, even on lines that start with a
+    /// capital (e.g. `Dün güven plastik ile anlaşma imzaladık.`). Never merges two people across
+    /// `ve`: `ve` stays inside only beside a legal or trade word.
     fn ile_entity_spans(&self) -> Vec<(usize, usize)> {
-        if self.capitals_count || self.is_english {
+        if self.is_english {
             return Vec::new();
         }
         let mut spans = Vec::new();
@@ -308,25 +338,39 @@ impl<'a> Line<'a> {
                 if !close || prev.has_ending {
                     break;
                 }
-                // Allow `ve` inside a multi-word company name (`gıda ve ticaret`), trimmed below.
+                // On a properly capitalized line, only collect strictly lowercase words.
+                if self.capitals_count && prev.capital {
+                    break;
+                }
+                // Allow `ve` only inside a company name beside a legal/trade word (`gıda ve ticaret`),
+                // never between two people (`ahmet ve mehmet`).
                 let is_ve = prev.small == "ve";
+                if is_ve {
+                    let beside_company_word = self
+                        .tokens
+                        .get(start)
+                        .is_some_and(|t| t.is(TRADES) || self.is_legal(start))
+                        || start >= 2
+                            && (self.tokens[start - 2].is(TRADES) || self.is_legal(start - 2));
+                    if !beside_company_word {
+                        break;
+                    }
+                }
                 let stop = !is_ve
                     && !self.is_legal(start - 1)
                     && !prev.is(TRADES)
-                    && (prev.is_stopword()
-                        || prev.is(ROLES_BEFORE_LOWER)
-                        || prev.is(ACTION_VERBS_AFTER));
+                    && prev.is_generic_actor();
                 if stop {
                     break;
                 }
                 start -= 1;
                 checked += 1;
             }
-            // Trim leading `ve` / `ile` / short connectors.
+            // Trim leading `ve` / `ile`.
             while start < j && matches!(self.tokens[start].small.as_str(), "ve" | "ile") {
                 start += 1;
             }
-            // Trim trailing `ve` right before `ile`.
+            // Trim trailing `ve` / `ile`.
             let mut end = j;
             while end > start && matches!(self.tokens[end - 1].small.as_str(), "ve" | "ile") {
                 end -= 1;
@@ -338,14 +382,14 @@ impl<'a> Line<'a> {
             // Single 1-char token or pure stopword/legal/trade alone isn't a company name.
             if run.len() == 1
                 && (run[0].text.chars().count() < 2
-                    || run[0].is_stopword()
+                    || run[0].is_generic_actor()
                     || run[0].is(TRADES)
                     || self.is_legal(start))
             {
                 continue;
             }
-            // Only keep if at least one token isn't purely a legal/trade word or stopword.
-            if run.iter().all(|t| t.is_stopword()) {
+            // Only keep if at least one token isn't purely a generic actor/stopword.
+            if run.iter().all(Token::is_generic_actor) {
                 continue;
             }
             spans.push((start, end));
@@ -382,6 +426,7 @@ impl<'a> Line<'a> {
             reason,
             capital,
             cased_line: self.capitals_count,
+            plain_letters: last.letters == Letters::Plain,
             ordinary: false,
             context_hit: true,
             company_hit,
@@ -498,6 +543,16 @@ impl<'a> Line<'a> {
         {
             return true;
         }
+        // Keep lowercase name+surname together before `bey`/`hanım` (`dün ali genç bey`).
+        if !last.capital
+            && !token.capital
+            && !last.is_stopword_for_actor()
+            && !token.is_stopword_for_actor()
+            && self.has_title(at)
+            && (last.is_a_name() || !last.known)
+        {
+            return true;
+        }
         if self.capitals_count {
             last.capital && token.capital
                 || !last.capital && !token.capital && last.is_a_name() && token.is_a_name()
@@ -588,14 +643,20 @@ impl<'a> Line<'a> {
             })
     }
 
-    /// Lowercase text: directly after a role word (`müdürü`, `avukat`, `sahibi`, `ekibinden`).
+    /// Directly after a role word (`müdürü`, `avukat`, `sahibi`, `ekibinden`).
     fn has_role_before_lower(&self, at: usize) -> bool {
-        if self.capitals_count || self.is_english || at == 0 {
+        if self.is_english || at == 0 {
             return false;
         }
         let token = &self.tokens[at];
         let prev = &self.tokens[at - 1];
-        prev.is(ROLES_BEFORE_LOWER)
+        if self.capitals_count && (token.capital || prev.capital) {
+            return false;
+        }
+        let looks_name =
+            !self.capitals_count || token.is_a_name() || !token.known || self.has_title(at);
+        looks_name
+            && prev.is(ROLES_BEFORE_LOWER)
             && matches!(token.gap, " " | ":" | ": ")
             && token.text.chars().count() >= 2
             && !token.is_stopword()
@@ -605,9 +666,10 @@ impl<'a> Line<'a> {
             && !token.is(ACTION_VERBS_AFTER)
     }
 
-    /// Lowercase text: directly before a strong actor verb (`aradı`, `ödedi`, `onayladı`).
-    fn has_action_verb_after(&self, at: usize) -> bool {
-        if self.capitals_count || self.is_english {
+    /// Whether token `at` stands directly before a strong actor verb (`aradı`, `ödedi`, `onayladı`).
+    /// Used on all lines to prevent guessing `harmless` on a subject of an action verb.
+    fn action_verb_after_here(&self, at: usize) -> bool {
+        if self.is_english {
             return false;
         }
         let token = &self.tokens[at];
@@ -617,11 +679,20 @@ impl<'a> Line<'a> {
         next.gap == " "
             && next.is(ACTION_VERBS_AFTER)
             && token.text.chars().count() >= 2
-            && !token.is_stopword()
+            && !token.is_stopword_for_actor()
             && !token.is(TRADES)
             && !token.is(LEGAL)
             && !token.is(ROLES_BEFORE_LOWER)
             && !token.is(ACTION_VERBS_AFTER)
+    }
+
+    /// Lowercase subject before a strong actor verb (`dün x aradı`, `x ödedi`, `ayda onayladı`).
+    fn has_action_verb_after(&self, at: usize) -> bool {
+        if !self.action_verb_after_here(at) {
+            return false;
+        }
+        let token = &self.tokens[at];
+        !self.capitals_count || (!token.capital && token.is_a_name())
     }
 
     /// Why token `at` alone can be a name.
@@ -647,12 +718,7 @@ impl<'a> Line<'a> {
             return Some(Reason::ShortForm);
         }
         let also_a_name = token.is_a_name();
-        if self.has_title(at)
-            && (!token.known
-                || also_a_name
-                || self.is_capital(token)
-                || !token.is_stopword() && !self.capitals_count)
-        {
+        if self.has_title(at) && !token.is_stopword_for_actor() {
             return Some(Reason::Title);
         }
         if self.has_role_before_lower(at) {

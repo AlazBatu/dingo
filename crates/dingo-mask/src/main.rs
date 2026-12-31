@@ -304,9 +304,11 @@ fn about(one: &Suspect) -> String {
     let guess = match one.guess {
         Guess::Person => "person",
         Guess::Company => "company",
-        Guess::Harmless => "harmless",
     };
     let mut extras = String::new();
+    if one.unlikely {
+        extras.push_str("; unlikely");
+    }
     if !one.also.is_empty() {
         let also = one
             .also

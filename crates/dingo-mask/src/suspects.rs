@@ -19,18 +19,18 @@ use std::ops::Range;
 pub use judge::{sort_with, Judge, JudgeError, Judged};
 use serde::Serialize;
 
-use crate::pseudonym::{Labels, COMPANY, PERSON};
+use crate::pseudonym::Labels;
 use crate::{alias, fold};
 use endings::Letters;
 use line::{FoundSpan, Line};
 
-/// What the engine takes a suspect for.
+/// What the engine takes a suspect for. Everything on the list starts hidden until the user
+/// opens it, so this is only `person` or `company`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Guess {
     Person,
     Company,
-    Harmless,
 }
 
 /// Something that can be a name, with all its places and short spellings in one entry.
@@ -44,8 +44,10 @@ pub struct Suspect {
     pub example: Example,
     /// The strongest of the reasons in all its places.
     pub reason: Reason,
-    /// What the engine takes it for.
+    /// What the engine takes it for (`person` or `company`).
     pub guess: Guess,
+    /// Ordinary word in small letters that is unlikely as a name (hint for grouping in the UI).
+    pub unlikely: bool,
     /// Other spellings in the text that belong to this entry.
     pub also: Vec<String>,
     /// Another entry that this one looks like a typing mistake of.
@@ -104,6 +106,7 @@ impl fmt::Debug for Suspect {
             .field("places", &self.places)
             .field("reason", &self.reason)
             .field("guess", &self.guess)
+            .field("unlikely", &self.unlikely)
             .field("judged", &self.judged)
             .finish_non_exhaustive()
     }
@@ -144,6 +147,7 @@ struct Entry {
     order: usize,
     suspect: Suspect,
     all_small_in_cased: bool,
+    all_plain: bool,
     all_ordinary: bool,
     any_context: bool,
     any_company: bool,
@@ -158,6 +162,7 @@ pub(crate) struct Listing<'a> {
     harmless: &'a Harmless,
     found: Found,
     known_words: HashSet<String>,
+    known_names: Vec<String>,
 }
 
 impl<'a> Listing<'a> {
@@ -167,12 +172,15 @@ impl<'a> Listing<'a> {
             harmless,
             found: Found::default(),
             known_words: HashSet::new(),
+            known_names: Vec::new(),
         }
     }
 
-    /// Adds words of names already known to the vault so they are never guessed `harmless`.
+    /// Adds names already known to the vault so their words are never marked `unlikely` and so
+    /// ambiguous short forms are not folded into a single new suspect.
     pub fn add_known_words<'b>(&mut self, names: impl IntoIterator<Item = &'b str>) {
         for name in names {
+            self.known_names.push(name.to_owned());
             for word in fold::words(name) {
                 self.known_words.insert(word.folded);
             }
@@ -207,7 +215,7 @@ impl<'a> Listing<'a> {
         entries.sort_by_key(|e| (e.order,));
 
         // 1. Fold short forms and longer-name sub-forms into `also` when unambiguous.
-        let alive = merge_short_forms(&mut entries);
+        let alive = merge_short_forms(&mut entries, &self.known_names);
 
         // 2. Collect every word belonging to a known or suspected multi-word name.
         let mut protected_words = self.known_words;
@@ -225,22 +233,30 @@ impl<'a> Listing<'a> {
             }
         }
 
-        // 3. Assign `guess` to each surviving entry.
+        // 3. Assign `guess` (person/company only) and `unlikely` to each surviving entry.
         for &idx in &alive {
-            entries[idx].suspect.guess = guess_of(&entries[idx], &protected_words);
+            entries[idx].suspect.unlikely = is_unlikely(&entries[idx], &protected_words);
+            entries[idx].suspect.guess = guess_of(&entries[idx]);
         }
 
         // 4. Compute `like` typo hints across surviving entries (never merges).
         assign_like_hints(&mut entries, &alive);
 
-        // 5. Sort in existing priority order.
+        // 5. Sort in priority order, with `unlikely` entries last.
         let keep: HashSet<usize> = alive.into_iter().collect();
         let mut all: Vec<Entry> = entries
             .into_iter()
             .enumerate()
             .filter_map(|(i, e)| keep.contains(&i).then_some(e))
             .collect();
-        all.sort_by_key(|e| (e.suspect.reason, Reverse(e.suspect.places), e.order));
+        all.sort_by_key(|e| {
+            (
+                e.suspect.unlikely,
+                e.suspect.reason,
+                Reverse(e.suspect.places),
+                e.order,
+            )
+        });
         all.into_iter().map(|e| e.suspect).collect()
     }
 }
@@ -279,6 +295,13 @@ fn letters_of(text: &str) -> Letters {
     }
 }
 
+fn exact_key(text: &str) -> String {
+    fold::same_value_key(text)
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect()
+}
+
 fn compact_key(text: &str) -> String {
     fold::loose(text)
         .chars()
@@ -286,53 +309,104 @@ fn compact_key(text: &str) -> String {
         .collect()
 }
 
+/// Structural kind of a short form so that a single-word name (`Caner`, `Ercan`, `Asu`, `Selina`)
+/// never matches a concatenated multi-word or initial form (`Can Er`, `Ali Su`, `Selin Ay`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum FormKind {
+    Word,
+    MultiWord,
+    Initial,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct FormKey {
+    kind: FormKind,
+    exact: String,
+    loose: String,
+}
+
+impl FormKey {
+    fn new(kind: FormKind, raw: impl AsRef<str>) -> Option<Self> {
+        let s = raw.as_ref();
+        let exact = exact_key(s);
+        let loose = compact_key(s);
+        (loose.chars().count() >= 2).then_some(Self { kind, exact, loose })
+    }
+
+    fn from_words(kind: FormKind, words: &[&str]) -> Option<Self> {
+        let exact: String = words.iter().map(|w| exact_key(w)).collect();
+        let loose: String = words.iter().map(|w| compact_key(w)).collect();
+        (loose.chars().count() >= 2).then_some(Self { kind, exact, loose })
+    }
+}
+
+fn child_form_kind(name: &str, initial_form: bool) -> FormKind {
+    let words = fold::words(name);
+    let has_single_letter_word = words.len() > 1
+        && words
+            .iter()
+            .any(|w| name[w.range.clone()].chars().count() == 1);
+    if initial_form || name.contains('.') || has_single_letter_word {
+        FormKind::Initial
+    } else if words.len() >= 2 || fold::unglued(name).is_some() {
+        FormKind::MultiWord
+    } else {
+        FormKind::Word
+    }
+}
+
 fn is_multi_word(name: &str) -> bool {
     fold::words(name).len() > 1
 }
 
-fn has_legal_or_trade(entry: &Entry) -> bool {
-    if entry.any_company || entry.suspect.reason == Reason::Company {
+fn name_has_legal_or_trade(name: &str) -> bool {
+    if alias::company(name).is_some() {
         return true;
     }
-    if alias::company(&entry.suspect.name).is_some() {
-        return true;
-    }
-    let words = fold::words(&entry.suspect.name);
+    let words = fold::words(name);
     if words.len() > 1 {
-        let last = fold::same_value_key(&entry.suspect.name[words[words.len() - 1].range.clone()]);
+        let last = fold::same_value_key(&name[words[words.len() - 1].range.clone()]);
         return context::has(context::TRADES, &last, Letters::Turkish)
             || context::has(context::LEGAL, &last, Letters::Turkish);
     }
     false
 }
 
-/// Short forms (folded compact keys) that belong to a multi-word entry.
-fn parent_forms(entry: &Entry) -> HashSet<String> {
+fn has_legal_or_trade(entry: &Entry) -> bool {
+    entry.any_company
+        || entry.suspect.reason == Reason::Company
+        || name_has_legal_or_trade(&entry.suspect.name)
+}
+
+/// Typed short forms that belong to a multi-word entry.
+fn parent_forms_for(name: &str, is_company: bool) -> HashSet<FormKey> {
     let mut keys = HashSet::new();
-    let name = &entry.suspect.name;
     let words = fold::words(name);
     if words.len() < 2 {
         return keys;
     }
-    let self_key = compact_key(name);
-    let is_company = has_legal_or_trade(entry);
-
-    if is_company {
-        // Core from `alias::forms` (strips legal endings like A.Ş., Ltd. Şti.).
-        for (form, _) in alias::forms(name, COMPANY) {
-            if form != self_key && form.chars().count() >= 2 {
+    let self_exact = exact_key(name);
+    let insert = |keys: &mut HashSet<FormKey>, form: Option<FormKey>| {
+        if let Some(form) = form {
+            // Keep `MultiWord` self-key so glued CamelCase (`AyşeYılmaz`, 1 token) can still match
+            // its spaced parent (`Ayşe Yılmaz`, 2 tokens). Pass 1 enforces `word_counts[p] > word_counts[i]`.
+            if form.kind == FormKind::MultiWord || form.exact != self_exact {
                 keys.insert(form);
             }
         }
-        // Strip trailing legal words (via `alias::company`), then trailing trade words.
+    };
+
+    if is_company {
         let core = alias::company(name).map(|(core, _)| core).unwrap_or(name);
         let core_words = fold::words(core);
         let mut word_strs: Vec<&str> = core_words.iter().map(|w| &core[w.range.clone()]).collect();
         if core.len() < name.len() && !word_strs.is_empty() {
-            let k: String = word_strs.iter().map(|w| fold::loose(w)).collect();
-            if k != self_key && k.chars().count() >= 2 {
-                keys.insert(k);
-            }
+            let kind = if word_strs.len() == 1 {
+                FormKind::Word
+            } else {
+                FormKind::MultiWord
+            };
+            insert(&mut keys, FormKey::from_words(kind, &word_strs));
         }
         while word_strs.len() > 1 {
             let last = fold::same_value_key(word_strs[word_strs.len() - 1]);
@@ -343,12 +417,14 @@ fn parent_forms(entry: &Entry) -> HashSet<String> {
                 break;
             }
             word_strs.pop();
-            let k: String = word_strs.iter().map(|w| fold::loose(w)).collect();
-            if k != self_key && k.chars().count() >= 2 {
-                keys.insert(k);
-            }
+            let kind = if word_strs.len() == 1 {
+                FormKind::Word
+            } else {
+                FormKind::MultiWord
+            };
+            insert(&mut keys, FormKey::from_words(kind, &word_strs));
         }
-        // Strip trailing trade words (e.g. `Zerkova` under `Zerkova Lojistik`, `Morvadi` under `Morvadi Tekstil`).
+        // Strip trailing trade words (e.g. `Zerkova` under `Zerkova Lojistik`).
         while word_strs.len() > 1 {
             let last = fold::same_value_key(word_strs[word_strs.len() - 1]);
             let is_trade = context::has(context::TRADES, &last, Letters::Turkish)
@@ -357,10 +433,12 @@ fn parent_forms(entry: &Entry) -> HashSet<String> {
                 break;
             }
             word_strs.pop();
-            let k: String = word_strs.iter().map(|w| fold::loose(w)).collect();
-            if k != self_key && k.chars().count() >= 2 {
-                keys.insert(k);
-            }
+            let kind = if word_strs.len() == 1 {
+                FormKind::Word
+            } else {
+                FormKind::MultiWord
+            };
+            insert(&mut keys, FormKey::from_words(kind, &word_strs));
         }
         // Single distinctive word of a two-word company with no legal/trade ending (e.g. `Maison Delorvain`).
         if alias::company(name).is_none() && words.len() == 2 {
@@ -368,52 +446,129 @@ fn parent_forms(entry: &Entry) -> HashSet<String> {
             let is_trade = context::has(context::TRADES, &last_w, Letters::Turkish)
                 || context::has(context::TRADES, &fold::loose(&last_w), Letters::Plain);
             if !is_trade {
-                let first_k = compact_key(&name[words[0].range.clone()]);
-                let last_k = compact_key(&name[words[1].range.clone()]);
-                if last_k.chars().count() >= 3 && !words::is_known(&last_w, Letters::Turkish) {
-                    keys.insert(last_k);
+                let first_raw = &name[words[0].range.clone()];
+                let last_raw = &name[words[1].range.clone()];
+                let first_w = fold::same_value_key(first_raw);
+                if last_raw.chars().count() >= 3 && !words::is_known(&last_w, Letters::Turkish) {
+                    insert(&mut keys, FormKey::new(FormKind::Word, last_raw));
                 }
-                let first_w = fold::same_value_key(&name[words[0].range.clone()]);
-                if first_k.chars().count() >= 3 && !words::is_known(&first_w, Letters::Turkish) {
-                    keys.insert(first_k);
+                if first_raw.chars().count() >= 3 && !words::is_known(&first_w, Letters::Turkish) {
+                    insert(&mut keys, FormKey::new(FormKind::Word, first_raw));
                 }
             }
         }
     } else {
-        // Person forms via `alias::forms`.
-        for (form, _) in alias::forms(name, PERSON) {
-            if form != self_key && form.chars().count() >= 2 {
-                keys.insert(form);
-            }
-        }
-        // Also support `ahmet.y` / `Ahmet Y.` (first name + last initial).
         let raw_words: Vec<&str> = words.iter().map(|w| &name[w.range.clone()]).collect();
-        if raw_words.len() >= 2 {
-            let last = raw_words[raw_words.len() - 1];
-            let last_is_full = last.chars().count() > 1;
-            if last_is_full {
-                let last_init = fold::loose(last).chars().next();
-                if let Some(li) = last_init {
-                    for first in &raw_words[..raw_words.len() - 1] {
-                        if first.chars().count() > 1 {
-                            let fk = fold::loose(first);
-                            keys.insert(format!("{fk}{li}"));
-                        }
-                    }
-                }
-            }
+        let is_alpha = |w: &&str| w.chars().all(|c| c.is_alphabetic() || fold::is_silent(c));
+        if !(2..=4).contains(&raw_words.len()) || !raw_words.iter().all(is_alpha) {
+            return keys;
         }
+        fn initial(w: &str) -> &str {
+            &w[..w.chars().next().map_or(0, char::len_utf8)]
+        }
+        let (firsts, last_slice) = raw_words.split_at(raw_words.len() - 1);
+        let last = last_slice[0];
+        if initial(last) == last {
+            return keys;
+        }
+        let initials: Vec<&str> = firsts.iter().map(|w| initial(w)).collect();
+        // Multi-word forms (e.g. `Ayşe Yılmaz`, `Yılmaz Ayşe`, `AyşeYılmaz`).
+        insert(
+            &mut keys,
+            FormKey::from_words(FormKind::MultiWord, &raw_words),
+        );
+        let mut reversed = vec![last];
+        reversed.extend_from_slice(firsts);
+        insert(
+            &mut keys,
+            FormKey::from_words(FormKind::MultiWord, &reversed),
+        );
+        if firsts.len() > 1 {
+            for first in firsts.iter().filter(|f| initial(f) != **f) {
+                insert(
+                    &mut keys,
+                    FormKey::from_words(FormKind::MultiWord, &[first, last]),
+                );
+                insert(
+                    &mut keys,
+                    FormKey::from_words(FormKind::MultiWord, &[last, first]),
+                );
+            }
+            let mut short_first = vec![initials[0]];
+            short_first.extend_from_slice(&firsts[1..]);
+            short_first.push(last);
+            insert(
+                &mut keys,
+                FormKey::from_words(FormKind::Initial, &short_first),
+            );
+            let mut short_others = vec![firsts[0]];
+            short_others.extend_from_slice(&initials[1..]);
+            short_others.push(last);
+            insert(
+                &mut keys,
+                FormKey::from_words(FormKind::Initial, &short_others),
+            );
+        }
+        // Standard initial forms (`A. Yılmaz`, `Yılmaz A.`).
+        let mut all_inits_last = initials.clone();
+        all_inits_last.push(last);
+        insert(
+            &mut keys,
+            FormKey::from_words(FormKind::Initial, &all_inits_last),
+        );
+        insert(
+            &mut keys,
+            FormKey::from_words(FormKind::Initial, &[initials[0], last]),
+        );
+        let mut last_all_inits = vec![last];
+        last_all_inits.extend_from_slice(&initials);
+        insert(
+            &mut keys,
+            FormKey::from_words(FormKind::Initial, &last_all_inits),
+        );
+        insert(
+            &mut keys,
+            FormKey::from_words(FormKind::Initial, &[last, initials[0]]),
+        );
+        // First name + last initial (`ahmet.y`, `Ahmet Y.`). Only matches `FormKind::Initial`!
+        let last_init = initial(last);
+        for first in firsts.iter().filter(|f| initial(f) != **f) {
+            insert(
+                &mut keys,
+                FormKey::from_words(FormKind::Initial, &[first, last_init]),
+            );
+            insert(&mut keys, FormKey::new(FormKind::Word, first));
+        }
+        insert(&mut keys, FormKey::new(FormKind::Word, last));
     }
 
     keys
 }
 
+fn form_matches(
+    form: &FormKey,
+    child_kind: FormKind,
+    child_exact: &str,
+    child_loose: &str,
+    child_plain: bool,
+) -> bool {
+    form.kind == child_kind
+        && if child_plain {
+            form.loose == child_loose
+        } else {
+            form.exact == child_exact
+        }
+}
+
 /// Folds unambiguous short forms into their unique parent entry.
-/// Returns indices of surviving entries.
-fn merge_short_forms(entries: &mut [Entry]) -> Vec<usize> {
+/// `known_names` are already-answered names in the vault, treated as competing owners so a short
+/// form fitting both a known name and a new suspect stays its own entry.
+fn merge_short_forms(entries: &mut [Entry], known_names: &[String]) -> Vec<usize> {
+    const VAULT_OWNER: usize = usize::MAX;
     let n = entries.len();
     let mut alive = vec![true; n];
-    let keys: Vec<String> = entries
+    let exacts: Vec<String> = entries.iter().map(|e| exact_key(&e.suspect.name)).collect();
+    let looses: Vec<String> = entries
         .iter()
         .map(|e| compact_key(&e.suspect.name))
         .collect();
@@ -421,48 +576,74 @@ fn merge_short_forms(entries: &mut [Entry]) -> Vec<usize> {
         .iter()
         .map(|e| fold::words(&e.suspect.name).len())
         .collect();
-    let has_dot_initial: Vec<bool> = entries
+    let kinds: Vec<FormKind> = entries
         .iter()
-        .map(|e| e.any_initial_form || e.suspect.name.contains('.'))
+        .map(|e| child_form_kind(&e.suspect.name, e.any_initial_form))
         .collect();
-    let forms: Vec<HashSet<String>> = entries.iter().map(parent_forms).collect();
+    let forms: Vec<HashSet<FormKey>> = entries
+        .iter()
+        .map(|e| parent_forms_for(&e.suspect.name, has_legal_or_trade(e)))
+        .collect();
+    let known_forms: Vec<FormKey> = known_names
+        .iter()
+        .flat_map(|name| parent_forms_for(name, name_has_legal_or_trade(name)))
+        .collect();
 
-    // Pass 1: fold multi-word / longer sub-forms into strictly longer surviving parents
+    // Pass 1: fold multi-word / initial sub-forms into strictly longer surviving parents
     // (handles chains like `Zerkova Lojistik` -> `Zerkova Lojistik A.Ş.`).
     loop {
         let mut merged_any = false;
-        // Order candidates longest-first so top-level entries stay alive.
         let mut order: Vec<usize> = (0..n).filter(|&i| alive[i]).collect();
         order.sort_by_key(|&i| (word_counts[i], entries[i].suspect.name.len()));
         for i in order {
             if !alive[i] {
                 continue;
             }
-            // Only fold multi-word or initial-dotted forms in pass 1.
-            if word_counts[i] < 2 && !has_dot_initial[i] {
+            if kinds[i] == FormKind::Word {
                 continue;
             }
-            let child_key = &keys[i];
-            if child_key.is_empty() {
+            let (child_exact, child_loose) = (exacts[i].as_str(), looses[i].as_str());
+            if child_loose.is_empty() {
                 continue;
             }
+            let child_is_company = has_legal_or_trade(&entries[i]);
+            let child_plain = entries[i].all_plain;
             let mut parents = Vec::new();
             for p in 0..n {
                 if p == i || !alive[p] {
                     continue;
                 }
+                // Never fold a multi-word person (e.g. `Can Kaya`) into a company (`Can Kaya Lojistik`).
+                let parent_is_company = has_legal_or_trade(&entries[p]);
+                if kinds[i] == FormKind::MultiWord && parent_is_company && !child_is_company {
+                    continue;
+                }
+                if kinds[i] == FormKind::Initial && parent_is_company {
+                    continue;
+                }
                 let strictly_longer = word_counts[p] > word_counts[i]
                     || (word_counts[p] == word_counts[i]
-                        && !has_dot_initial[p]
-                        && has_dot_initial[i])
+                        && kinds[p] != FormKind::Initial
+                        && kinds[i] == FormKind::Initial)
                     || (word_counts[p] == word_counts[i]
-                        && keys[p].len() > child_key.len()
-                        && has_legal_or_trade(&entries[p]));
-                if strictly_longer && forms[p].contains(child_key) {
+                        && looses[p].len() > child_loose.len()
+                        && parent_is_company);
+                if strictly_longer
+                    && forms[p]
+                        .iter()
+                        .any(|f| form_matches(f, kinds[i], child_exact, child_loose, child_plain))
+                {
                     parents.push(p);
                 }
             }
-            if parents.len() == 1 {
+            // Check competing known names in the vault.
+            let vault_claims = known_forms
+                .iter()
+                .any(|f| form_matches(f, kinds[i], child_exact, child_loose, child_plain));
+            if vault_claims {
+                parents.push(VAULT_OWNER);
+            }
+            if parents.len() == 1 && parents[0] != VAULT_OWNER {
                 absorb(entries, parents[0], i);
                 alive[i] = false;
                 merged_any = true;
@@ -473,37 +654,62 @@ fn merge_short_forms(entries: &mut [Entry]) -> Vec<usize> {
         }
     }
 
-    // Pass 2: fold remaining shorter forms (e.g. `Hakan`, `Terzioğlu`, `Zerkova`, `ahmet.y`,
-    // `AyşeYılmaz`) into their unique surviving parent.
-    let mut form_owners: HashMap<&str, Vec<usize>> = HashMap::new();
+    // Pass 2: fold remaining shorter forms (single words, initial forms, glued CamelCase)
+    // into their unique surviving parent.
+    let mut exact_owners: HashMap<(FormKind, &str), HashSet<usize>> = HashMap::new();
+    let mut loose_owners: HashMap<(FormKind, &str), HashSet<usize>> = HashMap::new();
     for p in 0..n {
         if !alive[p] || word_counts[p] < 2 {
             continue;
         }
         for f in &forms[p] {
-            form_owners.entry(f.as_str()).or_default().push(p);
+            exact_owners
+                .entry((f.kind, f.exact.as_str()))
+                .or_default()
+                .insert(p);
+            loose_owners
+                .entry((f.kind, f.loose.as_str()))
+                .or_default()
+                .insert(p);
         }
+    }
+    for f in &known_forms {
+        exact_owners
+            .entry((f.kind, f.exact.as_str()))
+            .or_default()
+            .insert(VAULT_OWNER);
+        loose_owners
+            .entry((f.kind, f.loose.as_str()))
+            .or_default()
+            .insert(VAULT_OWNER);
     }
 
     for i in 0..n {
         if !alive[i] {
             continue;
         }
-        // Don't fold a full multi-word entry into another one here.
-        if word_counts[i] >= 2 && !has_dot_initial[i] {
+        if kinds[i] == FormKind::MultiWord && word_counts[i] >= 2 {
             continue;
         }
-        let child_key = keys[i].as_str();
-        let Some(owners) = form_owners.get(child_key) else {
+        let owners = if entries[i].all_plain {
+            loose_owners.get(&(kinds[i], looses[i].as_str()))
+        } else {
+            exact_owners.get(&(kinds[i], exacts[i].as_str()))
+        };
+        let Some(owners) = owners else {
             continue;
         };
         let unique: Vec<usize> = owners
             .iter()
             .copied()
-            .filter(|&p| p != i && alive[p])
+            .filter(|&p| p != i && (p == VAULT_OWNER || alive[p]))
             .collect();
-        if unique.len() == 1 {
-            absorb(entries, unique[0], i);
+        if unique.len() == 1 && unique[0] != VAULT_OWNER {
+            let p = unique[0];
+            if kinds[i] == FormKind::Initial && has_legal_or_trade(&entries[p]) {
+                continue;
+            }
+            absorb(entries, p, i);
             alive[i] = false;
         }
     }
@@ -520,6 +726,7 @@ fn absorb(entries: &mut [Entry], parent: usize, child: usize) {
     let child_company = entries[child].any_company;
     let child_person = entries[child].any_person;
 
+    let parent_is_company = has_legal_or_trade(&entries[parent]);
     let p = &mut entries[parent];
     let p_key = fold::same_value_key(&p.suspect.name);
     let push_unique = |also: &mut Vec<String>, s: String| {
@@ -537,23 +744,20 @@ fn absorb(entries: &mut [Entry], parent: usize, child: usize) {
     if child_reason < p.suspect.reason {
         p.suspect.reason = child_reason;
     }
-    p.any_company |= child_company;
-    p.any_person |= child_person;
+    if parent_is_company {
+        p.any_company |= child_company;
+    } else {
+        p.any_person |= child_person;
+    }
 }
 
-fn guess_of(entry: &Entry, protected_words: &HashSet<String>) -> Guess {
+fn guess_of(entry: &Entry) -> Guess {
     let name = &entry.suspect.name;
     let words = fold::words(name);
 
     // Company if marked as company or has a legal/trade ending.
     if has_legal_or_trade(entry) {
         return Guess::Company;
-    }
-
-    // Harmless ONLY for a strictly lowercase ordinary word unlikely to be a name, in a text
-    // that otherwise uses capitals properly, not part of any known/suspected name or context.
-    if can_be_harmless(entry, protected_words) {
-        return Guess::Harmless;
     }
 
     // Person if title/role/initial/signing-short context, known name, `-oğlu`, or multi-word
@@ -577,7 +781,7 @@ fn guess_of(entry: &Entry, protected_words: &HashSet<String>) -> Guess {
     Guess::Company
 }
 
-fn can_be_harmless(entry: &Entry, protected_words: &HashSet<String>) -> bool {
+fn is_unlikely(entry: &Entry, protected_words: &HashSet<String>) -> bool {
     let s = &entry.suspect;
     let name = &s.name;
     if !entry.all_small_in_cased
@@ -786,11 +990,13 @@ impl Found {
                 example: Example::of(line, span.range.clone()),
                 reason: span.reason,
                 guess: Guess::Company,
+                unlikely: false,
                 also: Vec::new(),
                 like: None,
                 judged: None,
             },
             all_small_in_cased: true,
+            all_plain: true,
             all_ordinary: true,
             any_context: false,
             any_company: false,
@@ -803,6 +1009,7 @@ impl Found {
         entry.suspect.places += 1;
         entry.suspect.small |= !span.capital;
         entry.all_small_in_cased &= !span.capital && span.cased_line;
+        entry.all_plain &= span.plain_letters;
         entry.all_ordinary &= span.ordinary;
         entry.any_context |= span.context_hit;
         entry.any_company |= span.company_hit;
