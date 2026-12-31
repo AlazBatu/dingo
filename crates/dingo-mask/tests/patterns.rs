@@ -343,3 +343,172 @@ fn valid_card_tckn_mac_and_long_password_are_not_left_open() {
     assert!(masked.contains(" 2027\n"), "{masked}");
     assert_round_trip(&desk);
 }
+
+#[test]
+fn clue_led_business_codes_and_spaced_values_are_masked() {
+    let desk = Desk::new(RULES);
+    let text = "\
+Sözleşme No: SZ-2026/0412
+Sözleşme: 2026-KRM-0089
+Müşteri No: MST-88412
+Müşteri Kodu: C 44210
+Cari Kodu: 120.01.0042
+Cari Hesap: 120.01.0099
+Poliçe: POL/2026-991
+Sipariş No: SIP-2026-0041
+Sipariş Takip No: TRK-2026-7788
+Mersis No: 0123456789012345
+Vergi No: 123 456 7890
+VKN: 123-456-7890
+V.K.N.: 987 654 3210
+TC: 123 456 789 01
+TCKN: 100/000/001/47
+Plaka: 34 ABC 1234
+Şifre: Ornek!2026
+Parola: \"Gizli-Parola-42\"
+PIN: 7391
+";
+    desk.write("real/a.txt", text);
+    desk.mask();
+    let masked = desk.text("masked/a.txt");
+    for (label, clue, hidden) in [
+        ("SözleşmeNo", "Sözleşme No: ", "SZ-2026/0412"),
+        ("SözleşmeNo", "Sözleşme: ", "2026-KRM-0089"),
+        ("MüşteriNo", "Müşteri No: ", "MST-88412"),
+        ("MüşteriNo", "Müşteri Kodu: ", "C 44210"),
+        ("MüşteriNo", "Cari Kodu: ", "120.01.0042"),
+        ("HesapNo", "Cari Hesap: ", "120.01.0099"),
+        ("PoliçeNo", "Poliçe: ", "POL/2026-991"),
+        ("SiparişNo", "Sipariş No: ", "SIP-2026-0041"),
+        ("SiparişNo", "Sipariş Takip No: ", "TRK-2026-7788"),
+        ("SicilNo", "Mersis No: ", "0123456789012345"),
+        ("VergiNo", "Vergi No: ", "123 456 7890"),
+        ("VergiNo", "VKN: ", "123-456-7890"),
+        ("VergiNo", "V.K.N.: ", "987 654 3210"),
+        ("TCKN", "TC: ", "123 456 789 01"),
+        ("TCKN", "TCKN: ", "100/000/001/47"),
+        ("Plaka", "Plaka: ", "34 ABC 1234"),
+        ("Şifre", "Şifre: ", "Ornek!2026"),
+        ("Şifre", "Parola: \"", "Gizli-Parola-42"),
+        ("PIN", "PIN: ", "7391"),
+    ] {
+        assert!(masked.contains(clue), "missing clue {clue} in:\n{masked}");
+        assert!(
+            !masked.contains(hidden),
+            "value {hidden} leaked for {label} in:\n{masked}"
+        );
+    }
+    // Identical tax IDs in spaced and dashed forms share one pseudonym base ID.
+    let taxes = find_pseudonyms(&masked, "VergiNo");
+    assert_eq!(taxes.len(), 3, "{masked}");
+    assert_eq!(base_id(taxes[0]), base_id(taxes[1]), "{masked}");
+    assert_ne!(base_id(taxes[0]), base_id(taxes[2]), "{masked}");
+    assert_round_trip(&desk);
+}
+
+#[test]
+fn post_positional_turkish_clues_mask_value_and_keep_clue() {
+    let desk = Desk::new(RULES);
+    let text = "\
+12345678901 TC'li başvuru sahibi
+123 456 789 01 T.C. kimlik numaralı kişi
+1234567890 vergi numaralı firma
+123-456-7890 VKN'li mükellef
+34 ABC 123 plakalı araç
+SZ-2026-0412 nolu sözleşme yenilendi
+SZ-2026/0412 numaralı sözleşmemiz
+MST-88412 numaralı müşteri
+MST-88412 nolu müşteri
+C 44210 kodlu müşteri
+120.01.0042 kodlu cari
+POL/2026-991 nolu poliçe
+SIP-2026-0041 numaralı sipariş
+TR33 0006 1005 1978 6457 8413 26 IBAN'lı hesap
+TR330006100519786457841327 IBAN'lı hesap
+4532 1234 5678 9012 numaralı kart
+0532 123 45 67 numaralı telefon
+U12345678 pasaport numaralı
+192.168.1.42 IP'li sunucu
+AA:BB:CC:DD:EE:FF MAC adresli cihaz
+";
+    desk.write("real/a.txt", text);
+    desk.mask();
+    let masked = desk.text("masked/a.txt");
+    for (clue, hidden) in [
+        ("TC'li", "12345678901"),
+        ("T.C. kimlik numaralı", "123 456 789 01"),
+        ("vergi numaralı", "1234567890"),
+        ("VKN'li", "123-456-7890"),
+        ("plakalı", "34 ABC 123"),
+        ("nolu sözleşme", "SZ-2026-0412"),
+        ("numaralı sözleşmemiz", "SZ-2026/0412"),
+        ("numaralı müşteri", "MST-88412"),
+        ("kodlu müşteri", "C 44210"),
+        ("kodlu cari", "120.01.0042"),
+        ("nolu poliçe", "POL/2026-991"),
+        ("numaralı sipariş", "SIP-2026-0041"),
+        ("IBAN'lı hesap", "TR33 0006 1005 1978 6457 8413 26"),
+        ("IBAN'lı hesap", "TR330006100519786457841327"),
+        ("numaralı kart", "4532 1234 5678 9012"),
+        ("numaralı telefon", "0532 123 45 67"),
+        ("pasaport numaralı", "U12345678"),
+        ("IP'li sunucu", "192.168.1.42"),
+        ("MAC adresli cihaz", "AA:BB:CC:DD:EE:FF"),
+    ] {
+        assert!(masked.contains(clue), "missing clue {clue} in:\n{masked}");
+        assert!(
+            !masked.contains(hidden),
+            "value {hidden} leaked in:\n{masked}"
+        );
+    }
+    let tckns = find_pseudonyms(&masked, "TCKN");
+    assert_eq!(tckns.len(), 2, "{masked}");
+    assert_eq!(base_id(tckns[0]), base_id(tckns[1]), "{masked}");
+    let taxes = find_pseudonyms(&masked, "VergiNo");
+    assert_eq!(taxes.len(), 2, "{masked}");
+    assert_eq!(base_id(taxes[0]), base_id(taxes[1]), "{masked}");
+    let contracts = find_pseudonyms(&masked, "SözleşmeNo");
+    assert_eq!(contracts.len(), 2, "{masked}");
+    assert_eq!(base_id(contracts[0]), base_id(contracts[1]), "{masked}");
+    let customers = find_pseudonyms(&masked, "MüşteriNo");
+    assert_eq!(customers.len(), 4, "{masked}");
+    assert_eq!(base_id(customers[0]), base_id(customers[1]), "{masked}");
+    assert_round_trip(&desk);
+}
+
+#[test]
+fn clean_turkish_prose_stays_completely_untouched() {
+    let desk = Desk::new(RULES);
+    let text = "\
+Sayın ekip, 2026 yılı ilk çeyrek değerlendirme toplantısı 15 Mart 2026 tarihinde yapılacaktır.
+Yeni fiyat listesinde birim tutar 12.500 TL olarak güncellenmiştir; KDV %18 ve vergi oranı %20 olarak uygulanır.
+Sözleşme süresi 12 ay olup yenileme görüşmeleri 01.01.2026 tarihinde başlayacaktır.
+Sözleşme: 2026 yılında tüm müşterilerle yenilenecek, toplam 150 kişilik kapasite hedeflenmektedir.
+Müşteri memnuniyeti yüksek seyretti; geçen döneme göre 34 AD 2026 ve 12 AY 24 kalemi planlandı.
+Şifre politikası gereği parola düzenli güncellenmelidir; şifre: mutlaka değiştirilmelidir.
+Şifre (en az 12 karakter) ve şifre sıfırlama/değiştirme adımları dokümanda yer almaktadır.
+Şifreli AES-256 bağlantısı ile veri aktarımı sürdürülür, plaka tanıma sistemi devreye alındı.
+Uygulama sürümü v2.4.1 ve sürüm 1.2.3.4 notlarında madde 1.2.3.4 ile bölüm 2.1.3.1 güncellendi.
+Örnek sözdiziminde ::add ve ::dead çağrıları yer alır; tarih kodu 15MAR26 ve 01OCA26 şeklindedir.
+Depoda beş yüz otuz iki bin yüz kırk beş TL değerinde stok bulunmaktadır.
+Kontrol et bir nokta daha var; 1 nolu sözleşme maddesi ve 2 numaralı müşteri beklentisi incelendi.
+01.01.2026 tarihli sözleşme kapsamında 15.000 TL tutarlı sipariş onaylandı.
+Daire 12 A 2026 planı ve 24 V 1000 mA adaptör teknik tabloda listelendi.
+";
+    desk.write("real/a.txt", text);
+    desk.mask();
+    let masked = desk.text("masked/a.txt");
+    assert_eq!(masked, text, "false positive found:\n{masked}");
+}
+
+#[test]
+fn newline_after_tax_id_does_not_swallow_next_line_digit() {
+    let desk = Desk::new(RULES);
+    let text = "Vergi No: 123 456 7890\n5 kalem ürün teslim edildi.\n";
+    desk.write("real/a.txt", text);
+    desk.mask();
+    let masked = desk.text("masked/a.txt");
+    assert!(masked.contains("\n5 kalem ürün"), "{masked}");
+    assert!(!masked.contains("123 456 7890"), "{masked}");
+    assert_round_trip(&desk);
+}
