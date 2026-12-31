@@ -8065,7 +8065,8 @@
 
     function privateNameGuess(item) {
       var value = item && item.guess;
-      return (value === 'person' || value === 'company' || value === 'harmless') ? value : 'person';
+      /* Only the user opens a word, never a guess. */
+      return value === 'company' ? value : 'person';
     }
 
     function privateNameAlso(item) {
@@ -8415,25 +8416,27 @@
           rowOf.set(item, row);
           return row;
         }
-        function buildNameSection(id, title, rows, cls, isHarmless) {
-          var sec = el('section', 'private-name-section' + (cls ? ' ' + cls : ''));
+        function drawNameSection(kind, title, note, items) {
+          if (!items.length) return;
+          var id = 'private-names-' + kind + '-title';
+          var sec = el('section', 'private-name-section private-name-section-' + kind);
           sec.setAttribute('aria-labelledby', id);
           var h = el('h4', 'private-section-head', title);
           h.id = id;
           sec.appendChild(h);
-          if (isHarmless) sec.appendChild(el('p', 'private-section-note', 'The agent sees these words. Choose Person or Company to hide one.'));
+          if (note) sec.appendChild(el('p', 'private-section-note', note));
           var list = el('ul', 'private-list private-name-list');
-          rows.forEach(function (entry) { list.appendChild(buildNameRow(entry)); });
+          privateOrderNameSection(items).forEach(function (entry) { list.appendChild(buildNameRow(entry)); });
           sec.appendChild(list);
-          return sec;
+          scroller.appendChild(sec);
         }
         function drawNames() {
           var at = scroller.scrollTop;
           scroller.textContent = '';
-          var hidden = privateOrderNameSection(openNames.filter(function (item) { return !isSeen(item); }));
-          var seen = privateOrderNameSection(openNames.filter(isSeen));
-          if (hidden.length) scroller.appendChild(buildNameSection('private-names-hidden-title', 'Hidden from the agent', hidden, '', false));
-          if (seen.length) scroller.appendChild(buildNameSection('private-names-harmless-title', 'Not names', seen, 'private-name-section-harmless', true));
+          var hidden = openNames.filter(function (item) { return !isSeen(item); });
+          drawNameSection('hidden', 'Hidden from the agent', '', hidden.filter(function (item) { return item.unlikely !== true; }));
+          drawNameSection('unlikely', 'Hidden, but probably not names', 'Choose Not a name for the words that the agent may read.', hidden.filter(function (item) { return item.unlikely === true; }));
+          drawNameSection('harmless', 'Not names', 'The agent sees these words. Choose Person or Company to hide one.', openNames.filter(isSeen));
           scroller.scrollTop = at;
           updateSeenCount();
         }

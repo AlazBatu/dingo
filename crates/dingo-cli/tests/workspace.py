@@ -9269,7 +9269,7 @@ def test_private_session_setup():
 
 
 def test_private_names_guesses_and_sections():
-    """The names screen pre-selects guesses, groups spellings and typos, lists harmless words at the end, and keeps choices across rounds."""
+    """The names screen pre-selects guesses, groups spellings and typos, starts with every word hidden, and keeps choices across rounds."""
     problems, sent = [], []
     round_no = [0]
 
@@ -9289,7 +9289,7 @@ def test_private_names_guesses_and_sections():
              example=dict(before="Call", name="Ahmet Yilmaz", after="later.")),
         dict(name="Hakan Terzioğlu", places=4, guess="person", also=["Hakan", "Terzioğlu", "Hakan"],
              example=dict(before="From", name="Hakan Terzioğlu", after="today.")),
-        dict(name="Martı", places=2, guess="harmless",
+        dict(name="Martı", places=2, guess="person", unlikely=True,
              example=dict(before="On", name="Martı", after="street.")),
         dict(name="Ahmet Yılmaz", places=5, guess="person",
              example=dict(before="Ask", name="Ahmet Yılmaz", after="about the quote.")),
@@ -9299,7 +9299,7 @@ def test_private_names_guesses_and_sections():
              example=dict(before="See", name="Bilinmeyen", after="note.")),
         dict(name="Eksik Alan", places=2,
              example=dict(before="Check", name="Eksik Alan", after="here.")),
-        dict(name="Ocak", places=6, guess="harmless",
+        dict(name="Ocak", places=6, guess="person", unlikely=True,
              example=dict(before="In", name="Ocak", after="we met.")),
     ]
     round2 = [
@@ -9307,7 +9307,7 @@ def test_private_names_guesses_and_sections():
              example=dict(before="From", name="Hakan Terzioğlu", after="today.")),
         dict(name="Vega Lojistik", places=3, guess="person",
              example=dict(before="Invoice from", name="Vega Lojistik", after="arrived.")),
-        dict(name="Ocak", places=6, guess="person",
+        dict(name="Ocak", places=6, guess="person", unlikely=True,
              example=dict(before="In", name="Ocak", after="we met.")),
         dict(name="Yeni Ad", places=1, guess="company",
              example=dict(before="Signed by", name="Yeni Ad", after="yesterday.")),
@@ -9364,12 +9364,12 @@ def test_private_names_guesses_and_sections():
         assert sent[-1] == [
             dict(name="Ahmet Yilmaz", answer="person"),
             dict(name="Hakan Terzioğlu", answer="person"),
-            dict(name="Martı", answer="harmless"),
+            dict(name="Martı", answer="person"),
             dict(name="Ahmet Yılmaz", answer="person"),
             dict(name="Vega Lojistik", answer="company"),
             dict(name="Bilinmeyen", answer="person"),
             dict(name="Eksik Alan", answer="person"),
-            dict(name="Ocak", answer="harmless"),
+            dict(name="Ocak", answer="person"),
         ], sent[-1]
         page.close()
 
@@ -9382,12 +9382,23 @@ def test_private_names_guesses_and_sections():
         page.route("**/*", handler)
         box = start_names(page)
 
-        hidden_sec = box.locator("section.private-name-section").first
+        hidden_sec = box.locator("section.private-name-section-hidden")
+        unlikely_sec = box.locator("section.private-name-section-unlikely")
         harmless_sec = box.locator("section.private-name-section-harmless")
         foot_meta = box.locator(".private-names-foot-meta")
         expect(foot_meta).to_be_in_viewport()
-        expect(foot_meta).to_contain_text("6 hidden · 2 seen by the agent")
         show_open = foot_meta.get_by_role("button", name="Show the first word the agent sees")
+
+        # Every word starts hidden, also one that is probably no name. Only the user opens it.
+        expect(foot_meta).to_contain_text("8 hidden · 0 seen by the agent")
+        expect(show_open).to_be_hidden()
+        expect(harmless_sec).to_have_count(0)
+        expect(unlikely_sec).to_contain_text("Hidden, but probably not names")
+        assert unlikely_sec.locator(".private-row-title").all_inner_texts() == ["Martı", "Ocak"]
+        for word in ("Martı", "Ocak"):
+            unlikely_sec.locator(".private-row", has_text=word).get_by_role("button", name="Not a name").click()
+        expect(unlikely_sec).to_have_count(0)
+        expect(foot_meta).to_contain_text("6 hidden · 2 seen by the agent")
         expect(show_open).to_be_visible()
         expect(harmless_sec).to_contain_text("Not names")
         expect(harmless_sec).to_contain_text("The agent sees these words.")
@@ -9450,7 +9461,7 @@ def test_private_names_guesses_and_sections():
         assert abs(after - before) <= 2, (before, after)
         harmless_sec.locator(".private-row", has_text="Vega Lojistik").get_by_role("button", name="Company").click()
         harmless_sec.locator(".private-row", has_text="Martı").get_by_role("button", name="Person").click()
-        expect(hidden_sec.locator(".private-row", has_text="Martı")).to_have_count(1)
+        expect(unlikely_sec.locator(".private-row", has_text="Martı")).to_have_count(1)
         expect(foot_meta).to_contain_text("6 hidden · 2 seen by the agent")
 
         # No horizontal overflow at 900x600 and Save button is visible without scrolling.
@@ -9463,8 +9474,8 @@ def test_private_names_guesses_and_sections():
         box.get_by_role("button", name="Save answers").click()
         expect(box).to_contain_text("Temporary failure")
         expect(box.locator("section.private-name-section-harmless").locator(".private-row", has_text="Bilinmeyen")).to_have_count(1)
-        expect(box.locator("section.private-name-section").first.locator(".private-row", has_text="Bilinmeyen")).to_have_count(0)
-        expect(box.locator("section.private-name-section").first.locator(".private-row", has_text="Martı")).to_have_count(1)
+        expect(hidden_sec.locator(".private-row", has_text="Bilinmeyen")).to_have_count(0)
+        expect(unlikely_sec.locator(".private-row", has_text="Martı")).to_have_count(1)
 
         box.get_by_role("button", name="Save answers").click()
         expect(box.locator(".private-row", has_text="Yeni Ad")).to_be_visible()
@@ -9480,20 +9491,20 @@ def test_private_names_guesses_and_sections():
         ], sent[-1]
 
         # Round 2 preserves earlier choices even when the server sends a different guess,
-        # and puts each word of a mixed `like` pair where its own answer puts it.
+        # and a server that guesses `harmless` opens nothing.
         expect(box.locator(".private-row", has_text="Hakan Terzioğlu").get_by_role("button", name="Company")).to_have_attribute("aria-pressed", "true")
         expect(box.locator(".private-row", has_text="Vega Lojistik").get_by_role("button", name="Company")).to_have_attribute("aria-pressed", "true")
         expect(box.locator(".private-row", has_text="Yeni Ad").get_by_role("button", name="Company")).to_have_attribute("aria-pressed", "true")
         harmless_r2 = box.locator("section.private-name-section-harmless")
-        hidden_r2 = box.locator("section.private-name-section").first
+        hidden_r2 = box.locator("section.private-name-section-hidden")
         expect(harmless_r2.locator(".private-row", has_text="Ocak")).to_have_count(1)
         expect(hidden_r2.locator(".private-row", has_text="Ocak")).to_have_count(0)
         expect(harmless_r2.locator(".private-row", has_text="Ocak").get_by_role("button", name="Not a name")).to_have_attribute("aria-pressed", "true")
         expect(hidden_r2.locator(".private-row-title", has_text="Kemal Aydın")).to_have_count(1)
-        kemal_variant = harmless_r2.locator(".private-row", has_text="Kemal Aydin")
+        kemal_variant = hidden_r2.locator(".private-row", has_text="Kemal Aydin")
         expect(kemal_variant).to_contain_text("Perhaps the same as Kemal Aydın")
-        expect(kemal_variant.get_by_role("button", name="Not a name")).to_have_attribute("aria-pressed", "true")
-        expect(box.locator(".private-names-foot-meta")).to_contain_text("4 hidden · 2 seen by the agent")
+        expect(kemal_variant.get_by_role("button", name="Person")).to_have_attribute("aria-pressed", "true")
+        expect(box.locator(".private-names-foot-meta")).to_contain_text("5 hidden · 1 seen by the agent")
         box.get_by_role("button", name="Save answers").click()
         expect(box).to_contain_text("The copy the agent sees")
         assert sent[-1] == [
@@ -9501,7 +9512,7 @@ def test_private_names_guesses_and_sections():
             dict(name="Vega Lojistik", answer="company"),
             dict(name="Ocak", answer="harmless"),
             dict(name="Yeni Ad", answer="company"),
-            dict(name="Kemal Aydin", answer="harmless"),
+            dict(name="Kemal Aydin", answer="person"),
             dict(name="Kemal Aydın", answer="person"),
         ], sent[-1]
 
