@@ -1,6 +1,6 @@
 //! Integration tests for Turkish and general street/postal address detection and masking:
 //! structured spans, clue-led spans, clean prose preservation, pseudonym reuse across formatting
-//! variants, round-trip unmasking, and linear-time behavior on long repeated input.
+//! variants, round-trip unmasking, and linear-time behavior on long/adversarial repeated input.
 
 mod common;
 
@@ -72,12 +72,18 @@ Levent Mah. Büyükdere Cad. Örnek Plaza Kat: 5 No: 199 Şişli/İstanbul
 Merkez Mah. Cumhuriyet Cad. Demir İş Merkezi No: 10 İç Kapı No: 7
 caferaga mah. moda cad. no: 12 kadikoy/istanbul
 Moda Cad. 12/4
+Bülbülzade Mah. 10234 Nolu Sok. No: 5 Gaziantep
+Boztepe Köyü Küme Evleri No: 12 Merkez/Ordu
+Atatürk Mah. İnönü Cad. Çiçek Konutları A Blok No: 3
+Meşrutiyet Mah. Selanik Cad. Konur Pasajı No: 5/12 Çankaya/Ankara
+Levent Mah. 100. Yıl Blv. No: 12 34710 Kadıköy İstanbul
+gül sokak no: 5 Bursa / Nilüfer
 ";
     desk.write("real/a.txt", text);
     desk.mask();
     let masked = desk.text("masked/a.txt");
     let found = find_pseudonyms(&masked, "Adres");
-    assert_eq!(found.len(), 11, "{masked}");
+    assert_eq!(found.len(), 17, "{masked}");
     for leak in [
         "Caferağa",
         "Moda Cad",
@@ -98,6 +104,14 @@ Moda Cad. 12/4
         "Başakşehir",
         "Şişli",
         "caferaga",
+        "10234 Nolu",
+        "Boztepe Köyü",
+        "Çiçek Konutları",
+        "Konur Pasajı",
+        "100. Yıl",
+        "Gaziantep",
+        "Bursa",
+        "gül sokak",
     ] {
         assert!(!masked.contains(leak), "leaked {leak} in:\n{masked}");
     }
@@ -115,9 +129,18 @@ Fatura adresi: Levent Mah. Büyükdere Cad. No: 199 Şişli/İstanbul. Yarın ka
 İkamet adresi: Bahçelievler Mah. 7. Sok. No: 5/2 Çankaya/Ankara
 Merkez adresi: Ostim OSB 100. Yıl Blv. No: 42 Yenimahalle/Ankara
 Şube adresi: Konak Mah. Cumhuriyet Blv. No: 88 Konak/İzmir
+Şirket adresi: Barajyolu Cad. No: 15 Seyhan/Adana
+Müşteri adresi: Papatya Sk. No: 3/A; İlçe: Kadıköy; İl: İstanbul; Posta Kodu: 34710
+Adres: Moda Cad. No: 12 Kadıköy/İstanbul - Tel: 0532 123 45 67
+Adres: Moda Cad. No: 12 Kadıköy/İstanbul Tel 0532 123 45 67
+Adres: Moda Cad. No: 12. Kadıköy/İstanbul
+Fatura adresi: Moda Cad. No: 12 Kadıköy/İstanbul, Teslimat adresi: Atatürk Mah. 12. Sok. No: 4 Çankaya/Ankara
+Adres:
+221B Baker Street, London NW1 6XE
 Address: 221B Baker Street, London NW1 6XE. Please deliver before 5pm.
 Shipping address: 1600 Pennsylvania Ave NW, Washington, DC 20500
 Billing address: 742 Evergreen Terrace, Springfield, IL 62704; Phone: +1 555 0100
+Return address: 10 Downing Street, London SW1A 2AA
 ";
     desk.write("real/a.txt", text);
     desk.mask();
@@ -130,9 +153,15 @@ Billing address: 742 Evergreen Terrace, Springfield, IL 62704; Phone: +1 555 010
         "İkamet adresi: ",
         "Merkez adresi: ",
         "Şube adresi: ",
+        "Şirket adresi: ",
+        "Müşteri adresi: ",
+        " - Tel: ",
+        " Tel ",
+        ", Teslimat adresi: ",
         "Address: ",
         "Shipping address: ",
         "Billing address: ",
+        "Return address: ",
         "Tel: ",
         "E-posta: ",
         ". Yarın kargo çıkacak.",
@@ -141,12 +170,17 @@ Billing address: 742 Evergreen Terrace, Springfield, IL 62704; Phone: +1 555 010
     ] {
         assert!(masked.contains(clue), "missing {clue:?} in:\n{masked}");
     }
-    assert_eq!(find_pseudonyms(&masked, "Adres").len(), 10, "{masked}");
-    assert_eq!(find_pseudonyms(&masked, "Telefon").len(), 2, "{masked}");
+    assert_eq!(find_pseudonyms(&masked, "Adres").len(), 19, "{masked}");
+    assert_eq!(find_pseudonyms(&masked, "Telefon").len(), 4, "{masked}");
     assert_eq!(find_pseudonyms(&masked, "Eposta").len(), 1, "{masked}");
     assert!(!masked.contains("221B Baker"), "{masked}");
     assert!(!masked.contains("Pennsylvania Ave"), "{masked}");
     assert!(!masked.contains("Evergreen Terrace"), "{masked}");
+    assert!(!masked.contains("Downing Street"), "{masked}");
+    assert!(!masked.contains("Seyhan/Adana"), "{masked}");
+    assert!(!masked.contains("Kadıköy/İstanbul"), "{masked}");
+    assert!(!masked.contains("Çankaya/Ankara"), "{masked}");
+    assert!(!masked.contains("Posta Kodu: 34710"), "{masked}");
     assert_round_trip(&desk);
 }
 
@@ -171,7 +205,7 @@ Atatürk Mah. Gül Sok. No: 4, Çankaya/Ankara
 }
 
 #[test]
-fn clean_turkish_prose_and_non_postal_clues_stay_open() {
+fn clean_turkish_prose_and_false_positive_traps_stay_open() {
     let desk = Desk::new(RULES);
     let text = "\
 Dün akşam sokakta yürüdük ve mahalle bakkalı açıktı.
@@ -183,9 +217,24 @@ Adres değişikliği bildirimi yapıldı ancak teslimat adresi henüz girilmedi.
 Adres: belirtilmedi
 Adres: yok
 Adres: -
+Adres: aynı
+Adres: yukarıdaki
 Toplam tutar 34710 TL ve 45000 adet ürün depoya ulaştı.
 Kasa tutarı 12345,50 olarak kapatıldı.
 İstiklal Caddesi çok kalabalıktı, toplantı için bir kafede oturduk.
+Konut Sitesi 3 aşamadan oluşuyor.
+OSB 5 yeni fabrika açtı.
+A Blok asansörü arızalı, B Blok kapısı açık.
+Kat 3 alanı ile Kat 4 alanı aynıdır.
+Eski daire 4 yıl önce satıldı, yeni daire 120 m2 oldu.
+Daire 12 metrekare, Kat 3 metre yüksekliğinde.
+Bina A Blok toplam 50 daire olarak planlandı. Daire 12 satıldı.
+CD 12 çalar ve DVD oynatıcı rafta duruyor.
+Galatasaray SK 12 yıl önce bu maçı kazandı.
+2024 Main Road was updated after the report.
+Kod 34500, Rize - Trabzon hattında aktif.
+Ankara, İstanbul uçuşları açıklandı.
+İstatistik: n = 5, d: 3, k: 2 olarak bulundu.
 ";
     desk.write("real/a.txt", text);
     desk.mask();
@@ -193,7 +242,8 @@ Kasa tutarı 12345,50 olarak kapatıldı.
     assert_eq!(masked, text);
 
     let id_desk = Desk::new(RULES);
-    let id_text = "Fatura No: 12345 ve Sipariş No: 67890 sistemde kayıtlıdır.\n";
+    let id_text =
+        "Fatura No: 12345, Kargo No: 45, Takip No: 99 ve Sipariş No: 67890 sistemde kayıtlıdır.\n";
     id_desk.write("real/ids.txt", id_text);
     id_desk.mask();
     let id_masked = id_desk.text("masked/ids.txt");
@@ -209,35 +259,46 @@ Kasa tutarı 12345,50 olarak kapatıldı.
 }
 
 #[test]
-fn non_postal_network_and_email_address_clues_are_not_labeled_as_street_address() {
+fn non_postal_clues_and_values_are_not_labeled_as_street_address() {
     let desk = Desk::new(RULES);
     let text = "\
 IP adresi: 192.168.1.42
 E-posta adresi: selcen@ornek.example
 MAC adresi: AA:BB:CC:DD:EE:FF
+web-adres: https://example.com
+ip-adres: 192.168.1.10
+Adres: https://example.com/iletisim
+Adres: selcen@ornek.example
+Adres: 192.168.1.20
 ";
     desk.write("real/a.txt", text);
     desk.mask();
     let masked = desk.text("masked/a.txt");
     assert!(find_pseudonyms(&masked, "Adres").is_empty(), "{masked}");
-    assert_eq!(find_pseudonyms(&masked, "IP").len(), 1, "{masked}");
-    assert_eq!(find_pseudonyms(&masked, "Eposta").len(), 1, "{masked}");
+    assert_eq!(find_pseudonyms(&masked, "IP").len(), 3, "{masked}");
+    assert_eq!(find_pseudonyms(&masked, "Eposta").len(), 2, "{masked}");
     assert_eq!(find_pseudonyms(&masked, "MAC").len(), 1, "{masked}");
     assert_round_trip(&desk);
 }
 
 #[test]
-fn long_repeated_address_text_runs_in_linear_time() {
+fn adversarial_repeated_inputs_run_in_linear_time() {
     let desk = Desk::new(RULES);
+    let dots = format!("Adres: {}\n", "a. ".repeat(10_000));
+    let rejected = format!("{}\n", "Adres: - ".repeat(10_000));
+    let many_clues = format!(
+        "{}\n",
+        "Adres: - | Adres: Moda Cad. No: 12 Kadıköy/İstanbul | ".repeat(1_500)
+    );
+    let colons = format!("Mah. {} Cad.\n", ":".repeat(20_000));
     let prose = "mahalle bakkalı sokakta yürüdük kat sayısı 3 daire alanı no problem ".repeat(3000);
-    let addrs = "Adres: Caferağa Mah. Moda Cad. No: 12 Kadıköy/İstanbul\n".repeat(1000);
-    let text = format!("{prose}\n{addrs}");
+    let text = format!("{dots}{rejected}{many_clues}{colons}{prose}\n");
     desk.write("real/a.txt", text);
     let start = std::time::Instant::now();
     desk.mask();
-    assert!(start.elapsed().as_secs() < 10, "took {:?}", start.elapsed());
+    let elapsed = start.elapsed();
+    assert!(elapsed.as_secs() < 10, "took {elapsed:?}");
     let masked = desk.text("masked/a.txt");
-    assert_eq!(find_pseudonyms(&masked, "Adres").len(), 1000);
     assert!(masked.contains("mahalle bakkalı sokakta yürüdük"));
 }
 
