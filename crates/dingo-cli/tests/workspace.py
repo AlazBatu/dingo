@@ -9311,6 +9311,10 @@ def test_private_names_guesses_and_sections():
              example=dict(before="In", name="Ocak", after="we met.")),
         dict(name="Yeni Ad", places=1, guess="company",
              example=dict(before="Signed by", name="Yeni Ad", after="yesterday.")),
+        dict(name="Kemal Aydin", places=1, guess="harmless", like="Kemal Aydın",
+             example=dict(before="See", name="Kemal Aydin", after="in notes.")),
+        dict(name="Kemal Aydın", places=3, guess="person",
+             example=dict(before="Call", name="Kemal Aydın", after="today.")),
     ]
     fail_once = [False]
 
@@ -9380,10 +9384,17 @@ def test_private_names_guesses_and_sections():
 
         hidden_sec = box.locator("section.private-name-section").first
         harmless_sec = box.locator("section.private-name-section-harmless")
-        expect(harmless_sec).to_be_visible()
+        foot_meta = box.locator(".private-names-foot-meta")
+        expect(foot_meta).to_be_in_viewport()
+        expect(foot_meta).to_contain_text("6 hidden · 2 seen by the agent")
+        show_open = foot_meta.get_by_role("button", name="Show words the agent sees")
+        expect(show_open).to_be_visible()
         expect(harmless_sec).to_contain_text("Not names")
         expect(harmless_sec).to_contain_text("2 words")
-        expect(harmless_sec).to_contain_text("The agent sees these words")
+        expect(harmless_sec).to_contain_text("The agent sees 2 words here.")
+        show_open.click()
+        expect(page.locator("#private-names-harmless-title")).to_be_focused()
+        expect(harmless_sec).to_be_in_viewport()
 
         hidden_titles = hidden_sec.locator(".private-row-title").all_inner_texts()
         idx_parent = hidden_titles.index("Ahmet Yılmaz")
@@ -9418,13 +9429,16 @@ def test_private_names_guesses_and_sections():
         expect(hidden_sec.locator(".private-section-head .meta-chip")).to_have_text("5 words")
         expect(hidden_sec.locator(".private-section-warn")).to_contain_text("1 word below is marked as not a name. The agent will see it.")
         expect(harmless_sec.locator(".private-section-head .meta-chip")).to_have_text("3 words")
+        expect(foot_meta).to_contain_text("5 hidden · 3 seen by the agent")
 
         # Hiding a harmless row updates both counts and marks the row hidden.
         marti_row = harmless_sec.locator(".private-row", has_text="Martı")
         marti_row.get_by_role("button", name="Person").click()
         expect(marti_row).to_contain_text("Hidden from the agent.")
-        expect(hidden_sec.locator(".private-section-head .meta-chip")).to_have_text("6 words")
+        expect(hidden_sec.locator(".private-section-head .meta-chip")).to_have_text("5 words")
         expect(harmless_sec.locator(".private-section-head .meta-chip")).to_have_text("2 words")
+        expect(harmless_sec.locator(".private-section-note")).to_contain_text("1 word below is hidden from the agent.")
+        expect(foot_meta).to_contain_text("6 hidden · 2 seen by the agent")
 
         # No horizontal overflow at 900x600 and Save button is visible without scrolling.
         overflow = box.evaluate("el => el.scrollWidth > el.clientWidth + 1")
@@ -9453,13 +9467,26 @@ def test_private_names_guesses_and_sections():
         ], sent[-1]
 
         # Round 2 preserves earlier choices even when the server sends a different guess,
-        # and keeps any preserved harmless word inside Not names (never under Hidden from the agent).
+        # keeps any preserved harmless word inside Not names, and groups a mixed `like` pair
+        # together in Not names with the hidden word explicitly marked.
         expect(box.locator(".private-row", has_text="Hakan Terzioğlu").get_by_role("button", name="Company")).to_have_attribute("aria-pressed", "true")
         expect(box.locator(".private-row", has_text="Vega Lojistik").get_by_role("button", name="Company")).to_have_attribute("aria-pressed", "true")
         expect(box.locator(".private-row", has_text="Yeni Ad").get_by_role("button", name="Company")).to_have_attribute("aria-pressed", "true")
-        expect(box.locator("section.private-name-section-harmless").locator(".private-row", has_text="Ocak")).to_have_count(1)
-        expect(box.locator("section.private-name-section").first.locator(".private-row", has_text="Ocak")).to_have_count(0)
-        expect(box.locator("section.private-name-section-harmless .private-row", has_text="Ocak").get_by_role("button", name="Not a name")).to_have_attribute("aria-pressed", "true")
+        harmless_r2 = box.locator("section.private-name-section-harmless")
+        hidden_r2 = box.locator("section.private-name-section").first
+        expect(harmless_r2.locator(".private-row", has_text="Ocak")).to_have_count(1)
+        expect(hidden_r2.locator(".private-row", has_text="Ocak")).to_have_count(0)
+        expect(harmless_r2.locator(".private-row", has_text="Ocak").get_by_role("button", name="Not a name")).to_have_attribute("aria-pressed", "true")
+        harmless_titles_r2 = harmless_r2.locator(".private-row-title").all_inner_texts()
+        idx_kemal = harmless_titles_r2.index("Kemal Aydın")
+        assert harmless_titles_r2[idx_kemal + 1] == "Kemal Aydin", harmless_titles_r2
+        expect(hidden_r2.locator(".private-row", has_text="Kemal Aydin")).to_have_count(0)
+        kemal_parent = harmless_r2.locator(".private-row").nth(idx_kemal)
+        kemal_variant = harmless_r2.locator(".private-row").nth(idx_kemal + 1)
+        expect(kemal_parent).to_contain_text("Hidden from the agent.")
+        expect(kemal_variant).to_contain_text("Perhaps the same as Kemal Aydın")
+        expect(kemal_variant.get_by_role("button", name="Not a name")).to_have_attribute("aria-pressed", "true")
+        expect(box.locator(".private-names-foot-meta")).to_contain_text("4 hidden · 2 seen by the agent")
         box.get_by_role("button", name="Save answers").click()
         expect(box).to_contain_text("The copy the agent sees")
         assert sent[-1] == [
@@ -9467,6 +9494,8 @@ def test_private_names_guesses_and_sections():
             dict(name="Vega Lojistik", answer="company"),
             dict(name="Ocak", answer="harmless"),
             dict(name="Yeni Ad", answer="company"),
+            dict(name="Kemal Aydin", answer="harmless"),
+            dict(name="Kemal Aydın", answer="person"),
         ], sent[-1]
 
         browser.close()

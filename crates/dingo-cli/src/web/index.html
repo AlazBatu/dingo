@@ -456,6 +456,9 @@
     .private-name-state { font-size: var(--t2); font-weight: 500; color: var(--amber); }
     .private-name-row.is-hidden-override .private-name-state { color: var(--muted); }
     .private-section-warn { margin: 0 0 8px; font-size: var(--t2); font-weight: 500; color: var(--amber); line-height: 1.4; }
+    .private-names-foot-meta { display: inline-flex; align-items: center; gap: 6px; margin-right: auto; min-width: 0; font-size: var(--t2); color: var(--muted); font-variant-numeric: tabular-nums; }
+    .private-names-foot-meta.has-open { color: var(--amber); font-weight: 500; }
+    .private-names-foot-meta .quiet-btn { padding: 0 8px; }
     .private-name-row .private-example-sentence { font-size: var(--t2); color: var(--text-2); line-height: 1.4; }
     .private-name-row .private-options { justify-self: end; flex-wrap: nowrap; height: var(--ctl); }
     .private-name-row .private-options .seg-btn { padding: 0 10px; }
@@ -8120,6 +8123,57 @@
       return ordered;
     }
 
+    /* Group connected `like` clusters so similar names always stay adjacent.
+       A cluster with any `harmless` answer sits in `Not names` so no open word
+       ever appears under `Hidden from the agent`. */
+    function privateGroupNameRows(openNames, answerFn) {
+      var indicesByName = Object.create(null);
+      openNames.forEach(function (item, i) {
+        if (!indicesByName[item.name]) indicesByName[item.name] = [];
+        indicesByName[item.name].push(i);
+      });
+      var adj = openNames.map(function () { return []; });
+      openNames.forEach(function (item, i) {
+        var target = privateNameLike(item);
+        if (!target || target === item.name || !indicesByName[target]) return;
+        var parentIdx = indicesByName[target][0];
+        if (parentIdx === i) return;
+        adj[i].push(parentIdx);
+        adj[parentIdx].push(i);
+      });
+      var seen = [];
+      var hiddenItems = [];
+      var harmlessItems = [];
+      openNames.forEach(function (_, start) {
+        if (seen[start]) return;
+        var comp = [];
+        var queue = [start];
+        seen[start] = true;
+        while (queue.length) {
+          var cur = queue.shift();
+          comp.push(cur);
+          adj[cur].forEach(function (nxt) {
+            if (!seen[nxt]) {
+              seen[nxt] = true;
+              queue.push(nxt);
+            }
+          });
+        }
+        comp.sort(function (a, b) { return a - b; });
+        var hasHarmless = comp.some(function (idx) { return answerFn(openNames[idx]) === 'harmless'; });
+        comp.forEach(function (idx) {
+          if (hasHarmless) harmlessItems.push(openNames[idx]);
+          else hiddenItems.push(openNames[idx]);
+        });
+      });
+      return {
+        hiddenItems: hiddenItems,
+        harmlessItems: harmlessItems,
+        hidden: privateOrderNameSection(hiddenItems),
+        harmless: privateOrderNameSection(harmlessItems)
+      };
+    }
+
     function privateNameAnswer(p, item) {
       var hasOwn = Object.prototype.hasOwnProperty;
       if (p.nameAnswers && hasOwn.call(p.nameAnswers, item.name)) {
@@ -8332,33 +8386,59 @@
         root.appendChild(el('p', 'field-hint', 'These stay hidden from the agent. Mark what is not a name so that the agent can read it.'));
         var openNames = (p.data.names && Array.isArray(p.data.names.open)) ? p.data.names.open : [];
         var NAME_OPTIONS = [['person', 'Person'], ['company', 'Company'], ['harmless', 'Not a name']];
-        var hiddenItems = [];
-        var harmlessItems = [];
         openNames.forEach(function (item) {
-          var answer = privateNameAnswer(p, item);
-          p.nameAnswers[item.name] = answer;
-          if (answer === 'harmless') harmlessItems.push(item);
-          else hiddenItems.push(item);
+          p.nameAnswers[item.name] = privateNameAnswer(p, item);
         });
-        var hiddenOrdered = privateOrderNameSection(hiddenItems);
-        var harmlessOrdered = privateOrderNameSection(harmlessItems);
+        var grouped = privateGroupNameRows(openNames, function (item) { return privateNameAnswer(p, item); });
+        var hiddenItems = grouped.hiddenItems;
+        var harmlessItems = grouped.harmlessItems;
+        var hiddenOrdered = grouped.hidden;
+        var harmlessOrdered = grouped.harmless;
         var scroller = el('div', 'private-names');
         var hiddenChip = null;
         var hiddenWarn = null;
         var harmlessChip = null;
         var harmlessNoteEl = null;
+        var harmlessSecEl = null;
+        var harmlessHeadEl = null;
+        var footMeta = el('div', 'private-names-foot-meta');
+        var footSummary = el('span', '');
+        footSummary.setAttribute('role', 'status');
+        var footShowBtn = plainButton('quiet-btn', 'Show', function () {
+          if (harmlessHeadEl && harmlessSecEl) {
+            harmlessSecEl.scrollIntoView({ block: 'start' });
+            harmlessHeadEl.focus();
+            return;
+          }
+          var openRow = scroller.querySelector('.private-name-row.is-open-override');
+          if (openRow) {
+            openRow.scrollIntoView({ block: 'center' });
+            var btn = openRow.querySelector('button[data-option="harmless"]');
+            if (btn) btn.focus();
+          }
+        });
+        footShowBtn.setAttribute('aria-label', 'Show words the agent sees');
+        footMeta.append(footSummary, footShowBtn);
         function updateSectionCounts() {
-          var hiddenCount = 0;
-          var harmlessCount = 0;
+          var totalHidden = 0;
+          var totalOpen = 0;
           var openInHidden = 0;
+          var hiddenInHidden = 0;
+          var openInHarmless = 0;
+          var hiddenInHarmless = 0;
           hiddenItems.forEach(function (item) {
             if (privateNameAnswer(p, item) === 'harmless') openInHidden++;
+            else hiddenInHidden++;
+          });
+          harmlessItems.forEach(function (item) {
+            if (privateNameAnswer(p, item) === 'harmless') openInHarmless++;
+            else hiddenInHarmless++;
           });
           openNames.forEach(function (item) {
-            if (privateNameAnswer(p, item) === 'harmless') harmlessCount++;
-            else hiddenCount++;
+            if (privateNameAnswer(p, item) === 'harmless') totalOpen++;
+            else totalHidden++;
           });
-          if (hiddenChip) hiddenChip.textContent = plural(hiddenCount, 'word');
+          if (hiddenChip) hiddenChip.textContent = plural(hiddenInHidden, 'word');
           if (hiddenWarn) {
             if (openInHidden > 0) {
               hiddenWarn.textContent = openInHidden === 1
@@ -8370,18 +8450,21 @@
               hiddenWarn.hidden = true;
             }
           }
-          if (harmlessChip) harmlessChip.textContent = plural(harmlessCount, 'word');
+          if (harmlessChip) harmlessChip.textContent = plural(totalOpen, 'word');
           if (harmlessNoteEl) {
-            var remainingOpen = 0;
-            harmlessItems.forEach(function (item) {
-              if (privateNameAnswer(p, item) === 'harmless') remainingOpen++;
-            });
-            harmlessNoteEl.textContent = remainingOpen === 0
+            var baseNote = openInHarmless === 0
               ? 'All words below are now hidden from the agent.'
-              : remainingOpen === 1
-                ? 'The agent sees this word. Choose Person or Company to hide it.'
-                : 'The agent sees these words. Choose Person or Company to hide one.';
+              : openInHarmless === 1
+                ? 'The agent sees 1 word here. Choose Person or Company to hide it.'
+                : 'The agent sees ' + openInHarmless + ' words here. Choose Person or Company to hide one.';
+            var extraNote = hiddenInHarmless > 0
+              ? ' ' + (hiddenInHarmless === 1 ? '1 word below is hidden from the agent.' : hiddenInHarmless + ' words below are hidden from the agent.')
+              : '';
+            harmlessNoteEl.textContent = baseNote + extraNote;
           }
+          footSummary.textContent = totalHidden + ' hidden · ' + totalOpen + ' seen by the agent';
+          footMeta.classList.toggle('has-open', totalOpen > 0);
+          footShowBtn.hidden = totalOpen === 0;
         }
         function buildNameRow(entry, inHarmlessSection) {
           var item = entry.item;
@@ -8404,14 +8487,17 @@
           function updateRowState(val) {
             var isOpen = val === 'harmless';
             if (!inHarmlessSection && isOpen) {
+              row.classList.add('is-open-override');
               row.classList.remove('is-hidden-override');
               stateNote.textContent = 'Not hidden: the agent will see this word.';
               stateNote.hidden = false;
             } else if (inHarmlessSection && !isOpen) {
+              row.classList.remove('is-open-override');
               row.classList.add('is-hidden-override');
               stateNote.textContent = 'Hidden from the agent.';
               stateNote.hidden = false;
             } else {
+              row.classList.remove('is-open-override');
               row.classList.remove('is-hidden-override');
               stateNote.textContent = '';
               stateNote.hidden = true;
@@ -8468,6 +8554,9 @@
           h.appendChild(chip);
           sec.appendChild(h);
           if (isHarmless) {
+            harmlessSecEl = sec;
+            harmlessHeadEl = h;
+            h.tabIndex = -1;
             harmlessChip = chip;
             harmlessNoteEl = el('p', 'private-section-note');
             sec.appendChild(harmlessNoteEl);
@@ -8498,7 +8587,7 @@
           privateAnswer('/api/private/names', { answers: answers });
         });
         if (p.busy) { cancelN.disabled = saveN.disabled = true; }
-        footN.append(cancelN, saveN);
+        footN.append(footMeta, cancelN, saveN);
         root.appendChild(footN);
       } else {
         if (titleEl) titleEl.textContent = 'Private session';
