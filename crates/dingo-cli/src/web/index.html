@@ -434,14 +434,15 @@
     .private-row:first-child { padding-top: 0; border-top: 0; }
     .private-row-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; min-width: 0; }
     .private-row-title { font-weight: 500; overflow-wrap: anywhere; }
-    .private-examples { color: var(--muted); font-size: var(--t2); overflow-wrap: anywhere; transition: opacity .15s ease-out; }
+    .private-examples { color: var(--muted); font-size: var(--t2); overflow-wrap: anywhere; transition: color .15s ease-out; }
     .private-heading-chips { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
-    .private-heading-chip { padding: 2px 8px; border-radius: var(--r0); border: 1px solid var(--line); background: var(--fill); color: var(--text-2); font-size: var(--t1); overflow-wrap: anywhere; }
+    .private-heading-chip { padding: 2px 8px; border-radius: var(--r0); border: 1px solid var(--line); background: var(--fill); color: var(--text-2); font-size: var(--t1); overflow-wrap: anywhere; transition: color .15s ease-out, background-color .15s ease-out, border-color .15s ease-out; }
     .private-heading-chip.is-empty { color: var(--faint); font-style: italic; }
     .private-header-controls { display: flex; align-items: center; gap: 8px 12px; flex-wrap: wrap; min-width: 0; }
     .private-header-controls .private-options { flex: none; }
     .private-header-outcome { flex: 1 1 200px; min-width: 0; margin: 0; color: var(--muted); font-size: var(--t2); line-height: 1.4; overflow-wrap: anywhere; }
-    .private-row.is-excluded .private-examples { opacity: .55; }
+    .private-row.is-excluded .private-examples { color: var(--faint); }
+    .private-row.is-excluded .private-heading-chip { background: transparent; border-style: dashed; color: var(--faint); }
     .private-example-sentence { color: var(--text-2); font-size: var(--t3); }
     .private-options { max-width: 100%; flex-wrap: wrap; height: auto; }
     #modal-backdrop #modal-box:has(.private-names) { width: min(840px, 100%); max-height: min(88vh, 860px); overflow: hidden; }

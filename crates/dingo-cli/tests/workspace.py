@@ -9695,6 +9695,51 @@ def test_private_headers_are_answered_table_by_table():
         expect(kitap_row.locator(".private-header-outcome")).to_have_text("This table is left out of the agent's copy.")
         expect(liste_row).not_to_have_class(re.compile(r"\bis-excluded\b"))
         expect(liste_row.locator(".private-header-outcome")).to_have_text("Row 1 stays visible; cell data is masked next.")
+        ratios = page.evaluate("""() => {
+            const parse = (s) => {
+                const m = s.match(/rgba?\\(([^)]+)\\)/);
+                const p = m[1].split(/[\\s,/]+/).filter(Boolean).map(Number);
+                return [p[0], p[1], p[2], p.length > 3 ? p[3] : 1];
+            };
+            const blend = (fg, bg) => [0, 1, 2].map(i => fg[i]*fg[3] + bg[i]*(1 - fg[3])).concat(1);
+            const effBg = (el) => {
+                const layers = [];
+                for (let c = el; c; c = c.parentElement) {
+                    const bg = parse(getComputedStyle(c).backgroundColor);
+                    if (bg[3] > 0) layers.push(bg);
+                }
+                return layers.reduceRight((acc, l) => blend(l, acc), [255, 255, 255, 1]);
+            };
+            const effOp = (el) => {
+                let op = 1;
+                for (let c = el; c; c = c.parentElement) op *= parseFloat(getComputedStyle(c).opacity);
+                return op;
+            };
+            const lum = (c) => {
+                const f = (v) => { v /= 255; return v <= 0.04045 ? v/12.92 : Math.pow((v+0.055)/1.055, 2.4); };
+                return 0.2126*f(c[0]) + 0.7152*f(c[1]) + 0.0722*f(c[2]);
+            };
+            const ratio = (a, b) => { const x = lum(a), y = lum(b); return (Math.max(x,y)+0.05)/(Math.min(x,y)+0.05); };
+            const root = document.documentElement;
+            const prev = root.dataset.theme;
+            root.classList.add('theme-switching');
+            const out = {};
+            for (const theme of ['dark', 'light']) {
+                root.dataset.theme = theme;
+                const chip = document.querySelector('.private-row.is-excluded .private-heading-chip');
+                const bg = effBg(chip);
+                const raw = parse(getComputedStyle(chip).color);
+                const fg = blend([raw[0], raw[1], raw[2], raw[3]*effOp(chip)], bg);
+                out[theme] = { ratio: ratio(fg, bg), op: effOp(chip), border: getComputedStyle(chip).borderTopStyle };
+            }
+            if (prev === undefined) delete root.dataset.theme; else root.dataset.theme = prev;
+            root.classList.remove('theme-switching');
+            return out;
+        }""")
+        for theme in ("dark", "light"):
+            assert ratios[theme]["op"] == 1, ratios
+            assert ratios[theme]["border"] == "dashed", ratios
+            assert ratios[theme]["ratio"] >= 4.5, ratios
         kitap_row.get_by_role("button", name="Use headers").click()
         expect(kitap_row).not_to_have_class(re.compile(r"\bis-excluded\b"))
         expect(kitap_row.locator(".private-header-outcome")).to_have_text("Row 1 stays visible; cell data is masked next.")
