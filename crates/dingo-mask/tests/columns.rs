@@ -313,11 +313,11 @@ fn files_that_cannot_be_masked_are_named_before_with_the_reason_that_masking_giv
     let picture = [("xl/media/image1.png", "")];
     desk.write("real/a.csv", "Adet\n1\n");
     desk.write("real/b.pdf", "x");
-    desk.write("real/c.csv", b"Yetkili\n\xff\xfe\n");
+    desk.write("real/c.csv", b"Yetkili\n\x81\x8d\n");
     desk.write("real/d.csv", "Yetkili\n\"Ayşe\n");
     desk.write("real/e.xlsx", "no workbook");
     desk.write("real/f.xlsx", workbook(&[("Ocak", table)], &picture));
-    desk.write("real/g.txt", b"\xff");
+    desk.write("real/g.txt", b"\x81");
     desk.write("real/.gizli", "x");
     let columns = read(&desk, &Rules::default());
     let refused: Vec<_> = columns

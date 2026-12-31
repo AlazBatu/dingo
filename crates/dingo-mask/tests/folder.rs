@@ -366,7 +366,8 @@ fn files_that_cannot_be_masked_are_refused_with_a_reason() {
     let desk = Desk::new(RULES);
     desk.write("real/a.csv", "Yetkili\nAyşe Yılmaz\n");
     desk.write("real/Ayşe Yılmaz.pdf", "Ayşe Yılmaz");
-    desk.write("real/eski.txt", b"Ay\xfee Y\xfdlmaz");
+    desk.write("real/tanimsiz.txt", b"Ay\x81e Y\xfdlmaz");
+    desk.write("real/karisik.txt", b"Ay\xc5\x9fe Y\xc4\xb1lmaz \xff");
     desk.write("real/genis.txt", "A\0y\0");
     desk.write("real/bozuk.csv", "Yetkili\n\"Ayşe Yılmaz\n");
     desk.write("real/.gizli", "Ayşe Yılmaz");
@@ -376,8 +377,9 @@ fn files_that_cannot_be_masked_are_refused_with_a_reason() {
     assert_eq!(desk.files("masked"), ["a.csv"]);
     for part in [
         ".pdf: it is not a csv, xlsx, txt or md file",
-        "eski.txt: it is not saved as UTF-8",
-        "genis.txt: it is not saved as UTF-8",
+        "tanimsiz.txt: it has bytes that Windows-1254 does not have",
+        "karisik.txt: its text encoding is not clear",
+        "genis.txt: it looks like binary data, not text",
         "bozuk.csv: a quote in it is never closed",
         ".gizli",
     ] {
