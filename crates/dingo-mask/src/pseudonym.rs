@@ -18,9 +18,57 @@ pub const TCKN: &str = "TCKN";
 pub const IBAN: &str = "IBAN";
 pub const PHONE: &str = "Telefon";
 pub const EMAIL: &str = "Eposta";
+pub const TAX_ID: &str = "VergiNo";
+pub const CARD: &str = "Kart";
+pub const PLATE: &str = "Plaka";
+pub const PASSPORT: &str = "Pasaport";
+pub const BIRTH_DATE: &str = "DoğumTarihi";
+pub const CUSTOMER_NO: &str = "MüşteriNo";
+pub const CONTRACT_NO: &str = "SözleşmeNo";
+pub const POLICY_NO: &str = "PoliçeNo";
+pub const ORDER_NO: &str = "SiparişNo";
+pub const ACCOUNT_NO: &str = "HesapNo";
+pub const REGISTRY_NO: &str = "SicilNo";
+pub const IP: &str = "IP";
+pub const MAC: &str = "MAC";
+pub const PASSWORD: &str = "Şifre";
+pub const PIN: &str = "PIN";
+pub const CVV: &str = "CVV";
+pub const IMEI: &str = "IMEI";
+pub const VIN: &str = "ŞasiNo";
 
-const BUILT_IN: [&str; 13] = [
-    PERSON, COMPANY, NUMBER, VALUE, COLUMN, SHEET, TABLE, NAME, LINK, TCKN, IBAN, PHONE, EMAIL,
+const BUILT_IN: [&str; 31] = [
+    PERSON,
+    COMPANY,
+    NUMBER,
+    VALUE,
+    COLUMN,
+    SHEET,
+    TABLE,
+    NAME,
+    LINK,
+    TCKN,
+    IBAN,
+    PHONE,
+    EMAIL,
+    TAX_ID,
+    CARD,
+    PLATE,
+    PASSPORT,
+    BIRTH_DATE,
+    CUSTOMER_NO,
+    CONTRACT_NO,
+    POLICY_NO,
+    ORDER_NO,
+    ACCOUNT_NO,
+    REGISTRY_NO,
+    IP,
+    MAC,
+    PASSWORD,
+    PIN,
+    CVV,
+    IMEI,
+    VIN,
 ];
 
 /// What a pseudonym stands for. A part of a name has the number of the whole one, so that an agent
