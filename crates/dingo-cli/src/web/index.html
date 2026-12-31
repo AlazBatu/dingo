@@ -8152,11 +8152,9 @@
         });
       }
       if (p.step === 'names') {
+        /* Only choices the user made are stored. An untouched word keeps no stored
+           answer, so a later round may apply its new guess to it. */
         if (!p.nameAnswers) p.nameAnswers = {};
-        var openNames = (p.data && p.data.names && Array.isArray(p.data.names.open)) ? p.data.names.open : [];
-        openNames.forEach(function (item) {
-          p.nameAnswers[item.name] = privateNameAnswer(p, item);
-        });
       }
       renderPrivateWizard();
     }
@@ -8332,9 +8330,8 @@
         root.appendChild(el('p', 'field-hint', 'These stay hidden from the agent. Mark what is not a name so that the agent can read it.'));
         var openNames = (p.data.names && Array.isArray(p.data.names.open)) ? p.data.names.open : [];
         var NAME_OPTIONS = [['person', 'Person'], ['company', 'Company'], ['harmless', 'Not a name']];
-        openNames.forEach(function (item) {
-          p.nameAnswers[item.name] = privateNameAnswer(p, item);
-        });
+        /* Do not seed nameAnswers here: privateNameAnswer falls back to the guess,
+           and only chooseName stores a choice the user actually made. */
         /* A word stands where its own answer puts it, and moves when the answer changes. */
         var isSeen = function (item) { return privateNameAnswer(p, item) === 'harmless'; };
         var rowOf = new Map();
