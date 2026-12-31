@@ -70,6 +70,7 @@ fn encode_windows_1254(text: &str) -> Vec<u8> {
             '…' => 0x85,
             '–' => 0x96,
             '—' => 0x97,
+            '™' => 0x99,
             'Ğ' => 0xD0,
             'İ' => 0xDD,
             'Ş' => 0xDE,
@@ -324,4 +325,93 @@ fn unclear_undefined_and_binary_files_are_refused() {
 
     let found = columns::read(&desk.path("real"), &Rules::default()).unwrap();
     assert_eq!(found.refused.len(), 18, "{:?}", found.refused);
+}
+
+#[test]
+fn ambiguous_utf8_and_foreign_single_byte_encodings_are_refused() {
+    let desk = Desk::new(RULES);
+    desk.write("real/ok.txt", "temiz");
+    desk.write("real/ru_utf8.txt", "Дмитрий Владимир Борис Григорий\n");
+    let refused_files: &[(&str, &[u8])] = &[
+        // Ambiguous valid-UTF-8 vs Turkish Windows-1254 capital + smart punctuation.
+        ("amb_i.txt", b"AL\xdd\x92nin"),
+        ("amb_c.txt", b"KILI\xc7\x92a"),
+        ("amb_s.txt", b"TA\xde\x92a"),
+        ("amb_g.txt", b"DA\xd0\x92dan"),
+        ("amb_s_quote.txt", b"BA\xde\x94"),
+        // Broken or truncated UTF-8 across scripts and symbols.
+        ("broken_ru.txt", b"\xd0\x98\xd0\xb2\xd0\xb0\xd0\xbd \xfe"),
+        ("broken_el.txt", b"\xce\xb1\xce\xb2 \xfe"),
+        ("broken_ar.txt", b"\xd8\xa7\xd9\x84 \xfe"),
+        ("drop_s.txt", b"Ay\xc5e"),
+        ("drop_i.txt", b"Y\xc4lmaz"),
+        ("trunc_e2.txt", b"fiyat\xe2\x80"),
+        ("trunc_try.txt", b"fiyat\xe2\x82"),
+        ("corrupt_e2.txt", b"a\xe2\x80x"),
+        ("trunc_emoji.txt", b"ok\xf0\x9f\x98"),
+        // Non-Turkish single-byte encodings that must not be read as Windows-1254.
+        (
+            "cp1251_ivan.txt",
+            b"\xc8\xe2\xe0\xed \xcf\xe5\xf2\xf0\xee\xe2",
+        ),
+        ("cp1251_sergey.txt", b"\xd1\xe5\xf0\xe3\xe5\xe9"),
+        ("cp1250_lodz.txt", b"\xa3\xf3d\x9f"),
+        ("cp1252_cafe.txt", b"caf\xe9"),
+        ("cp1252_strasse.txt", b"Stra\xdfe"),
+        ("cp1256_ahmed.txt", b"\xc3\xcd\xe3\xcf"),
+        ("iso8859_5.txt", b"\xb8\xd2\xb0\xbd"),
+        ("iso8859_7.txt", b"\xcd\xdf\xea\xef\xf2"),
+        ("koi8r.txt", b"\xe9\xd7\xc1\xce"),
+        ("cp857_gozde.txt", b"G\x94zde"),
+        ("cp857_omer.txt", b"\x99mer"),
+        ("cp857_cag.txt", b"\x80a\xa7"),
+        ("mac_omer.txt", b"\x85mer"),
+        ("mac_can.txt", b"\x82an"),
+        // Raw non-Turkish bytes.
+        ("ff.txt", b"\xff"),
+        ("fffe.csv", b"Yetkili\n\xff\xfe\n"),
+    ];
+    for (name, bytes) in refused_files {
+        desk.write(&format!("real/{name}"), bytes);
+    }
+
+    let said = printed(&desk.run(&["mask", "real", "masked"]), 3);
+    assert_eq!(desk.files("masked"), ["ok.txt", "ru_utf8.txt"]);
+    for (name, _) in refused_files {
+        assert!(
+            said.contains(&format!("{name}: its text encoding is not clear")),
+            "{name}: {said}"
+        );
+    }
+    let found = columns::read(&desk.path("real"), &Rules::default()).unwrap();
+    assert_eq!(
+        found.refused.len(),
+        refused_files.len(),
+        "{:?}",
+        found.refused
+    );
+}
+
+#[test]
+fn windows_1254_symbols_in_normal_places_still_work() {
+    let desk = Desk::new(RULES);
+    let note = "“Çağdaş İğneci A.Ş.” geldi: 100 €, 50 £, 25°C, 12 m², 10×20, Marka™, devam…\n\
+        Şükrü Çoğalır ve İSMAİL ALİ’nin notu, DAĞ’dan geldi.\n";
+    desk.write("real/a.csv", encode_windows_1254(CSV_TEXT));
+    desk.write("real/not.txt", encode_windows_1254(note));
+    desk.mask();
+
+    let masked = desk.text("masked/not.txt");
+    assert_eq!(
+        holds(masked.as_bytes(), &["Çağdaş", "İğneci", "Şükrü", "Çoğalır"]),
+        None,
+        "{masked}"
+    );
+    assert!(
+        masked.contains("100 €") && masked.contains("25°C"),
+        "{masked}"
+    );
+
+    desk.unmask();
+    assert_eq!(desk.text("back/not.txt"), note);
 }
