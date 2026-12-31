@@ -359,20 +359,60 @@ fn is_multi_word(name: &str) -> bool {
     fold::words(name).len() > 1
 }
 
-fn name_has_legal_or_trade(name: &str) -> bool {
+fn name_has_strong_legal(name: &str) -> bool {
     if alias::company(name).is_some() {
         return true;
     }
     let words = fold::words(name);
     if words.len() > 1 {
         let last = fold::same_value_key(&name[words[words.len() - 1].range.clone()]);
-        return context::has(context::TRADES, &last, Letters::Turkish)
-            || context::has(context::LEGAL, &last, Letters::Turkish);
+        return context::has(context::LEGAL, &last, Letters::Turkish);
+    }
+    false
+}
+
+/// A full person name whose last word happens to be a trade word (`Ahmet Çelik`):
+/// a common first name in front of a known surname. A legal ending still wins,
+/// so `Ahmet Çelik A.Ş.` stays a company.
+fn looks_like_person_full_name(name: &str) -> bool {
+    if name_has_strong_legal(name) {
+        return false;
+    }
+    let words = fold::words(name);
+    if words.len() < 2 {
+        return false;
+    }
+    let first = &name[words[0].range.clone()];
+    let last = &name[words[words.len() - 1].range.clone()];
+    let is_first = words::is_common_first_name(first, Letters::Turkish)
+        || (first.is_ascii() && words::is_common_first_name(first, Letters::Plain));
+    let is_last = words::is_a_name(last, Letters::Turkish)
+        || (last.is_ascii() && words::is_a_name(last, Letters::Plain));
+    is_first && is_last
+}
+
+fn name_has_legal_or_trade(name: &str) -> bool {
+    if name_has_strong_legal(name) {
+        return true;
+    }
+    if looks_like_person_full_name(name) {
+        return false;
+    }
+    let words = fold::words(name);
+    if words.len() > 1 {
+        let last = fold::same_value_key(&name[words[words.len() - 1].range.clone()]);
+        return context::has(context::TRADES, &last, Letters::Turkish);
     }
     false
 }
 
 fn has_legal_or_trade(entry: &Entry) -> bool {
+    if name_has_strong_legal(&entry.suspect.name) {
+        return true;
+    }
+    if looks_like_person_full_name(&entry.suspect.name) {
+        return false;
+    }
     entry.any_company
         || entry.suspect.reason == Reason::Company
         || name_has_legal_or_trade(&entry.suspect.name)
@@ -764,7 +804,8 @@ fn guess_of(entry: &Entry) -> Guess {
     // without legal/trade suffix.
     let single_word = words.len() == 1;
     let low = fold::same_value_key(name);
-    if entry.any_person
+    if looks_like_person_full_name(name)
+        || entry.any_person
         || entry.any_sign_short
         || entry.any_initial_form
         || entry.suspect.reason == Reason::Title
@@ -844,6 +885,16 @@ fn assign_like_hints(entries: &mut [Entry], alive: &[usize]) {
             }
         })
         .collect();
+    let raw_words: Vec<Vec<String>> = entries
+        .iter()
+        .map(|e| {
+            let name = &e.suspect.name;
+            fold::words(name)
+                .into_iter()
+                .map(|w| fold::same_value_key(&name[w.range]))
+                .collect()
+        })
+        .collect();
     let compact: Vec<String> = entries
         .iter()
         .map(|e| {
@@ -877,7 +928,7 @@ fn assign_like_hints(entries: &mut [Entry], alive: &[usize]) {
                     .iter()
                     .any(|w| typo_match(&a_chars, &w.chars().collect::<Vec<_>>()))
             } else if word_counts[i] > 1 && word_counts[i] == word_counts[j] {
-                typo_match(&a_chars, &compact[j].chars().collect::<Vec<_>>())
+                multiword_typo_match(&raw_words[i], &raw_words[j])
             } else {
                 false
             };
@@ -928,6 +979,31 @@ fn assign_like_hints(entries: &mut [Entry], alive: &[usize]) {
     for (i, target) in hints {
         entries[i].suspect.like = Some(target);
     }
+}
+
+/// Per-word bound for multi-word names: every aligned word is equal or a one-edit
+/// typo of its counterpart, and exactly one word carries the typo. Joining the
+/// words first would let `Ali Kaya` look like `Ali Kara`; word by word the
+/// four-letter surname change is below the typo bound.
+fn multiword_typo_match(a: &[String], b: &[String]) -> bool {
+    if a.len() != b.len() || a.is_empty() {
+        return false;
+    }
+    let mut typos = 0;
+    for (x, y) in a.iter().zip(b) {
+        if x == y {
+            continue;
+        }
+        if typo_match(
+            &x.chars().collect::<Vec<_>>(),
+            &y.chars().collect::<Vec<_>>(),
+        ) {
+            typos += 1;
+        } else {
+            return false;
+        }
+    }
+    typos == 1
 }
 
 /// One changed, missing, added, or swapped letter:

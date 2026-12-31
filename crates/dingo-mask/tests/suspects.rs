@@ -406,6 +406,18 @@ fn like_hints_typing_mistakes_without_merging() {
     // 4-letter substitution and 3-vs-4 missing are NOT suggested.
     assert_eq!(find(&all, "Merd").like, None);
     assert_eq!(find(&all, "Kay").like, None);
+
+    // The bound is per word: joining the words would make `Ali Kaya` look like
+    // `Ali Kara` (one joined substitution), but the changed surname is four
+    // letters, below the bound. A one-edit typo in a longer word still matches.
+    let pairs = ask("Ali Kaya geldi. Ali Kaya aradı. Ali Kara yazdı. \
+         Ahmet Yılmaz geldi. Ahmet Yılmaz aradı. Ahmet Yılmza yazdı.");
+    assert_eq!(find(&pairs, "Ali Kara").like, None);
+    assert_eq!(find(&pairs, "Ali Kaya").like, None);
+    assert_eq!(
+        find(&pairs, "Ahmet Yılmza").like.as_deref(),
+        Some("Ahmet Yılmaz")
+    );
     // Original names remain untouched and never merged.
     assert_eq!(find(&all, "Ahmet").places, 2);
     assert_eq!(find(&all, "Yılmaz").places, 2);
@@ -491,6 +503,34 @@ fn careless_text_uses_sentence_position_and_keeps_trade_words() {
     let gp = ask("dün güven plastik ile anlaşma imzaladık.");
     let one = find(&gp, "güven plastik");
     assert_eq!(one.guess, Guess::Company);
+
+    // `Çelik` is a trade word and a surname: after a common first name it is a
+    // person, in capitalized and in careless lowercase text alike. A legal
+    // ending still makes it a company.
+    assert_eq!(
+        find(&ask("Dün Ahmet Çelik geldi."), "Ahmet Çelik").guess,
+        Guess::Person
+    );
+    assert_eq!(
+        find(&ask("dün mert çelik aradı."), "mert çelik").guess,
+        Guess::Person
+    );
+    assert_eq!(
+        find(&ask("Ahmet Çelik A.Ş. ödeme yaptı."), "Ahmet Çelik A.Ş.").guess,
+        Guess::Company
+    );
+
+    // The search before `ile` is bounded by sentence structure, not a word
+    // count: the previous sentence stays out, and a name far into its own
+    // sentence is still found whole.
+    let prev = ask("eski şirket toplantısı bitti. güven plastik ile anlaşma imzaladık.");
+    let prev_one = find(&prev, "güven plastik");
+    assert_eq!(prev_one.guess, Guess::Company);
+    let long = ask(
+        "yarın sabah erken saatlerde ofiste yapılan uzun toplantıdan sonra \
+         güven plastik ile anlaşma imzalayacağız.",
+    );
+    assert_eq!(find(&long, "güven plastik").guess, Guess::Company);
 
     // Two or three capital initials that sign or approve something.
     for (text, expected) in [
