@@ -1543,6 +1543,51 @@ mod on_macos {
     }
 
     #[test]
+    fn a_record_with_the_state_of_an_old_batch_opens_and_loses_it() {
+        let desk = Desk::new();
+        desk.ready("s1");
+        let record_path = desk.path("data/private-vault/sessions/s1.json");
+        let mut raw: serde_json::Value =
+            serde_json::from_slice(&fs::read(&record_path).unwrap()).unwrap();
+        raw["adding"] = serde_json::json!({"committed": false, "files": [{"ino": 7}]});
+        fs::write(&record_path, serde_json::to_vec(&raw).unwrap()).unwrap();
+
+        desk.write("Gizem/a.md", "not\n");
+        assert_eq!(desk.all().add_new_files("s1").unwrap().added, ["a.md"]);
+        let after = fs::read_to_string(&record_path).unwrap();
+        assert!(!after.contains("adding"), "{after}");
+    }
+
+    #[test]
+    fn an_error_with_one_file_keeps_the_others_and_names_both() {
+        use std::os::unix::fs::PermissionsExt;
+        let desk = Desk::new();
+        desk.write("Gizem/orta/eski.md", "not\n");
+        desk.ready("s1");
+        // The folder of the second file in the copy takes no new file.
+        let closed = desk.path(&desk.work("orta"));
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o500)).unwrap();
+        for name in ["a.md", "orta/b.md", "z.md"] {
+            desk.write(&format!("Gizem/{name}"), "not\n");
+        }
+
+        let partly = desk.all().add_new_files("s1").unwrap();
+        assert_eq!(partly.added, ["a.md", "z.md"]);
+        assert_eq!(partly.not_added.len(), 1);
+        assert_eq!(partly.not_added[0].0, "orta/b.md");
+        assert_eq!(partly.state(), AddedState::Incomplete);
+        let notice = partly.to_string();
+        assert!(notice.contains("2 new files added"), "{notice}");
+        assert!(notice.contains("1 new file could not be added"), "{notice}");
+
+        // Without a change of the file it comes in as soon as the place is free.
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o700)).unwrap();
+        let then = desk.all().add_new_files("s1").unwrap();
+        assert_eq!(then.added, ["orta/b.md"]);
+        assert_eq!(then.state(), AddedState::Ready);
+    }
+
+    #[test]
     fn failed_new_file_is_remembered_until_content_changes_or_it_is_deleted() {
         let desk = Desk::new();
         desk.ready("s1");
