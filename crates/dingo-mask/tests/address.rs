@@ -78,12 +78,24 @@ Atatürk Mah. İnönü Cad. Çiçek Konutları A Blok No: 3
 Meşrutiyet Mah. Selanik Cad. Konur Pasajı No: 5/12 Çankaya/Ankara
 Levent Mah. 100. Yıl Blv. No: 12 34710 Kadıköy İstanbul
 gül sokak no: 5 Bursa / Nilüfer
+Atatürk Bulvarı No: 45, Ankara
+Bağdat Cad. No: 120 İstanbul
+Yeni Mah. Gül Sok. No: 5 Kadıköy/İstanbul
+Eski Bağdat Cad. No: 45 Kadıköy/İstanbul
+Banka Sok. No: 5 Karaköy/İstanbul
+Posta Cad. No: 12 Ulus/Ankara
+İkitelli O.S.B. 5. Cad. No: 12 Başakşehir/İstanbul
+Ankara Yolu No: 45 Bursa
+Eski Londra Asfaltı No: 12 Bakırköy/İstanbul
+Moda Cad. Nr: 12 Kadıköy/İstanbul
+moda caddesi 12
+gazi mustafa kemal bulvari no: 21 cankaya/ankara
 ";
     desk.write("real/a.txt", text);
     desk.mask();
     let masked = desk.text("masked/a.txt");
     let found = find_pseudonyms(&masked, "Adres");
-    assert_eq!(found.len(), 17, "{masked}");
+    assert_eq!(found.len(), 29, "{masked}");
     for leak in [
         "Caferağa",
         "Moda Cad",
@@ -92,6 +104,7 @@ gül sokak no: 5 Bursa / Nilüfer
         "245. Sk",
         "Gazi Mustafa Kemal",
         "İkitelli OSB",
+        "İkitelli O.S.B.",
         "Tümsan",
         "Organize Sanayi",
         "Güneş Sitesi",
@@ -112,6 +125,15 @@ gül sokak no: 5 Bursa / Nilüfer
         "Gaziantep",
         "Bursa",
         "gül sokak",
+        "Ankara",
+        "İstanbul",
+        "Yeni Mah",
+        "Eski Bağdat",
+        "Banka Sok",
+        "Posta Cad",
+        "Eski Londra",
+        "moda caddesi",
+        "gazi mustafa kemal",
     ] {
         assert!(!masked.contains(leak), "leaked {leak} in:\n{masked}");
     }
@@ -135,6 +157,9 @@ Adres: Moda Cad. No: 12 Kadıköy/İstanbul - Tel: 0532 123 45 67
 Adres: Moda Cad. No: 12 Kadıköy/İstanbul Tel 0532 123 45 67
 Adres: Moda Cad. No: 12. Kadıköy/İstanbul
 Fatura adresi: Moda Cad. No: 12 Kadıköy/İstanbul, Teslimat adresi: Atatürk Mah. 12. Sok. No: 4 Çankaya/Ankara
+Teslim adresi: 42 Oak Road, Manchester M1 1AE
+Müşterinin adresi: Papatya Sk. No: 8 Beşiktaş/İstanbul
+Adres (Teslimat): Çınar Cad. No: 9 Bornova/İzmir
 Adres:
 221B Baker Street, London NW1 6XE
 Address: 221B Baker Street, London NW1 6XE. Please deliver before 5pm.
@@ -148,6 +173,9 @@ Return address: 10 Downing Street, London SW1A 2AA
     for clue in [
         "Adres: ",
         "Teslimat adresi: ",
+        "Teslim adresi: ",
+        "Müşterinin adresi: ",
+        "Adres (Teslimat): ",
         "Fatura adresi: ",
         "İkametgah: ",
         "İkamet adresi: ",
@@ -170,7 +198,7 @@ Return address: 10 Downing Street, London SW1A 2AA
     ] {
         assert!(masked.contains(clue), "missing {clue:?} in:\n{masked}");
     }
-    assert_eq!(find_pseudonyms(&masked, "Adres").len(), 19, "{masked}");
+    assert_eq!(find_pseudonyms(&masked, "Adres").len(), 22, "{masked}");
     assert_eq!(find_pseudonyms(&masked, "Telefon").len(), 4, "{masked}");
     assert_eq!(find_pseudonyms(&masked, "Eposta").len(), 1, "{masked}");
     assert!(!masked.contains("221B Baker"), "{masked}");
@@ -235,6 +263,23 @@ Galatasaray SK 12 yıl önce bu maçı kazandı.
 Kod 34500, Rize - Trabzon hattında aktif.
 Ankara, İstanbul uçuşları açıklandı.
 İstatistik: n = 5, d: 3, k: 2 olarak bulundu.
+Akasya Sitesi, karşısında Güneş Sitesi yer alıyor.
+İkitelli OSB, Dudullu OSB bölgeleri büyümeye devam ediyor.
+Atatürk Caddesi, İstiklal Caddesi çok kalabalık.
+Zorlu Plaza, Kanyon Plaza yan yana bulunuyor.
+Galata Kulesi, Kız Kulesi en çok ziyaret edilen yerlerdir.
+Köy evleri, bağ evleri yazın doluyor.
+Atatürk Cad. 29 Ekim kutlamaları başladı.
+Fatura 34500, Merkez/İzmir olarak kaydedildi.
+Kanun No: 6698, Madde No: 5 gereği işlem yapıldı.
+Esas No: 2024/12, Karar No: 2024/34 dosyaya eklendi.
+Tablo No: 1, Şekil No: 2 raporda yer alıyor.
+Koli No: 4, Paket No: 12 sevkiyata hazır.
+Adres: henüz girilmedi
+Adres: bilgi yok
+Adres: www.ornek.com adresinden ulaşabilirsiniz
+Adres:
+Henüz müşteri tarafından paylaşılmadı.
 ";
     desk.write("real/a.txt", text);
     desk.mask();

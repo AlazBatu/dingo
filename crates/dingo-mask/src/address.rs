@@ -31,93 +31,93 @@ const MAX_UNIT_VALUE_TOKENS: usize = 3;
 /// Maximum tail bytes scanned when inspecting the word right before `.` or `:`.
 const TAIL_BYTES: usize = 32;
 
-/// Sorted folded names of all 81 Turkish provinces plus common short aliases.
-const TURKISH_PROVINCES: &[&str] = &[
-    "adana",
-    "adiyaman",
-    "afyon",
-    "afyonkarahisar",
-    "agri",
-    "aksaray",
-    "amasya",
-    "ankara",
-    "antalya",
-    "ardahan",
-    "artvin",
-    "aydin",
-    "balikesir",
-    "bartin",
-    "batman",
-    "bayburt",
-    "bilecik",
-    "bingol",
-    "bitlis",
-    "bolu",
-    "burdur",
-    "bursa",
-    "canakkale",
-    "cankiri",
-    "corum",
-    "denizli",
-    "diyarbakir",
-    "duzce",
-    "edirne",
-    "elazig",
-    "erzincan",
-    "erzurum",
-    "eskisehir",
-    "gaziantep",
-    "giresun",
-    "gumushane",
-    "hakkari",
-    "hatay",
-    "icel",
-    "igdir",
-    "isparta",
-    "istanbul",
-    "izmir",
-    "kahramanmaras",
-    "karabuk",
-    "karaman",
-    "kars",
-    "kastamonu",
-    "kayseri",
-    "kilis",
-    "kirikkale",
-    "kirklareli",
-    "kirsehir",
-    "kmaras",
-    "kocaeli",
-    "konya",
-    "kutahya",
-    "malatya",
-    "manisa",
-    "mardin",
-    "mersin",
-    "mugla",
-    "mus",
-    "nevsehir",
-    "nigde",
-    "ordu",
-    "osmaniye",
-    "rize",
-    "sakarya",
-    "samsun",
-    "sanliurfa",
-    "siirt",
-    "sinop",
-    "sirnak",
-    "sivas",
-    "tekirdag",
-    "tokat",
-    "trabzon",
-    "tunceli",
-    "urfa",
-    "usak",
-    "van",
-    "yalova",
-    "yozgat",
-    "zonguldak",
+/// Sorted folded names of all 81 Turkish provinces (plus aliases) paired with plate codes `01..=81`.
+const TURKISH_PROVINCES: &[(&str, u8)] = &[
+    ("adana", 1),
+    ("adiyaman", 2),
+    ("afyon", 3),
+    ("afyonkarahisar", 3),
+    ("agri", 4),
+    ("aksaray", 68),
+    ("amasya", 5),
+    ("ankara", 6),
+    ("antalya", 7),
+    ("ardahan", 75),
+    ("artvin", 8),
+    ("aydin", 9),
+    ("balikesir", 10),
+    ("bartin", 74),
+    ("batman", 72),
+    ("bayburt", 69),
+    ("bilecik", 11),
+    ("bingol", 12),
+    ("bitlis", 13),
+    ("bolu", 14),
+    ("burdur", 15),
+    ("bursa", 16),
+    ("canakkale", 17),
+    ("cankiri", 18),
+    ("corum", 19),
+    ("denizli", 20),
+    ("diyarbakir", 21),
+    ("duzce", 81),
+    ("edirne", 22),
+    ("elazig", 23),
+    ("erzincan", 24),
+    ("erzurum", 25),
+    ("eskisehir", 26),
+    ("gaziantep", 27),
+    ("giresun", 28),
+    ("gumushane", 29),
+    ("hakkari", 30),
+    ("hatay", 31),
+    ("icel", 33),
+    ("igdir", 76),
+    ("isparta", 32),
+    ("istanbul", 34),
+    ("izmir", 35),
+    ("kahramanmaras", 46),
+    ("karabuk", 78),
+    ("karaman", 70),
+    ("kars", 36),
+    ("kastamonu", 37),
+    ("kayseri", 38),
+    ("kilis", 79),
+    ("kirikkale", 71),
+    ("kirklareli", 39),
+    ("kirsehir", 40),
+    ("kmaras", 46),
+    ("kocaeli", 41),
+    ("konya", 42),
+    ("kutahya", 43),
+    ("malatya", 44),
+    ("manisa", 45),
+    ("mardin", 47),
+    ("mersin", 33),
+    ("mugla", 48),
+    ("mus", 49),
+    ("nevsehir", 50),
+    ("nigde", 51),
+    ("ordu", 52),
+    ("osmaniye", 80),
+    ("rize", 53),
+    ("sakarya", 54),
+    ("samsun", 55),
+    ("sanliurfa", 63),
+    ("siirt", 56),
+    ("sinop", 57),
+    ("sirnak", 73),
+    ("sivas", 58),
+    ("tekirdag", 59),
+    ("tokat", 60),
+    ("trabzon", 61),
+    ("tunceli", 62),
+    ("urfa", 63),
+    ("usak", 64),
+    ("van", 65),
+    ("yalova", 77),
+    ("yozgat", 66),
+    ("zonguldak", 67),
 ];
 
 /// Modifiers immediately before `adres` / `adresi` / `address` that indicate a non-postal address.
@@ -132,8 +132,11 @@ const NON_POSTAL_CLUE_PREFIXES: &[&str] = &[
 const POSTAL_TR_CLUE_PREFIXES: &[&str] = &[
     "acik",
     "alici",
+    "alicinin",
     "ana",
     "bina",
+    "binanin",
+    "calisanin",
     "calisma",
     "daimi",
     "depo",
@@ -141,11 +144,14 @@ const POSTAL_TR_CLUE_PREFIXES: &[&str] = &[
     "ek",
     "eski",
     "ev",
+    "evin",
     "fabrika",
     "fatura",
     "firma",
+    "firmanin",
     "gecici",
     "gonderici",
+    "gondericinin",
     "gonderim",
     "guncel",
     "hastane",
@@ -157,20 +163,29 @@ const POSTAL_TR_CLUE_PREFIXES: &[&str] = &[
     "isletme",
     "isyeri",
     "kargo",
+    "kargonun",
     "kayit",
     "kayitli",
+    "kiracinin",
     "kisisel",
     "konut",
+    "kullanicinin",
     "kurum",
     "kurumsal",
     "magaza",
+    "magazanin",
+    "malikin",
     "merkez",
     "merkezi",
+    "muhatabin",
     "musteri",
+    "musterinin",
     "ofis",
     "ofisi",
+    "ofisin",
     "okul",
     "otel",
+    "personelin",
     "posta",
     "resmi",
     "santiye",
@@ -178,11 +193,14 @@ const POSTAL_TR_CLUE_PREFIXES: &[&str] = &[
     "sevki",
     "sevkiyat",
     "sirket",
+    "sirketin",
     "sube",
+    "subenin",
     "subesi",
     "tam",
     "tebligat",
     "tesis",
+    "teslim",
     "teslimat",
     "ticari",
     "uretim",
@@ -192,6 +210,7 @@ const POSTAL_TR_CLUE_PREFIXES: &[&str] = &[
     "yazisma",
     "yeni",
     "yeri",
+    "yetkilinin",
 ];
 
 /// Allowed single-word modifiers immediately before English `address`.
@@ -238,25 +257,42 @@ const POSTAL_EN_CLUE_PREFIXES: &[&str] = &[
     "work",
 ];
 
-/// Placeholder values after an explicit address clue that carry no real address.
+/// Placeholder / validation-message values after an explicit clue that carry no real address.
 const EMPTY_PLACEHOLDERS: &[&str] = &[
     "ayni",
     "aynidir",
+    "bekleniyor",
     "belirtilmedi",
     "belirtilmemis",
+    "bilgi yok",
     "bilinmiyor",
     "bilinmeyen",
     "bos",
+    "bos birakilamaz",
+    "bulunamadi",
+    "bulunmuyor",
+    "daha sonra iletilecek",
     "degisti",
-    "eksik",
+    "dogru girilmelidir",
     "eklenecek",
+    "eksik",
+    "eksik bilgi",
+    "ekte",
+    "ekte yer almaktadir",
     "empty",
+    "fatura uzerinde",
+    "fatura uzerinde yazmaktadir",
+    "gecersiz",
     "girilmedi",
     "girilmemis",
     "gizli",
     "gizlidir",
     "guncellendi",
+    "guncellenecek",
+    "hatali",
+    "henuz girilmedi",
     "henuz yok",
+    "kayit yok",
     "kayitli",
     "maskeli",
     "mevcut degil",
@@ -267,18 +303,26 @@ const EMPTY_PLACEHOLDERS: &[&str] = &[
     "none",
     "null",
     "onaylandi",
+    "paylasilacak",
     "paylasilmadi",
+    "paylasilmamis",
     "pending",
+    "sistemde yok",
+    "sorulacak",
+    "sozlesmede belirtilmistir",
     "tanimsiz",
     "tba",
     "tbd",
+    "teyit edilecek",
     "unknown",
     "unspecified",
+    "veri yok",
     "yok",
     "yoktur",
     "yukarida",
     "yukaridaki",
     "yukaridaki gibi",
+    "zorunlu alan",
 ];
 
 /// Field labels that start a new field after `;`, `,`, `|`, `—`, `-`, `/`, or whitespace.
@@ -372,54 +416,72 @@ const OTHER_FIELD_LABELS: &[&str] = &[
     "yetkili",
 ];
 
-/// Non-address prefixes before `No:` so `Sipariş No: 123` / `Kargo No: 45` never act as a unit.
+/// Non-address prefixes before `No:` so `Sipariş No: 123` / `Karar No: 34` never act as a unit.
 const NON_ADDRESS_NO_PREFIXES: &[&str] = &[
     "abone",
     "arac",
     "ariza",
+    "ayet",
     "barkod",
+    "baski",
     "belge",
+    "bent",
     "beyanname",
     "bilet",
+    "bolge",
     "bolum",
     "cagri",
     "calisan",
     "cek",
     "cep",
     "cihaz",
+    "cilt",
+    "dava",
     "dekont",
     "destek",
     "dosya",
+    "ek",
     "emri",
+    "esas",
     "evrak",
     "faks",
     "fatura",
     "fax",
+    "fikra",
     "fis",
     "form",
     "gemi",
+    "genelge",
+    "grup",
     "gsm",
     "hat",
     "hesap",
     "iade",
     "iban",
+    "icra",
     "ihracat",
     "ilan",
+    "ilke",
     "imei",
     "irsaliye",
     "islem",
     "izin",
     "kalem",
+    "kanun",
+    "karar",
     "kargo",
     "kart",
     "kasa",
     "kayit",
     "kimlik",
+    "kisim",
     "kod",
+    "koli",
     "koltuk",
     "konteyner",
     "lisans",
     "lot",
+    "madde",
     "makbuz",
     "makine",
     "masa",
@@ -432,6 +494,9 @@ const NON_ADDRESS_NO_PREFIXES: &[&str] = &[
     "okul",
     "onay",
     "otobus",
+    "oturum",
+    "paket",
+    "parca",
     "parti",
     "pasaport",
     "peron",
@@ -451,7 +516,9 @@ const NON_ADDRESS_NO_PREFIXES: &[&str] = &[
     "satir",
     "sayac",
     "sayfa",
+    "sayi",
     "sefer",
+    "sekil",
     "senet",
     "seri",
     "sertifika",
@@ -460,27 +527,38 @@ const NON_ADDRESS_NO_PREFIXES: &[&str] = &[
     "sinif",
     "siparis",
     "sira",
+    "sku",
     "sozlesme",
     "stand",
+    "standart",
     "stant",
     "stok",
     "sube",
+    "sure",
+    "surum",
+    "tablo",
     "takip",
     "talep",
     "tc",
     "tckn",
+    "teblig",
     "teklif",
     "tel",
     "telefon",
     "terminal",
     "tesisat",
     "ticket",
+    "toplanti",
     "ucus",
     "urun",
     "uye",
     "vagon",
     "vergi",
+    "versiyon",
     "vkn",
+    "yapi",
+    "yevmiye",
+    "yonetmelik",
 ];
 
 /// Words immediately before `sitesi` that mark a website or portal rather than a housing complex.
@@ -566,9 +644,10 @@ const NON_SENTENCE_END_ABBREV: &[&str] = &[
     "rd", "san", "sht", "sit", "sk", "sok", "st", "ste", "sti", "tic",
 ];
 
-/// Ordinary prose words excluded when extending backward or joining lowercase gaps.
+/// Ordinary sentence-intro prose words excluded when extending backward before an address marker.
+/// Neighborhood/street words such as `Yeni`, `Eski`, `Banka`, `Posta`, `Fabrika`, `Depo`, `Şube`,
+/// `Ofis` are intentionally omitted so proper names like `Yeni Mah.` and `Eski Bağdat Cad.` stay intact.
 const PREFIX_STOPWORDS: &[&str] = &[
-    "acik",
     "aciklama",
     "ad",
     "adres",
@@ -578,12 +657,10 @@ const PREFIX_STOPWORDS: &[&str] = &[
     "adresinde",
     "adresinden",
     "adresleri",
-    "alani",
     "ama",
     "ancak",
     "asagidaki",
     "ayrica",
-    "banka",
     "baskan",
     "belge",
     "ben",
@@ -601,7 +678,6 @@ const PREFIX_STOPWORDS: &[&str] = &[
     "cunku",
     "da",
     "de",
-    "depo",
     "depomuz",
     "detay",
     "diger",
@@ -612,9 +688,7 @@ const PREFIX_STOPWORDS: &[&str] = &[
     "ekte",
     "ekteki",
     "eposta",
-    "eski",
     "evrak",
-    "fabrika",
     "fabrikamiz",
     "fakat",
     "fatura",
@@ -657,7 +731,6 @@ const PREFIX_STOPWORDS: &[&str] = &[
     "not",
     "o",
     "odeme",
-    "ofis",
     "ofisimiz",
     "olan",
     "olarak",
@@ -666,7 +739,6 @@ const PREFIX_STOPWORDS: &[&str] = &[
     "ornek",
     "personel",
     "planlandi",
-    "posta",
     "rapor",
     "satildi",
     "sayin",
@@ -682,7 +754,6 @@ const PREFIX_STOPWORDS: &[&str] = &[
     "soyad",
     "sozlesme",
     "su",
-    "sube",
     "subemiz",
     "tarafinda",
     "tarafimiza",
@@ -704,11 +775,14 @@ const PREFIX_STOPWORDS: &[&str] = &[
     "yani",
     "yapildi",
     "yarin",
-    "yeni",
-    "yer",
-    "yeri",
     "yetkili",
     "yukaridaki",
+];
+
+/// Turkish month names used to reject dates like `Atatürk Cad. 29 Ekim` as bare building numbers.
+const TURKISH_MONTHS: &[&str] = &[
+    "ocak", "subat", "mart", "nisan", "mayis", "haziran", "temmuz", "agustos", "eylul", "ekim",
+    "kasim", "aralik",
 ];
 
 /// Lowercase prose words that never belong in the gap between two address markers.
@@ -780,7 +854,7 @@ pub fn address_spans(text: &str) -> Vec<Span> {
                 continue;
             }
             pending_clue_line = false;
-            if !starts_other_field_with_colon(content) {
+            if !starts_other_field_with_colon(content) && looks_like_address_line(content) {
                 let val_end = find_clue_value_end(trimmed, lead);
                 if let Some(range) = trim_clue_value(trimmed, lead..val_end) {
                     spans.push(Span {
@@ -927,7 +1001,7 @@ fn match_clue_at(line: &str, tokens: &[Word], i: usize) -> Option<usize> {
     let word = tokens[i].folded.as_str();
     let is_tr_single = matches!(
         word,
-        "adres" | "adresi" | "adresim" | "adresimiz" | "ikametgah"
+        "adres" | "adresi" | "adresim" | "adresimiz" | "ikametgah" | "ikametgahi" | "ikametgahimiz"
     );
     let is_en_single = word == "address";
     if !is_tr_single && !is_en_single {
@@ -973,11 +1047,30 @@ fn match_clue_at(line: &str, tokens: &[Word], i: usize) -> Option<usize> {
         }
     }
 
-    // Must be followed by optional markdown closing/horizontal spaces and then `:`, `=`, or `\t`.
+    // Must be followed by optional markdown closing/spaces (or parenthetical postal qualifier like
+    // `Adres (Teslimat): ...`) and then `:`, `=`, or `\t`.
     let after = &line[tokens[i].range.end..];
     let mut off = 0;
     let mut saw_sep = false;
-    for c in after.chars() {
+    let rest_trimmed = after.trim_start_matches(|c: char| {
+        (c.is_whitespace() && !matches!(c, '\n' | '\r')) || matches!(c, '*' | '_' | '`')
+    });
+    if let Some(paren_inner) = rest_trimmed.strip_prefix('(') {
+        if let Some(close) = paren_inner.find(')') {
+            let inside = paren_inner[..close].trim();
+            let inside_words = fold::words(inside);
+            let ok_inside = !inside_words.is_empty()
+                && inside_words.len() <= 2
+                && inside_words.iter().all(|w| {
+                    POSTAL_TR_CLUE_PREFIXES.contains(&w.folded.as_str())
+                        || POSTAL_EN_CLUE_PREFIXES.contains(&w.folded.as_str())
+                });
+            if ok_inside {
+                off = after.len() - paren_inner.len() + close + 1;
+            }
+        }
+    }
+    for c in after[off..].chars() {
         if matches!(c, ':' | '=' | '\t') {
             off += c.len_utf8();
             saw_sep = true;
@@ -1342,16 +1435,64 @@ fn trim_clue_value(line: &str, mut range: Range<usize>) -> Option<Range<usize>> 
     Some(start..end)
 }
 
+fn looks_like_address_line(content: &str) -> bool {
+    if content.contains(char::is_numeric) || content.contains('/') {
+        return true;
+    }
+    let words = fold::words(prefix_slice(content, 128));
+    words.iter().any(|w| {
+        is_province(&w.folded)
+            || matches!(
+                w.folded.as_str(),
+                "mah"
+                    | "mahallesi"
+                    | "mh"
+                    | "cad"
+                    | "caddesi"
+                    | "cd"
+                    | "sok"
+                    | "sokagi"
+                    | "sokak"
+                    | "sk"
+                    | "blv"
+                    | "bulvari"
+                    | "bulvar"
+                    | "apt"
+                    | "apartmani"
+                    | "sit"
+                    | "sitesi"
+                    | "plaza"
+                    | "rezidans"
+                    | "osb"
+                    | "street"
+                    | "st"
+                    | "ave"
+                    | "avenue"
+                    | "road"
+                    | "rd"
+                    | "blvd"
+                    | "boulevard"
+                    | "lane"
+                    | "ln"
+                    | "drive"
+                    | "dr"
+                    | "way"
+                    | "suite"
+                    | "floor"
+                    | "box"
+            )
+    })
+}
+
 fn is_non_postal_value(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("www.") {
+        return true;
+    }
     if value.contains(char::is_whitespace) {
         return false;
     }
-    let lower = value.to_ascii_lowercase();
-    if lower.starts_with("http://")
-        || lower.starts_with("https://")
-        || lower.starts_with("www.")
-        || lower.contains('@')
-    {
+    if lower.contains('@') {
         return true;
     }
     // Bare IPv4 address.
@@ -1390,6 +1531,8 @@ struct Marker {
     has_dot: bool,
     is_short_abbrev: bool,
     is_lower_case: bool,
+    /// Weak nouns (`köyü`, `evleri`, `kulesi`, `yolu`, `asfaltı`) only support stronger markers.
+    is_weak: bool,
 }
 
 impl Marker {
@@ -1505,6 +1648,26 @@ fn match_marker(line: &str, tokens: &[Word], i: usize) -> Option<Marker> {
             has_dot: false,
             is_short_abbrev: false,
             is_lower_case: lower,
+            is_weak: false,
+        });
+    }
+    if w == "o"
+        && next == Some("s")
+        && next2 == Some("b")
+        && &line[tokens[i].range.end..tokens[i + 1].range.start] == "."
+        && &line[tokens[i + 1].range.end..tokens[i + 2].range.start] == "."
+    {
+        let dot = has_dot_after(line, tokens[i + 2].range.end);
+        return Some(Marker {
+            tok_start: i,
+            tok_end: i + 3,
+            byte_start: tokens[i].range.start,
+            byte_end: tokens[i + 2].range.end + usize::from(dot),
+            kind: MarkerKind::Building,
+            has_dot: dot,
+            is_short_abbrev: false,
+            is_lower_case: lower,
+            is_weak: false,
         });
     }
     if w == "sanayi" && matches!(next, Some("sitesi" | "bolgesi")) {
@@ -1517,6 +1680,7 @@ fn match_marker(line: &str, tokens: &[Word], i: usize) -> Option<Marker> {
             has_dot: false,
             is_short_abbrev: false,
             is_lower_case: lower,
+            is_weak: false,
         });
     }
     if w == "san" && next == Some("sit") {
@@ -1530,6 +1694,7 @@ fn match_marker(line: &str, tokens: &[Word], i: usize) -> Option<Marker> {
             has_dot: dot,
             is_short_abbrev: !dot,
             is_lower_case: lower,
+            is_weak: false,
         });
     }
     if (w == "is" && matches!(next, Some("merkezi" | "hani")))
@@ -1544,6 +1709,7 @@ fn match_marker(line: &str, tokens: &[Word], i: usize) -> Option<Marker> {
             has_dot: false,
             is_short_abbrev: false,
             is_lower_case: lower,
+            is_weak: false,
         });
     }
     if matches!(w, "ic" | "dis") && next == Some("kapi") {
@@ -1564,6 +1730,7 @@ fn match_marker(line: &str, tokens: &[Word], i: usize) -> Option<Marker> {
                 has_dot: false,
                 is_short_abbrev: false,
                 is_lower_case: lower,
+                is_weak: false,
             });
         }
     }
@@ -1579,6 +1746,7 @@ fn match_marker(line: &str, tokens: &[Word], i: usize) -> Option<Marker> {
                 has_dot: false,
                 is_short_abbrev: false,
                 is_lower_case: lower,
+                is_weak: false,
             });
         }
     }
@@ -1594,6 +1762,7 @@ fn match_marker(line: &str, tokens: &[Word], i: usize) -> Option<Marker> {
                     has_dot: false,
                     is_short_abbrev: false,
                     is_lower_case: lower,
+                    is_weak: false,
                 });
             }
         }
@@ -1610,6 +1779,7 @@ fn match_marker(line: &str, tokens: &[Word], i: usize) -> Option<Marker> {
                 has_dot: false,
                 is_short_abbrev: false,
                 is_lower_case: lower,
+                is_weak: false,
             });
         }
     }
@@ -1623,6 +1793,7 @@ fn match_marker(line: &str, tokens: &[Word], i: usize) -> Option<Marker> {
             has_dot: false,
             is_short_abbrev: false,
             is_lower_case: lower,
+            is_weak: false,
         });
     }
 
@@ -1639,6 +1810,7 @@ fn match_marker(line: &str, tokens: &[Word], i: usize) -> Option<Marker> {
                     has_dot: false,
                     is_short_abbrev: false,
                     is_lower_case: lower,
+                    is_weak: false,
                 });
             }
         }
@@ -1656,13 +1828,14 @@ fn match_marker(line: &str, tokens: &[Word], i: usize) -> Option<Marker> {
                     has_dot: false,
                     is_short_abbrev: false,
                     is_lower_case: lower,
+                    is_weak: false,
                 });
             }
         }
     }
 
     // Single-word Turkish neighborhood / village markers.
-    if matches!(w, "mah" | "mh" | "mahallesi" | "koyu" | "beldesi") {
+    if matches!(w, "mah" | "mh" | "mahallesi") {
         let dot = matches!(w, "mah" | "mh") && has_dot_after(line, tokens[i].range.end);
         let is_short = w == "mh" && !dot;
         return Some(Marker {
@@ -1674,6 +1847,20 @@ fn match_marker(line: &str, tokens: &[Word], i: usize) -> Option<Marker> {
             has_dot: dot,
             is_short_abbrev: is_short,
             is_lower_case: lower,
+            is_weak: false,
+        });
+    }
+    if matches!(w, "koyu" | "beldesi") {
+        return Some(Marker {
+            tok_start: i,
+            tok_end: i + 1,
+            byte_start: tokens[i].range.start,
+            byte_end: tokens[i].range.end,
+            kind: MarkerKind::Neighborhood,
+            has_dot: false,
+            is_short_abbrev: false,
+            is_lower_case: lower,
+            is_weak: true,
         });
     }
 
@@ -1706,6 +1893,20 @@ fn match_marker(line: &str, tokens: &[Word], i: usize) -> Option<Marker> {
             has_dot: dot,
             is_short_abbrev: is_short,
             is_lower_case: lower,
+            is_weak: false,
+        });
+    }
+    if matches!(w, "yolu" | "asfalti") {
+        return Some(Marker {
+            tok_start: i,
+            tok_end: i + 1,
+            byte_start: tokens[i].range.start,
+            byte_end: tokens[i].range.end,
+            kind: MarkerKind::Street,
+            has_dot: false,
+            is_short_abbrev: false,
+            is_lower_case: lower,
+            is_weak: true,
         });
     }
 
@@ -1731,6 +1932,7 @@ fn match_marker(line: &str, tokens: &[Word], i: usize) -> Option<Marker> {
                 has_dot: false,
                 is_short_abbrev: false,
                 is_lower_case: lower,
+                is_weak: w == "meydani",
             });
         }
     }
@@ -1738,19 +1940,7 @@ fn match_marker(line: &str, tokens: &[Word], i: usize) -> Option<Marker> {
     // Building / site / plaza / residence / OSB markers.
     if matches!(
         w,
-        "apt"
-            | "apartmani"
-            | "osb"
-            | "rezidans"
-            | "residence"
-            | "plaza"
-            | "konutlari"
-            | "evleri"
-            | "lojmanlari"
-            | "villalari"
-            | "pasaji"
-            | "carsisi"
-            | "kulesi"
+        "apt" | "apartmani" | "osb" | "rezidans" | "residence" | "plaza" | "pasaji"
     ) {
         let dot = matches!(w, "apt") && has_dot_after(line, tokens[i].range.end);
         return Some(Marker {
@@ -1762,6 +1952,23 @@ fn match_marker(line: &str, tokens: &[Word], i: usize) -> Option<Marker> {
             has_dot: dot,
             is_short_abbrev: false,
             is_lower_case: lower,
+            is_weak: false,
+        });
+    }
+    if matches!(
+        w,
+        "konutlari" | "evleri" | "lojmanlari" | "villalari" | "carsisi" | "kulesi" | "hani"
+    ) {
+        return Some(Marker {
+            tok_start: i,
+            tok_end: i + 1,
+            byte_start: tokens[i].range.start,
+            byte_end: tokens[i].range.end,
+            kind: MarkerKind::Building,
+            has_dot: false,
+            is_short_abbrev: false,
+            is_lower_case: lower,
+            is_weak: true,
         });
     }
     if matches!(w, "sit" | "sitesi") {
@@ -1778,6 +1985,7 @@ fn match_marker(line: &str, tokens: &[Word], i: usize) -> Option<Marker> {
             has_dot: dot,
             is_short_abbrev: false,
             is_lower_case: lower,
+            is_weak: false,
         });
     }
     if w == "blok" {
@@ -1792,13 +2000,14 @@ fn match_marker(line: &str, tokens: &[Word], i: usize) -> Option<Marker> {
                 has_dot: false,
                 is_short_abbrev: false,
                 is_lower_case: lower,
+                is_weak: false,
             });
         }
     }
 
-    // Unit markers: `No:`, `Kat:`, `K:`, `D:`, `Daire:`.
-    if w == "no" {
-        if prev.is_some_and(|p| NON_ADDRESS_NO_PREFIXES.contains(&p)) {
+    // Unit markers: `No:`, `Numara:`, `Nr:`, `Kat:`, `K:`, `D:`, `Daire:`.
+    if matches!(w, "no" | "numara" | "nr") {
+        if w == "no" && prev.is_some_and(|p| NON_ADDRESS_NO_PREFIXES.contains(&p)) {
             return None;
         }
         let after = &line[tokens[i].range.end..];
@@ -1815,6 +2024,7 @@ fn match_marker(line: &str, tokens: &[Word], i: usize) -> Option<Marker> {
                 has_dot: false,
                 is_short_abbrev: false,
                 is_lower_case: lower,
+                is_weak: false,
             });
         }
         return None;
@@ -1825,7 +2035,6 @@ fn match_marker(line: &str, tokens: &[Word], i: usize) -> Option<Marker> {
         let (tok_end, byte_end, has_number) =
             consume_unit_value(line, tokens, i + 1, i + 1, !has_punct);
         if has_number {
-            // Unpunctuated `kat 3 metre` / `daire 120 metrekare` is prose measurement, not a unit.
             let followed_by_unit = !has_punct
                 && tokens
                     .get(tok_end)
@@ -1840,6 +2049,7 @@ fn match_marker(line: &str, tokens: &[Word], i: usize) -> Option<Marker> {
                     has_dot: false,
                     is_short_abbrev: false,
                     is_lower_case: lower,
+                    is_weak: false,
                 });
             }
         }
@@ -1860,6 +2070,7 @@ fn match_marker(line: &str, tokens: &[Word], i: usize) -> Option<Marker> {
                     has_dot: false,
                     is_short_abbrev: lower,
                     is_lower_case: lower,
+                    is_weak: false,
                 });
             }
         }
@@ -1888,6 +2099,7 @@ fn match_marker(line: &str, tokens: &[Word], i: usize) -> Option<Marker> {
                 has_dot: false,
                 is_short_abbrev: false,
                 is_lower_case: false,
+                is_weak: false,
             });
         }
     }
@@ -1904,6 +2116,7 @@ fn match_marker(line: &str, tokens: &[Word], i: usize) -> Option<Marker> {
                 has_dot: false,
                 is_short_abbrev: false,
                 is_lower_case: lower,
+                is_weak: false,
             });
         }
     }
@@ -1934,6 +2147,7 @@ fn match_marker(line: &str, tokens: &[Word], i: usize) -> Option<Marker> {
                 has_dot: dot,
                 is_short_abbrev: false,
                 is_lower_case: lower,
+                is_weak: false,
             });
         }
     }
@@ -2064,8 +2278,15 @@ fn is_turkish_postal_code(line: &str, tok: &Word) -> bool {
     (1..=81).contains(&province)
 }
 
+fn province_code(folded: &str) -> Option<u8> {
+    TURKISH_PROVINCES
+        .binary_search_by_key(&folded, |(name, _)| *name)
+        .ok()
+        .map(|idx| TURKISH_PROVINCES[idx].1)
+}
+
 fn is_province(folded: &str) -> bool {
-    TURKISH_PROVINCES.binary_search(&folded).is_ok()
+    province_code(folded).is_some()
 }
 
 fn is_district_city_pair(line: &str, first: &Word, second: &Word) -> bool {
@@ -2186,8 +2407,16 @@ fn qualify_and_extend(
     cluster: &[Marker],
     prev_covered_end: usize,
 ) -> Option<Range<usize>> {
-    let has_street_or_nh = cluster.iter().any(Marker::is_street_or_nh);
-    let has_building = cluster.iter().any(|m| m.kind == MarkerKind::Building);
+    let has_nh = cluster
+        .iter()
+        .any(|m| m.kind == MarkerKind::Neighborhood && !m.is_weak);
+    let has_street = cluster
+        .iter()
+        .any(|m| m.kind == MarkerKind::Street && !m.is_weak);
+    let has_street_or_nh = has_nh || has_street;
+    let has_building = cluster
+        .iter()
+        .any(|m| m.kind == MarkerKind::Building && !m.is_weak);
     let has_block = cluster.iter().any(|m| m.kind == MarkerKind::Block);
     let has_unit = cluster.iter().any(|m| m.kind == MarkerKind::Unit);
     let has_floor_door = cluster
@@ -2196,51 +2425,51 @@ fn qualify_and_extend(
     let has_postal = cluster.iter().any(|m| m.kind == MarkerKind::PostalCode);
     let has_city = cluster.iter().any(|m| m.kind == MarkerKind::DistrictCity);
     let has_en = cluster.iter().any(|m| m.kind == MarkerKind::EnglishStreet);
-    let has_non_short_anchor = cluster
-        .iter()
-        .any(|m| !m.is_short_abbrev && (m.is_street_or_nh() || m.kind == MarkerKind::Building));
+    let has_non_short_anchor = cluster.iter().any(|m| {
+        !m.is_short_abbrev && !m.is_weak && (m.is_street_or_nh() || m.kind == MarkerKind::Building)
+    });
 
     let qualified = if has_en {
         true
     } else if cluster.len() >= 2 {
-        if has_street_or_nh || has_building {
-            // Avoid matching bare `CD` / `SK` with only a random number; allow when paired with
-            // another marker or dot.
-            has_non_short_anchor
-                || cluster.iter().any(|m| {
-                    m.kind == MarkerKind::Unit
-                        || m.kind == MarkerKind::DistrictCity
-                        || m.kind == MarkerKind::PostalCode
-                })
-        } else if has_unit {
+        if has_unit
+            || (has_postal && has_city && has_adjacent_postal_city_matching(line, tokens, cluster))
+            || ((has_postal || has_city)
+                && (has_street_or_nh || has_building || has_block || has_floor_door))
+            || (has_floor_door && (has_street_or_nh || has_building || has_block))
+        {
             true
+        } else if (has_nh && has_street)
+            || (has_nh && has_building)
+            || (has_street && has_building)
+            || (has_building && has_block)
+        {
+            has_non_short_anchor
         } else if has_block || has_floor_door {
             // Reject `A Blok ... B Blok`, `Kat 3 ... Kat 4`, `Daire 12 ... Daire 15`, or
             // lowercase math `d: 3, k: 2`.
-            let has_cross_kind = cluster.iter().any(|m| m.kind == MarkerKind::Block)
-                && cluster
-                    .iter()
-                    .any(|m| m.kind == MarkerKind::FloorOrDoorUnit)
-                || has_postal
-                || has_city;
             let has_uppercase_kd_pair = cluster.iter().filter(|m| m.is_unit_like()).count() >= 2
                 && cluster
                     .iter()
                     .filter(|m| m.is_unit_like())
                     .any(|m| !m.is_lower_case)
                 && has_distinct_unit_prefixes(tokens, cluster);
-            has_cross_kind || has_uppercase_kd_pair
+            has_uppercase_kd_pair
         } else {
-            // Bare `PostalCode` + `DistrictCity` without street/building/unit: require adjacency.
-            has_postal && has_city && has_adjacent_postal_city(cluster)
+            false
         }
     } else {
-        // Single marker: accept only dotted/full street/neighborhood/building with a named prefix
-        // and a bare building number NOT followed by a lowercase prose word.
+        // Single marker: accept only non-weak dotted/full street/neighborhood/building with a
+        // named prefix and a bare building number NOT followed by a lowercase word or month name.
         let m = &cluster[0];
-        let eligible = (m.is_street_or_nh() || m.kind == MarkerKind::Building)
+        let full_tr_word = matches!(
+            tokens[m.tok_start].folded.as_str(),
+            "mahallesi" | "caddesi" | "sokagi" | "bulvari" | "apartmani" | "sitesi"
+        );
+        let eligible = !m.is_weak
+            && (m.is_street_or_nh() || m.kind == MarkerKind::Building)
             && !m.is_short_abbrev
-            && (m.has_dot || !m.is_lower_case);
+            && (m.has_dot || !m.is_lower_case || full_tr_word);
         eligible
             && has_prefix_name(line, tokens, m.tok_start, prev_covered_end)
             && bare_building_number_after(line, tokens, m, true).is_some()
@@ -2283,11 +2512,9 @@ fn qualify_and_extend(
         }
     }
 
-    // Extend over space-separated `District City` or bare `City` after a postal code / street.
-    if !has_city && (has_postal || has_street_or_nh || has_unit) {
-        if let Some((b_end, t_end)) =
-            trailing_city_after(line, tokens, byte_end, end_tok, has_postal)
-        {
+    // Extend over space-separated `District City` or bare `City` after a postal/street/unit.
+    if !has_city && (has_postal || has_street_or_nh || has_unit || has_building || has_floor_door) {
+        if let Some((b_end, t_end)) = trailing_city_after(line, tokens, byte_end, end_tok) {
             byte_end = b_end;
             end_tok = t_end;
         }
@@ -2321,13 +2548,21 @@ fn has_distinct_unit_prefixes(tokens: &[Word], cluster: &[Marker]) -> bool {
     false
 }
 
-fn has_adjacent_postal_city(cluster: &[Marker]) -> bool {
+fn has_adjacent_postal_city_matching(line: &str, tokens: &[Word], cluster: &[Marker]) -> bool {
     for pair in cluster.windows(2) {
         if pair[0].kind == MarkerKind::PostalCode
             && pair[1].kind == MarkerKind::DistrictCity
             && pair[1].tok_start <= pair[0].tok_end + 1
         {
-            return true;
+            let code_raw = &line[tokens[pair[0].tok_start].range.clone()];
+            let Ok(plate) = code_raw[..2].parse::<u8>() else {
+                continue;
+            };
+            let w1 = tokens[pair[1].tok_start].folded.as_str();
+            let w2 = tokens[pair[1].tok_start + 1].folded.as_str();
+            if province_code(w2) == Some(plate) || province_code(w1) == Some(plate) {
+                return true;
+            }
         }
     }
     false
@@ -2349,7 +2584,14 @@ fn has_prefix_name(
     let gap = &line[prev.range.end..tokens[marker_tok].range.start];
     let ok_gap = gap.chars().all(|c| c.is_whitespace() || c == '-')
         || (gap.trim() == "." && prev.folded.chars().all(|c| c.is_ascii_digit()));
-    ok_gap && is_name_or_ordinal(line, prev)
+    let full_tr_word = matches!(
+        tokens[marker_tok].folded.as_str(),
+        "mahallesi" | "caddesi" | "sokagi" | "bulvari" | "apartmani" | "sitesi"
+    );
+    let lower_ok = full_tr_word
+        && prev.folded.chars().count() >= 2
+        && prev.folded.chars().all(|c| c.is_alphabetic());
+    ok_gap && (is_name_or_ordinal(line, prev) || lower_ok)
 }
 
 fn trailing_city_after(
@@ -2357,15 +2599,14 @@ fn trailing_city_after(
     tokens: &[Word],
     byte_end: usize,
     end_tok: usize,
-    after_postal: bool,
 ) -> Option<(usize, usize)> {
     let t1 = tokens.get(end_tok)?;
     let gap1 = &line[byte_end..t1.range.start];
-    if !matches!(gap1.trim(), "" | ",") {
+    if !matches!(gap1.trim(), "" | "," | "/" | "-") {
         return None;
     }
-    // `34710 İstanbul`
-    if after_postal && is_province(&t1.folded) {
+    // `34710 İstanbul`, `Atatürk Bulvarı No: 45, Ankara`, `Bağdat Cad. No: 120 İstanbul`
+    if is_province(&t1.folded) {
         return Some((t1.range.end, end_tok + 1));
     }
     // `34710 Kadıköy İstanbul` or `Moda Cad. No: 12 Kadıköy İstanbul`
@@ -2378,7 +2619,7 @@ fn trailing_city_after(
         && t1.folded.chars().all(|c| c.is_alphabetic())
         && !PREFIX_STOPWORDS.contains(&t1.folded.as_str())
         && !UNIT_WORDS.contains(&t1.folded.as_str())
-        && (after_postal
+        && (gap2.trim() == "/"
             || line[t1.range.clone()]
                 .chars()
                 .next()
@@ -2431,7 +2672,8 @@ fn bare_building_number_after(
         }
     }
     // For single-marker bare numbers (`Moda Cad. 12`), reject if followed by a lowercase word
-    // (`Konut Sitesi 3 aşamadan oluşuyor`, `OSB 5 yeni fabrika açtı`).
+    // (`Konut Sitesi 3 aşamadan oluşuyor`, `OSB 5 yeni fabrika açtı`) or a Turkish month name
+    // (`Atatürk Cad. 29 Ekim`).
     if strict_end {
         if let Some(after) = tokens.get(tok_end) {
             let after_gap = &line[end..after.range.start];
@@ -2439,7 +2681,9 @@ fn bare_building_number_after(
                 .chars()
                 .next()
                 .is_some_and(char::is_lowercase);
-            if starts_lower && after_gap.chars().all(char::is_whitespace) {
+            if after_gap.chars().all(char::is_whitespace)
+                && (starts_lower || TURKISH_MONTHS.contains(&after.folded.as_str()))
+            {
                 return None;
             }
         }
@@ -2487,7 +2731,7 @@ fn extend_backward(
             num.range.start >= prev_covered_end && num.folded.chars().all(|c| c.is_ascii_digit())
         };
         let is_lower_name = marker_is_lower
-            && lower_taken < 2
+            && lower_taken < 3
             && first.is_some_and(char::is_lowercase)
             && prev_tok.folded.chars().count() >= 2
             && prev_tok.folded.chars().all(|c| c.is_alphabetic());
@@ -2512,12 +2756,16 @@ mod tests {
     fn provinces_table_is_strictly_sorted() {
         for pair in TURKISH_PROVINCES.windows(2) {
             assert!(
-                pair[0] < pair[1],
+                pair[0].0 < pair[1].0,
                 "TURKISH_PROVINCES out of order: {:?} >= {:?}",
                 pair[0],
                 pair[1]
             );
         }
+        assert_eq!(province_code("istanbul"), Some(34));
+        assert_eq!(province_code("ankara"), Some(6));
+        assert_eq!(province_code("izmir"), Some(35));
+        assert_eq!(province_code("bursa"), Some(16));
     }
 
     #[test]
