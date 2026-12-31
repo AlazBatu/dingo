@@ -25,21 +25,21 @@ static EMAILS: LazyLock<Regex> =
 
 static OBFUSCATED_EMAIL_PARENS: LazyLock<Regex> = LazyLock::new(|| {
     regex(
-        r"(?i)[\w.+%'-]*[\w+%-]\s*(?:[\(\[\{]\s*(?:at|et|@)\s*[\)\]\}]|@)\s*[\w-]+(?:\s*(?:[\(\[\{]\s*(?:nokta|dot|\.)\s*[\)\]\}]|\s+(?:nokta|dot)\s+|\.)\s*[\w-]+)+",
+        r"(?i)[\w.+%'-]*[\w+%-]\s*(?:[\(\[\{<]\s*(?:at|et|@)\s*[\)\]\}>]|@)\s*[\w-]+(?:\s*(?:[\(\[\{<]\s*(?:nokta|dot|\.)\s*[\)\]\}>]|\s+(?:nokta|dot)\s+|\.)\s*[\w-]+)+",
     )
 });
 
 static OBFUSCATED_EMAIL_WORDS: LazyLock<Regex> = LazyLock::new(|| {
     regex(
-        r"(?i)[\w.+%'-]*[\w+%-]\s+(?:at|et)\s+[\w-]+(?:\s*(?:[\(\[\{]\s*(?:nokta|dot|\.)\s*[\)\]\}]|\s+(?:nokta|dot)\s+|\.)\s*[\w-]+)*\s*(?:[\(\[\{]\s*(?:nokta|dot)\s*[\)\]\}]|\s+(?:nokta|dot)\s+)\s*[a-z]{2,10}\b",
+        r"(?i)[\w.+%'-]*[\w+%-]\s+(?:at|et)\s+[\w-]+(?:\s*(?:[\(\[\{<]\s*(?:nokta|dot|\.)\s*[\)\]\}>]|\s+(?:nokta|dot)\s+|\.)\s*[\w-]+)*(?:\s*(?:[\(\[\{<]\s*(?:nokta|dot)\s*[\)\]\}>]|\s+(?:nokta|dot)\s+)\s*[a-z]{2,15}(?:\.[a-z]{2,6}|\s+[a-z]{2})?\b|\.[a-z]{2,15}(?:\.[a-z]{2,6})?\b)",
     )
 });
 
 static EMAIL_AT_BRACKETED_RE: LazyLock<Regex> =
-    LazyLock::new(|| regex(r"\s*[\(\[\{]\s*(?:at|et|@)\s*[\)\]\}]\s*"));
+    LazyLock::new(|| regex(r"\s*[\(\[\{<]\s*(?:at|et|@)\s*[\)\]\}>]\s*"));
 
 static EMAIL_DOT_BRACKETED_RE: LazyLock<Regex> =
-    LazyLock::new(|| regex(r"\s*[\(\[\{]\s*(?:nokta|dot|\.)\s*[\)\]\}]\s*"));
+    LazyLock::new(|| regex(r"\s*[\(\[\{<]\s*(?:nokta|dot|\.)\s*[\)\]\}>]\s*"));
 
 static IPV4_RE: LazyLock<Regex> = LazyLock::new(|| {
     regex(r"\b(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}\b")
@@ -76,16 +76,16 @@ fn regex(pattern: &str) -> Regex {
 const NOT_PLATE_LETTERS: &[&str] = &[
     "AC", "AD", "ADT", "AG", "AGU", "AMP", "API", "APR", "ARA", "ATM", "AUG", "AVG", "AY", "BIC",
     "BIN", "BL", "BOX", "CD", "CEO", "CFO", "CLI", "CM", "CPU", "CRM", "CSV", "CTO", "CVC", "CVV",
-    "DA", "DB", "DC", "DEC", "DK", "DM", "DNS", "DOC", "DPI", "EKI", "ERP", "ETA", "EUR", "EYL",
-    "FAQ", "FEB", "FPS", "GB", "GBP", "GPU", "GR", "GUN", "HAZ", "HDD", "HF", "HP", "HR", "HZ",
-    "ID", "INV", "IP", "IT", "JAN", "JPG", "JUL", "JUN", "KAS", "KB", "KDV", "KG", "KM", "KOD",
-    "KPI", "KT", "KV", "KVA", "LAN", "LB", "LBS", "LOT", "LT", "MAH", "MAR", "MAX", "MB", "MH",
-    "MIN", "ML", "MLY", "MM", "MN", "MS", "MT", "MAY", "NIS", "NO", "NOV", "NUM", "OCA", "OCT",
-    "OK", "ORD", "OTP", "OTV", "OZ", "OZS", "PCS", "PDF", "PIN", "PK", "PM", "PNG", "PO", "POS",
-    "PPT", "PR", "PS", "PSI", "PT", "PX", "QTY", "RAM", "REF", "REV", "ROI", "RPM", "SA", "SDK",
-    "SEP", "SET", "SGK", "SK", "SKU", "SLA", "SMS", "SN", "SQL", "SS", "SSD", "SSH", "SSL", "ST",
-    "SUB", "SVG", "TAX", "TB", "TC", "TEM", "TL", "TLS", "TRY", "TV", "TXT", "URL", "USB", "USD",
-    "VA", "VAT", "VD", "VER", "VKN", "XLS", "XML", "YIL", "ZIP",
+    "DA", "DB", "DC", "DEC", "DK", "DM", "DNS", "DOC", "DPI", "DR", "EK", "EKI", "ERP", "ETA",
+    "EUR", "EYL", "FAQ", "FEB", "FK", "FPS", "GB", "GBP", "GPU", "GR", "GUN", "HAZ", "HDD", "HF",
+    "HP", "HR", "HZ", "ID", "INV", "IP", "IT", "JAN", "JPG", "JUL", "JUN", "KAS", "KB", "KDV",
+    "KG", "KM", "KOD", "KPI", "KT", "KV", "KVA", "LAN", "LB", "LBS", "LOT", "LT", "MAH", "MAR",
+    "MAX", "MB", "MD", "MH", "MIN", "ML", "MLY", "MM", "MN", "MS", "MT", "MAY", "NIS", "NO", "NOV",
+    "NUM", "OCA", "OCT", "OK", "ORD", "OTP", "OTV", "OZ", "OZS", "PCS", "PDF", "PIN", "PK", "PM",
+    "PNG", "PO", "POS", "PPT", "PR", "PS", "PSI", "PT", "PX", "QTY", "RAM", "REF", "REV", "ROI",
+    "RPM", "SA", "SDK", "SEP", "SET", "SF", "SGK", "SK", "SKU", "SLA", "SMS", "SN", "SQL", "SS",
+    "SSD", "SSH", "SSL", "ST", "SUB", "SVG", "TAX", "TB", "TC", "TEM", "TL", "TLS", "TRY", "TV",
+    "TXT", "URL", "USB", "USD", "VA", "VAT", "VD", "VER", "VKN", "XLS", "XML", "YIL", "ZIP",
 ];
 
 /// Words before a bare `x.x.x.x` that mark a software version or document clause, not an IP.
@@ -103,11 +103,187 @@ const NOT_PLATE_PREV_WORDS: &[&str] = &[
 
 /// Common email TLDs allowed when matching unbracketed `a et b nokta tld` obfuscated addresses.
 const COMMON_TLDS: &[&str] = &[
-    "ai", "app", "at", "au", "az", "be", "bg", "biz", "br", "ca", "cc", "ch", "cloud", "cn", "co",
-    "com", "de", "dev", "dk", "edu", "email", "es", "eu", "example", "fi", "fm", "fr", "gg", "gov",
-    "gr", "in", "info", "int", "io", "it", "jp", "kr", "local", "ly", "mail", "me", "mil", "net",
-    "nl", "no", "nz", "online", "org", "pl", "pro", "ro", "ru", "se", "site", "store", "tech",
-    "test", "to", "tr", "tv", "uk", "us", "xyz",
+    "academy",
+    "ae",
+    "aero",
+    "agency",
+    "ai",
+    "al",
+    "am",
+    "ankara",
+    "app",
+    "ar",
+    "asia",
+    "at",
+    "au",
+    "auto",
+    "az",
+    "ba",
+    "bank",
+    "be",
+    "bg",
+    "bh",
+    "biz",
+    "blog",
+    "br",
+    "by",
+    "ca",
+    "cat",
+    "cc",
+    "center",
+    "ch",
+    "cl",
+    "cloud",
+    "club",
+    "cn",
+    "co",
+    "com",
+    "company",
+    "consulting",
+    "coop",
+    "cy",
+    "cz",
+    "de",
+    "design",
+    "dev",
+    "digital",
+    "dk",
+    "dz",
+    "edu",
+    "ee",
+    "eg",
+    "email",
+    "energy",
+    "es",
+    "eu",
+    "example",
+    "fi",
+    "finance",
+    "fm",
+    "food",
+    "fr",
+    "ge",
+    "gg",
+    "global",
+    "gov",
+    "gr",
+    "group",
+    "health",
+    "hk",
+    "hotel",
+    "hr",
+    "hu",
+    "ie",
+    "il",
+    "in",
+    "info",
+    "insurance",
+    "int",
+    "io",
+    "istanbul",
+    "it",
+    "jobs",
+    "jo",
+    "jp",
+    "ke",
+    "kg",
+    "kr",
+    "kw",
+    "kz",
+    "law",
+    "lb",
+    "life",
+    "link",
+    "live",
+    "local",
+    "logistics",
+    "lt",
+    "lu",
+    "lv",
+    "ly",
+    "ma",
+    "mail",
+    "md",
+    "me",
+    "med",
+    "media",
+    "mil",
+    "mk",
+    "mobi",
+    "mt",
+    "mx",
+    "my",
+    "name",
+    "net",
+    "news",
+    "ng",
+    "nl",
+    "no",
+    "nz",
+    "om",
+    "online",
+    "org",
+    "page",
+    "ph",
+    "pl",
+    "press",
+    "pro",
+    "pt",
+    "qa",
+    "ro",
+    "rs",
+    "ru",
+    "sa",
+    "school",
+    "se",
+    "services",
+    "sg",
+    "shop",
+    "si",
+    "site",
+    "sk",
+    "software",
+    "solutions",
+    "space",
+    "store",
+    "studio",
+    "systems",
+    "team",
+    "tech",
+    "tel",
+    "test",
+    "th",
+    "tj",
+    "tm",
+    "tn",
+    "to",
+    "today",
+    "tr",
+    "travel",
+    "tv",
+    "tw",
+    "ua",
+    "uk",
+    "us",
+    "uz",
+    "vn",
+    "wiki",
+    "work",
+    "world",
+    "xyz",
+    "za",
+    "zone",
+];
+
+/// Turkish words that follow `et` in prose (`kontrol et`, `dikkat et`, etc.) rather than an email local-part.
+const TR_LIGHT_VERB_PREFIXES: &[&str] = &[
+    "beyan", "dahil", "devam", "dikkat", "fark", "hareket", "haric", "hitap", "iade", "icra",
+    "ifade", "ihlal", "ihmal", "ikame", "ikna", "ilan", "imal", "imha", "imza", "intikal", "iptal",
+    "isaret", "istifa", "itiraz", "izah", "kabul", "kayit", "kontrol", "merak", "mesgul",
+    "muayene", "muhafaza", "not", "onay", "red", "rica", "sevk", "sohbet", "soz", "tabi",
+    "tahakkuk", "tahliye", "tahmin", "takip", "talep", "tamir", "tarif", "tasdik", "tavsiye",
+    "tayin", "teblig", "tedarik", "teklif", "tercih", "terk", "tesekkur", "teslim", "tespit",
+    "teyit", "yardim", "ziyaret",
 ];
 
 /// Words that mark an amount, quantity or time unit rather than an identifier.
@@ -391,32 +567,76 @@ fn email_spans(text: &str, add: &mut impl FnMut(Range<usize>, &str)) {
             add(found.range(), EMAIL);
         }
     }
-    if text.contains(['(', '[', '{', '@']) {
+    if text.contains(['(', '[', '{', '<', '@']) {
         for found in OBFUSCATED_EMAIL_PARENS.find_iter(text) {
             add(found.range(), EMAIL);
         }
     }
     if text.contains(' ') {
         for found in OBFUSCATED_EMAIL_WORDS.find_iter(text) {
-            let matched = found.as_str();
-            // Reject when the trailing "at"/"et" was only Turkish prose rather than a real address.
-            if matched.split_whitespace().count() < 4 {
-                continue;
+            if let Some(range) = obfuscated_email_word_range(text, found) {
+                add(range, EMAIL);
             }
-            let has_bracketed = matched.contains(['(', '[', '{']);
-            if !has_bracketed {
-                let last_word = matched
-                    .split_whitespace()
-                    .next_back()
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                if !COMMON_TLDS.contains(&last_word.as_str()) {
-                    continue;
-                }
-            }
-            add(found.range(), EMAIL);
         }
     }
+}
+
+fn obfuscated_email_word_range(text: &str, found: regex::Match<'_>) -> Option<Range<usize>> {
+    let matched = found.as_str();
+    let has_dot_tld = matched.contains('.')
+        && matched
+            .rsplit('.')
+            .next()
+            .is_some_and(|t| COMMON_TLDS.contains(&t.to_ascii_lowercase().as_str()));
+    let has_bracketed = matched.contains(['(', '[', '{', '<']);
+    let mut words: Vec<&str> = matched.split_whitespace().collect();
+    if !has_dot_tld && words.len() < 4 {
+        return None;
+    }
+    // Trim a trailing 2-letter prose word (like `ve` or `bu`) if `nokta com` was followed by it.
+    let mut end = found.end();
+    if words.len() >= 6 && !has_bracketed && !matched.contains('.') {
+        let tail = words[words.len() - 1].to_ascii_lowercase();
+        let prev_tail = words[words.len() - 2].to_ascii_lowercase();
+        if prev_tail != "nokta"
+            && prev_tail != "dot"
+            && (!matches!(
+                prev_tail.as_str(),
+                "com" | "org" | "net" | "edu" | "gov" | "co" | "ac" | "biz" | "info"
+            ) || matches!(
+                tail.as_str(),
+                "ve" | "bu" | "su" | "da" | "de" | "mi" | "ki" | "en" | "az" | "ek"
+            ))
+            && matched.ends_with(words[words.len() - 1])
+        {
+            end = found.end() - words[words.len() - 1].len();
+            while end > found.start() && text.as_bytes()[end - 1].is_ascii_whitespace() {
+                end -= 1;
+            }
+            words.pop();
+        }
+    }
+    if !has_bracketed {
+        // Reject Turkish compound verb phrases (`kontrol et ...`).
+        let is_tr_et = words.len() >= 2
+            && words[1].eq_ignore_ascii_case("et")
+            && TR_LIGHT_VERB_PREFIXES.contains(&fold::loose(words[0]).as_str());
+        if is_tr_et {
+            return None;
+        }
+        let last_tok = words
+            .last()
+            .copied()
+            .unwrap_or("")
+            .rsplit('.')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !COMMON_TLDS.contains(&last_tok.as_str()) {
+            return None;
+        }
+    }
+    Some(found.start()..end)
 }
 
 fn canonical_email(value: &str) -> String {
@@ -1485,7 +1705,8 @@ fn clue_spans(text: &str, tokens: &[Word], add: &mut impl FnMut(Range<usize>, &s
             .map_or(clue_end, |_| clue_end + 1);
         let value_start = skip_connector(text, after_dot);
         let between = &text[clue_end..value_start];
-        let has_colon_or_eq = between.contains(':') || between.contains('=');
+        let has_colon_or_eq =
+            between.contains(':') || between.contains('=') || between.contains('#');
         // Reject clues separated from the next sentence by newline gap or sentence-ending period.
         let prev_breaks = between.contains('\n') && between.matches('\n').count() > 1;
         if prev_breaks {
@@ -1677,23 +1898,71 @@ fn match_post_clue(text: &str, tokens: &[Word], i: usize) -> Option<(ClueKind, u
         return Some((ClueKind::Mac, i + 2));
     }
 
-    // `numaralı|nolu|no'lu|sayılı|kodlu <noun>` forms.
+    // `numaralı|nolu|no'lu|sayılı|kodlu (<modifier>)? <noun>` forms.
     if let Some(num_len) = match_numarali_at(text, tokens, i) {
-        let noun_idx = i + num_len;
-        let noun = tokens.get(noun_idx)?.folded.as_str();
-        let noun2 = tokens
-            .get(noun_idx + 1)
+        let first_idx = i + num_len;
+        let first = tokens.get(first_idx)?.folded.as_str();
+        let second = tokens
+            .get(first_idx + 1)
             .map(|t| t.folded.as_str())
             .unwrap_or("");
-        if matches!(noun, "kredi" | "banka") && is_tr_form(noun2, "kart") {
-            return Some((ClueKind::Card, noun_idx + 2));
+        if matches!(first, "kredi" | "banka") && is_tr_form(second, "kart") {
+            return Some((ClueKind::Card, first_idx + 2));
         }
-        if noun == "cep" && (is_tr_form(noun2, "telefon") || noun2 == "tel") {
-            return Some((ClueKind::Phone, noun_idx + 2));
+        if first == "cep" && (is_tr_form(second, "telefon") || second == "tel") {
+            return Some((ClueKind::Phone, first_idx + 2));
         }
-        if noun == "cari" && is_tr_form(noun2, "hesap") {
-            return Some((ClueKind::AccountNo, noun_idx + 2));
+        if first == "cari" && is_tr_form(second, "hesap") {
+            return Some((ClueKind::AccountNo, first_idx + 2));
         }
+        let is_domain_modifier = matches!(
+            first,
+            "hizmet"
+                | "kira"
+                | "tedarik"
+                | "cerceve"
+                | "gizlilik"
+                | "bakim"
+                | "satis"
+                | "alim"
+                | "is"
+                | "lisans"
+                | "abonelik"
+                | "ortaklik"
+                | "ana"
+                | "ek"
+                | "danismanlik"
+                | "tasima"
+                | "lojistik"
+                | "uretim"
+                | "bayilik"
+                | "kredi"
+                | "sigorta"
+                | "garanti"
+                | "destek"
+                | "yazilim"
+                | "isbirligi"
+                | "kurumsal"
+                | "bireysel"
+                | "kasko"
+                | "trafik"
+                | "saglik"
+                | "konut"
+                | "hayat"
+                | "dask"
+                | "banka"
+                | "vadesiz"
+                | "vadeli"
+                | "ticari"
+                | "doviz"
+                | "yurtici"
+                | "yurtdisi"
+        );
+        let (noun_idx, noun) = if is_domain_modifier && !second.is_empty() {
+            (first_idx + 1, second)
+        } else {
+            (first_idx, first)
+        };
         if is_tr_form(noun, "hesap")
             && i > 0
             && matches!(
@@ -1703,46 +1972,47 @@ fn match_post_clue(text: &str, tokens: &[Word], i: usize) -> Option<(ClueKind, u
         {
             return None;
         }
-        let kind = if is_tr_form(noun, "sozlesme") || noun == "contract" {
-            Some(ClueKind::ContractNo)
-        } else if is_tr_form(noun, "musteri")
-            || is_tr_form(noun, "abone")
-            || is_tr_form(noun, "uye")
-            || is_tr_form(noun, "cari")
-            || noun == "customer"
-        {
-            Some(ClueKind::CustomerNo)
-        } else if is_tr_form(noun, "police") || noun == "policy" {
-            Some(ClueKind::PolicyNo)
-        } else if is_tr_form(noun, "siparis") || noun == "order" {
-            Some(ClueKind::OrderNo)
-        } else if is_tr_form(noun, "hesap") || noun == "account" {
-            Some(ClueKind::AccountNo)
-        } else if is_tr_form(noun, "sicil")
-            || is_tr_form(noun, "personel")
-            || is_short_clue(noun, "sgk")
-            || is_short_clue(noun, "mersis")
-        {
-            Some(ClueKind::RegistryNo)
-        } else if is_tr_form(noun, "kart") || noun == "card" {
-            Some(ClueKind::Card)
-        } else if is_tr_form(noun, "iban") {
-            Some(ClueKind::Iban)
-        } else if is_tr_form(noun, "telefon")
-            || is_short_clue(noun, "tel")
-            || is_short_clue(noun, "gsm")
-            || is_tr_form(noun, "hat")
-        {
-            Some(ClueKind::Phone)
-        } else if is_tr_form(noun, "pasaport") || noun == "passport" {
-            Some(ClueKind::Passport)
-        } else if is_short_clue(noun, "imei") {
-            Some(ClueKind::Imei)
-        } else if is_tr_form(noun, "sasi") || is_tr_form(noun, "sase") {
-            Some(ClueKind::Vin)
-        } else {
-            None
-        };
+        let kind =
+            if is_tr_form(noun, "sozlesme") || is_tr_form(noun, "mukavele") || noun == "contract" {
+                Some(ClueKind::ContractNo)
+            } else if is_tr_form(noun, "musteri")
+                || is_tr_form(noun, "abone")
+                || is_tr_form(noun, "uye")
+                || is_tr_form(noun, "cari")
+                || noun == "customer"
+            {
+                Some(ClueKind::CustomerNo)
+            } else if is_tr_form(noun, "police") || noun == "policy" {
+                Some(ClueKind::PolicyNo)
+            } else if is_tr_form(noun, "siparis") || noun == "order" {
+                Some(ClueKind::OrderNo)
+            } else if is_tr_form(noun, "hesap") || noun == "account" {
+                Some(ClueKind::AccountNo)
+            } else if is_tr_form(noun, "sicil")
+                || is_tr_form(noun, "personel")
+                || is_short_clue(noun, "sgk")
+                || is_short_clue(noun, "mersis")
+            {
+                Some(ClueKind::RegistryNo)
+            } else if is_tr_form(noun, "kart") || noun == "card" {
+                Some(ClueKind::Card)
+            } else if is_tr_form(noun, "iban") {
+                Some(ClueKind::Iban)
+            } else if is_tr_form(noun, "telefon")
+                || is_short_clue(noun, "tel")
+                || is_short_clue(noun, "gsm")
+                || is_tr_form(noun, "hat")
+            {
+                Some(ClueKind::Phone)
+            } else if is_tr_form(noun, "pasaport") || noun == "passport" {
+                Some(ClueKind::Passport)
+            } else if is_short_clue(noun, "imei") {
+                Some(ClueKind::Imei)
+            } else if is_tr_form(noun, "sasi") || is_tr_form(noun, "sase") {
+                Some(ClueKind::Vin)
+            } else {
+                None
+            };
         if let Some(k) = kind {
             return Some((k, noun_idx + 1));
         }
@@ -2372,6 +2642,12 @@ fn skip_fillers(
             idx += 1;
             continue;
         }
+        if matches!(w, "kayit" | "dosya" | "belge" | "evrak" | "takip")
+            && tokens.get(idx + 1).is_some_and(|n| is_no_filler(&n.folded))
+        {
+            idx += 1;
+            continue;
+        }
         if is_no_filler(w) || (allow_addr && is_addr_filler(w)) {
             had_no = true;
             idx += 1;
@@ -2473,7 +2749,12 @@ fn match_clue(text: &str, tokens: &[Word], i: usize) -> Option<(ClueKind, usize,
         {
             (ClueKind::CustomerNo, 1, false, true)
         }
-        (a, _, _, _) if is_tr_form(a, "sozlesme") || a == "contract" => {
+        (a, _, _, _)
+            if is_tr_form(a, "sozlesme")
+                || is_tr_form(a, "mukavele")
+                || is_short_clue(a, "sozl")
+                || a == "contract" =>
+        {
             (ClueKind::ContractNo, 1, false, true)
         }
         (a, _, _, _) if is_tr_form(a, "police") || a == "policy" => {
@@ -2562,6 +2843,26 @@ fn read_clue_value(
         if kind == ClueKind::Card {
             return read_digit_value(text, start, 12, 19, false)
                 .or_else(|| read_word_value(text, tokens, tok_idx, 5, 10, 20));
+        }
+        if matches!(
+            kind,
+            ClueKind::CustomerNo
+                | ClueKind::ContractNo
+                | ClueKind::PolicyNo
+                | ClueKind::OrderNo
+                | ClueKind::AccountNo
+                | ClueKind::RegistryNo
+        ) {
+            // Allow unmistakable structured codes even without `No` or `:` (e.g. `Sözleşme SZ-2026/0412`).
+            if let Some(range) = read_id_value(text, start, false, false) {
+                let s = &text[range.clone()];
+                let has_upper = s.chars().any(|c| c.is_ascii_uppercase());
+                let digit_count = s.chars().filter(|c| ascii_digit(*c).is_some()).count();
+                let has_sep = s.contains(['-', '/', '_']);
+                if has_upper && digit_count >= 2 && (has_sep || s.len() >= 6) {
+                    return Some(range);
+                }
+            }
         }
         return None;
     }
@@ -2809,14 +3110,17 @@ fn bounded_prefix(text: &str, max_bytes: usize) -> &str {
 
 fn read_email_clue_value(text: &str, start: usize) -> Option<Range<usize>> {
     let rest = bounded_prefix(&text[start..], 256);
-    for re in [
-        &*EMAILS,
-        &*OBFUSCATED_EMAIL_PARENS,
-        &*OBFUSCATED_EMAIL_WORDS,
-    ] {
+    for re in [&*EMAILS, &*OBFUSCATED_EMAIL_PARENS] {
         if let Some(m) = re.find(rest) {
             if m.start() == 0 {
                 return Some(start..start + m.end());
+            }
+        }
+    }
+    if let Some(m) = OBFUSCATED_EMAIL_WORDS.find(rest) {
+        if m.start() == 0 {
+            if let Some(range) = obfuscated_email_word_range(rest, m) {
+                return Some(start + range.start..start + range.end);
             }
         }
     }
@@ -3184,6 +3488,27 @@ fn read_id_value(
     if letters == 0 && followed_by_unit(text, end) {
         return None;
     }
+    // Reject formatted decimal amounts like `Sözleşme: 12.500,00` without `no`/`kodu`.
+    if letters == 0 && !has_no_word {
+        if let Some(after_comma) = text[end..].strip_prefix(',') {
+            let dec = after_comma.bytes().take_while(u8::is_ascii_digit).count();
+            if dec == 2
+                && after_comma
+                    .as_bytes()
+                    .get(2)
+                    .is_none_or(|b| !b.is_ascii_alphanumeric())
+            {
+                return None;
+            }
+        }
+    }
+    // Reject bare counts followed by a prose sentence when no `no`/`kodu` word was used (`Müşteri: 1500 aktif kullanıcı`).
+    if letters == 0 && !has_no_word && digits <= 4 && !slice.contains(['-', '/', '_', '.']) {
+        let after = text[end..].trim_start_matches([' ', '\t', '\u{a0}']);
+        if after.chars().next().is_some_and(char::is_lowercase) {
+            return None;
+        }
+    }
     // Reject bare Turkish years like `2025` or `2026` unless introduced by `no`/`kodu`/`numarası`.
     if (!has_colon_or_eq || !has_no_word)
         && digits == 4
@@ -3271,22 +3596,29 @@ fn read_password_clue_value(
     // Reject common Turkish prose words after `şifre:` / `parola:` when they lack password markers.
     const PASSWORD_PROSE_WORDS: &[&str] = &[
         "aktif",
+        "ardisik",
         "belirleme",
         "belirlenmeli",
         "belirlenmelidir",
         "bos",
+        "buyuk",
         "degisim",
         "degisimi",
+        "degistirildi",
         "degistirme",
         "degistirilmeli",
         "degistirilmelidir",
+        "duzenli",
+        "eski",
         "gecerli",
         "gecersiz",
         "gerekli",
         "gereklidir",
         "girilmedi",
         "giriniz",
+        "gonderildi",
         "guclu",
+        "guncellendi",
         "guncellenmeli",
         "guncellenmelidir",
         "guvenli",
@@ -3298,26 +3630,38 @@ fn read_password_clue_value(
         "iptal",
         "karmasik",
         "kayip",
+        "kimseyle",
+        "kisa",
+        "kucuk",
         "kullanici",
         "kullanilabilir",
         "kullanilamaz",
         "kural",
         "kurallari",
         "mutlaka",
+        "olusturuldu",
         "otomatik",
+        "ozel",
         "pasif",
         "paylasilmamalidir",
         "paylasmayin",
         "paylasmayiniz",
         "politika",
         "politikasi",
+        "rakam",
         "saklamayin",
         "saklamayiniz",
         "sifirlama",
+        "sifirlandi",
         "sistem",
+        "tanimlandi",
         "tanimli",
+        "tekrar",
         "unutuldu",
+        "unutuldugunda",
         "unuttum",
+        "uzun",
+        "yeni",
         "yeniden",
         "yenileme",
         "yok",
@@ -3331,6 +3675,16 @@ fn read_password_clue_value(
         let folded = fold::loose(token);
         if PASSWORD_PROSE_WORDS.contains(&folded.as_str()) {
             return None;
+        }
+        // A plain word followed by more lowercase Turkish prose on the same line (without `=`)
+        // is a policy sentence (e.g. `Şifre: büyük harf içermelidir`), not a secret value.
+        let is_eq = text[..start].trim_end().ends_with('=');
+        if !is_eq {
+            let line_rest = &text[start + token.len()..];
+            let next_non_ws = line_rest.trim_start_matches([' ', '\t', '\u{a0}']);
+            if next_non_ws.chars().next().is_some_and(char::is_lowercase) {
+                return None;
+            }
         }
     }
     if has_colon_or_eq || has_digit || has_symbol || has_mixed_upper {

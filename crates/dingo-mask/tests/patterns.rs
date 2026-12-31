@@ -611,3 +611,84 @@ Kod listesinde 05MAY26 ve 15 MAY 202 yer alır.
     let masked = desk.text("masked/a.txt");
     assert_eq!(masked, text, "date false positive found:\n{masked}");
 }
+
+#[test]
+fn real_contract_codes_and_obfuscated_emails_are_masked() {
+    let desk = Desk::new(RULES);
+    let text = "\
+Sözleşme SZ-2026/0412 kapsamında işlem yapıldı.
+Sözleşme 2026-KRM-0089 yenilendi.
+Sözleşme Kayıt No: SZ-2026-0912
+Sözleşme Dosya No: DS-2026/441
+Sözleşme Belge No: BLG-2026-007
+Sözl. No: SZL-2026-123
+Sözleşme #SZ-2026/0555
+Müşteri MST-88412 aradı.
+Poliçe POL/2026-991 iptal edildi.
+Sipariş SIP-2026-0041 kargoya verildi.
+SZ-2026-0412 nolu hizmet sözleşmesi imzalandı.
+SZ-2026-0777 numaralı kira sözleşmesi yenilendi.
+POL/2026-991 nolu kasko poliçesi onaylandı.
+1234-887766 nolu vadesiz hesap açıldı.
+MST-88412 nolu kurumsal müşteri kaydı güncellendi.
+E-posta: selcen at ornek.com
+İletişim: ali et firma.com.tr
+Mail: ayse at sirket nokta com.tr
+Mail: can at firma nokta com tr
+Mail: mert at ajans nokta com ve diğerleri
+Mail: deniz at ornek nokta shop
+Mail: ece <at> ornek <dot> com
+";
+    desk.write("real/a.txt", text);
+    desk.mask();
+    let masked = desk.text("masked/a.txt");
+    for leaked in [
+        "SZ-2026/0412",
+        "2026-KRM-0089",
+        "SZ-2026-0912",
+        "DS-2026/441",
+        "BLG-2026-007",
+        "SZL-2026-123",
+        "SZ-2026/0555",
+        "MST-88412",
+        "POL/2026-991",
+        "SIP-2026-0041",
+        "SZ-2026-0777",
+        "1234-887766",
+        "selcen at ornek.com",
+        "ali et firma.com.tr",
+        "ayse at sirket nokta com.tr",
+        "can at firma nokta com tr",
+        "mert at ajans nokta com",
+        "deniz at ornek nokta shop",
+        "ece <at> ornek <dot> com",
+        ".tr",
+    ] {
+        assert!(!masked.contains(leaked), "leaked {leaked} in:\n{masked}");
+    }
+    assert!(masked.contains(" ve diğerleri"), "{masked}");
+    assert!(masked.contains("nolu hizmet sözleşmesi"), "{masked}");
+    assert!(masked.contains("numaralı kira sözleşmesi"), "{masked}");
+    assert!(masked.contains("nolu kasko poliçesi"), "{masked}");
+    assert_round_trip(&desk);
+}
+
+#[test]
+fn policy_sentences_counts_and_annex_codes_stay_open() {
+    let desk = Desk::new(RULES);
+    let text = "\
+Müşteri: 1500 aktif kullanıcı ve 2500 kayıtlı üye bulunmaktadır.
+Sipariş: 450 toplam işlem, Sözleşme: 300 aktif kayıt mevcuttur.
+Sözleşme: 12.500,00 tutarlı teklif değerlendirildi.
+Şifre: büyük harf ve rakam içermelidir.
+Şifre: düzenli olarak değiştirilmelidir.
+Şifre: uzun ve karmaşık olmalıdır.
+Şifre: güncellendi.
+Ek belgeler 01 EK 2026 ve 05 DR 1234 ile 10 MD 2026 satırlarında yer alır.
+Kontrol et bir nokta daha var; 2026 sayılı kanun incelendi.
+";
+    desk.write("real/a.txt", text);
+    desk.mask();
+    let masked = desk.text("masked/a.txt");
+    assert_eq!(masked, text, "clean prose false positive:\n{masked}");
+}
