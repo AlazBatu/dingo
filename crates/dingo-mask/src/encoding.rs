@@ -173,5 +173,22 @@ fn is_turkish_text(text: &str) -> bool {
 }
 
 fn is_latin_letter(c: char) -> bool {
-    c.is_alphabetic() && matches!(c, '\u{00C0}'..='\u{024F}' | '\u{1E00}'..='\u{1EFF}')
+    c.is_alphabetic()
+        && matches!(
+            c,
+            '\u{00C0}'..='\u{02AF}'
+                | '\u{1E00}'..='\u{1EFF}'
+                | '\u{2071}'
+                | '\u{207F}'
+                | '\u{2090}'..='\u{209C}'
+                | '\u{2184}'
+                | '\u{2C60}'..='\u{2C7F}'
+                | '\u{A720}'..='\u{A7FF}'
+                | '\u{AB30}'..='\u{AB6F}'
+                | '\u{FB00}'..='\u{FB06}'
+                | '\u{FF21}'..='\u{FF3A}'
+                | '\u{FF41}'..='\u{FF5A}'
+                | '\u{10780}'..='\u{107BF}'
+                | '\u{1DF00}'..='\u{1DFFF}'
+        )
 }

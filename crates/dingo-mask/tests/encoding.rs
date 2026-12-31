@@ -333,6 +333,11 @@ fn ambiguous_utf8_and_foreign_single_byte_encodings_are_refused() {
     desk.write("real/ok.txt", "temiz");
     desk.write("real/ru_utf8.txt", "Дмитрий Владимир Борис Григорий\n");
     desk.write("real/mixed_tr_ru.txt", "Şükrü Иван В.\n");
+    desk.write("real/latin_ext_c.txt", "Ⱡ\n");
+    desk.write("real/latin_sub.txt", "xₑ\n");
+    desk.write("real/latin_az.txt", "Məmmədov DAРgeldi\n");
+    desk.write("real/latin_ligature.txt", "ﬁyat DAРgeldi\n");
+    desk.write("real/latin_fullwidth.txt", "ＡＢＣ DAРgeldi\n");
     let refused_files: &[(&str, &[u8])] = &[
         // Ambiguous valid-UTF-8 vs Turkish Windows-1254.
         ("amb_i.txt", b"AL\xdd\x92nin"),
@@ -374,7 +379,16 @@ fn ambiguous_utf8_and_foreign_single_byte_encodings_are_refused() {
     let said = printed(&desk.run(&["mask", "real", "masked"]), 3);
     assert_eq!(
         desk.files("masked"),
-        ["mixed_tr_ru.txt", "ok.txt", "ru_utf8.txt"]
+        [
+            "latin_az.txt",
+            "latin_ext_c.txt",
+            "latin_fullwidth.txt",
+            "latin_ligature.txt",
+            "latin_sub.txt",
+            "mixed_tr_ru.txt",
+            "ok.txt",
+            "ru_utf8.txt",
+        ]
     );
     for (name, _) in refused_files {
         assert!(
