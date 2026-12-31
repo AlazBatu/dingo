@@ -7,6 +7,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 
 use super::files::{self, Hashes};
@@ -51,6 +52,10 @@ pub(super) struct Record {
     /// New files that could not be added, with content hash and plain-word reason.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub not_added: BTreeMap<String, NotAdded>,
+    /// Builds of late December 2026 wrote the state of a batch here. It is read over, and gone
+    /// with the next save.
+    #[serde(default, rename = "adding", skip_serializing)]
+    _adding: Option<IgnoredAny>,
 }
 
 /// Why a new file with this exact content hash could not be added.
@@ -129,6 +134,7 @@ impl Record {
             results: None,
             placing: None,
             not_added: BTreeMap::new(),
+            _adding: None,
         })
     }
 

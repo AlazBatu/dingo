@@ -2170,7 +2170,7 @@ fn private_added_endpoint_handles_ready_waiting_incomplete_and_mixed_states() {
 
 #[cfg(target_os = "macos")]
 #[test]
-fn stale_waiting_answer_is_refused_with_conflict_and_new_questions() {
+fn stale_waiting_answer_is_refused_without_names_and_the_new_questions_are_fetched() {
     let desk = PrepDesk::new(&[("notlar.md", "Ayşe Yılmaz aradı.\n")]);
     let (session, _work, _code) = start_private_session_for_added(&desk);
 
@@ -2244,15 +2244,22 @@ fn stale_waiting_answer_is_refused_with_conflict_and_new_questions() {
         let (status, reply) =
             crate::web::local_request_raw(&desk.data, "POST", path, Some(&body)).unwrap();
         assert_eq!(status, 409, "{path}: {reply}");
-        assert!(reply.get("error").is_some(), "{path}: {reply}");
-        assert_eq!(reply["state"], "waiting", "{path}: {reply}");
-        assert!(reply.get("ready").is_none(), "{path}: {reply}");
-        assert_ne!(
-            reply["pending_version"].as_str(),
-            Some(old_version.as_str()),
-            "{path}: {reply}"
-        );
-        assert!(reply["pending"].is_object(), "{path}: {reply}");
+        let mut keys: Vec<_> = reply.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(keys, ["code", "error"], "{path}: {reply}");
+        assert_eq!(reply["code"], "questions_changed", "{path}");
+        let text = reply.to_string();
+        for name in [
+            "ek.csv",
+            "mektup",
+            "Sorumlu",
+            "YeniBaslik",
+            "Caner",
+            "Demir",
+            "Ayşe",
+        ] {
+            assert!(!text.contains(name), "{path}: {text}");
+        }
     }
 
     assert_eq!(fs::read(vault_dir.join("rules.toml")).ok(), rules_before);
@@ -2261,4 +2268,26 @@ fn stale_waiting_answer_is_refused_with_conflict_and_new_questions() {
         settings_before
     );
     assert_eq!(fs::read(vault_dir.join("vault")).unwrap(), vault_before);
+
+    // The page reads the new questions, and an answer to those is taken.
+    let fresh = desk
+        .post("/api/private/added", json!({"session": session}))
+        .unwrap();
+    assert_eq!(fresh["state"], "waiting");
+    let version = fresh["pending_version"].as_str().unwrap();
+    assert_ne!(version, old_version);
+    assert!(fresh["pending"].to_string().contains("YeniBaslik"));
+    let (status, reply) = crate::web::local_request_raw(
+        &desk.data,
+        "POST",
+        "/api/private/names",
+        Some(&json!({
+            "session": session,
+            "folder": desk.real,
+            "answers": [{"name": "Caner Demir", "answer": "person"}],
+            "pending_version": version,
+        })),
+    )
+    .unwrap();
+    assert_eq!(status, 200, "{reply}");
 }

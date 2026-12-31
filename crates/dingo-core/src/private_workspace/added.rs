@@ -140,6 +140,17 @@ enum MaskOutcome {
     NotAdded(String),
 }
 
+/// What every file of one call is masked and placed with.
+struct Desk<'a> {
+    path: &'a Path,
+    work: &'a Path,
+    staging: &'a Path,
+    waiting_src: &'a Path,
+    vault_file: &'a Path,
+    rules: &'a Rules,
+    rules_toml: &'a String,
+}
+
 impl PrivateWorkspaces {
     /// Looks for files in the real folder that were not in `originals`, masks ready ones in
     /// staging using this folder's vault and rules, and links them into the copy one at a time
@@ -207,170 +218,34 @@ impl PrivateWorkspaces {
         };
         let mut waiting_hashes = Vec::new();
 
-        for entry in candidates {
-            if let Some(remembered) = record.not_added.get(&entry.name).cloned() {
-                match files::hash(&entry.path) {
-                    Ok(now) if now == remembered.hash => {
-                        added.not_added.push((entry.name, remembered.why));
-                        continue;
-                    }
-                    Ok(_) => {}
-                    Err(_) => {
-                        forget_not_added(path, record, &entry.name)?;
-                        added
-                            .not_added
-                            .push((entry.name, "it cannot be read".to_owned()));
-                        added.has_new_not_added = true;
-                        continue;
-                    }
-                }
-            }
-
-            let one_dir = staging.join("one");
-            files::remove(&one_dir)?;
-            let one_src = one_dir.join("src");
-            let one_trial_out = one_dir.join("trial");
-            let one_real_out = one_dir.join("real");
-            let one_trial_vault = one_dir.join("vault");
-            let staged_src = one_src.join(&entry.name);
-
-            match files::copy(&entry.path, &staged_src) {
-                Ok(()) => {}
-                Err(err) if err.kind() == ErrorKind::PermissionDenied => {
-                    forget_not_added(path, record, &entry.name)?;
-                    added
-                        .not_added
-                        .push((entry.name, "it cannot be read".to_owned()));
-                    added.has_new_not_added = true;
-                    continue;
-                }
-                Err(_) => {
-                    forget_not_added(path, record, &entry.name)?;
-                    added
-                        .not_added
-                        .push((entry.name, "it could not be copied to staging".to_owned()));
-                    added.has_new_not_added = true;
-                    continue;
-                }
-            }
-            let original_hash = match files::hash(&staged_src) {
-                Ok(hash) => hash,
-                Err(_) => {
-                    forget_not_added(path, record, &entry.name)?;
-                    added
-                        .not_added
-                        .push((entry.name, "it cannot be read".to_owned()));
-                    added.has_new_not_added = true;
-                    continue;
-                }
-            };
-
-            let questions = self.questions(&one_src, &rules, &record.vault)?;
-            if !questions.are_answered() {
-                forget_not_added(path, record, &entry.name)?;
-                files::copy(&staged_src, &waiting_src.join(&entry.name))?;
-                waiting_hashes.push((entry.name.clone(), original_hash));
-                added.waiting.push(entry.name);
-                continue;
-            }
-            if questions
-                .columns
-                .left_out
-                .iter()
-                .any(|one| one == &entry.name)
-            {
-                let why = "this file is not copied".to_owned();
-                remember_not_added(path, record, &entry.name, &original_hash, &why)?;
-                added.not_added.push((entry.name, why));
+        let desk = Desk {
+            path,
+            work,
+            staging,
+            waiting_src: &waiting_src,
+            vault_file: &vault_file,
+            rules: &rules,
+            rules_toml: &rules_toml,
+        };
+        let mut candidates = candidates.into_iter();
+        while let Some(entry) = candidates.next() {
+            let name = entry.name.clone();
+            let done = self.place_one(&desk, record, entry, &mut added, &mut waiting_hashes);
+            let Err(why) = done else { continue };
+            // What came in before stays in the copy. This file is tried again in the next turn.
+            let settled = settle_placing(path, work, record);
+            if record.originals.contains_key(&name) {
+                added.added.push(name);
+            } else {
+                added.not_added.push((name, why.to_string()));
                 added.has_new_not_added = true;
-                continue;
             }
-            if let Some(refused) = questions.columns.refused.first() {
-                remember_not_added(path, record, &entry.name, &original_hash, &refused.why)?;
-                added.not_added.push((entry.name, refused.why.clone()));
-                added.has_new_not_added = true;
-                continue;
-            }
-
-            // Trial mask first with a copy of the vault so waiting or colliding files never change
-            // the real vault.
-            files::copy(&vault_file, &one_trial_vault)?;
-            let mut trial_vault = Vault::open_to_write(&one_trial_vault, &self.keys)?;
-            let trial = mask_one(&one_src, &one_trial_out, &rules, &mut trial_vault, work)?;
-            drop(trial_vault);
-            match trial {
-                MaskOutcome::Waiting => {
-                    forget_not_added(path, record, &entry.name)?;
-                    files::copy(&staged_src, &waiting_src.join(&entry.name))?;
-                    waiting_hashes.push((entry.name.clone(), original_hash));
-                    added.waiting.push(entry.name);
-                    continue;
-                }
-                MaskOutcome::NotAdded(why) => {
-                    remember_not_added(path, record, &entry.name, &original_hash, &why)?;
-                    added.not_added.push((entry.name, why));
-                    added.has_new_not_added = true;
-                    continue;
-                }
-                MaskOutcome::Ready(_) => {}
-            }
-
-            let mut real_vault = self.open_vault(&record.vault)?;
-            let real = mask_one(&one_src, &one_real_out, &rules, &mut real_vault, work)?;
-            drop(real_vault);
-            let masked = match real {
-                MaskOutcome::Waiting => {
-                    forget_not_added(path, record, &entry.name)?;
-                    files::copy(&staged_src, &waiting_src.join(&entry.name))?;
-                    waiting_hashes.push((entry.name.clone(), original_hash));
-                    added.waiting.push(entry.name);
-                    continue;
-                }
-                MaskOutcome::NotAdded(why) => {
-                    remember_not_added(path, record, &entry.name, &original_hash, &why)?;
-                    added.not_added.push((entry.name, why));
-                    added.has_new_not_added = true;
-                    continue;
-                }
-                MaskOutcome::Ready(masked) => masked,
-            };
-
-            if !ensure_parents(work, &masked.copy)? {
-                let why = "something else is in the place of a folder in the copy".to_owned();
-                remember_not_added(path, record, &entry.name, &original_hash, &why)?;
-                added.not_added.push((entry.name, why));
-                added.has_new_not_added = true;
-                continue;
-            }
-
-            let placing = Placing {
-                original: entry.name.clone(),
-                original_hash: original_hash.clone(),
-                copy: masked.copy.clone(),
-                copy_hash: masked.copy_hash,
-                rules: rules_toml.clone(),
-            };
-            save_placing(path, record, placing.clone())?;
-            step();
-
-            let target = work.join(&masked.copy);
-            match fs::hard_link(&masked.staged, &target) {
-                Ok(()) => {
-                    step();
-                    let _ = fs::remove_file(&masked.staged);
-                    step();
-                    finish_placing(path, record, placing)?;
-                    step();
-                    added.added.push(entry.name);
-                }
-                Err(err) if err.kind() == ErrorKind::AlreadyExists => {
-                    drop_placing(path, record)?;
-                    let why = "a file with this name is already in the copy".to_owned();
-                    remember_not_added(path, record, &entry.name, &original_hash, &why)?;
-                    added.not_added.push((entry.name, why));
-                    added.has_new_not_added = true;
-                }
-                Err(err) => return Err(err.into()),
+            // The entry of this file is still open, and the next one would take its place.
+            if let Err(why) = settled {
+                let rest = candidates
+                    .by_ref()
+                    .map(|entry| (entry.name, why.to_string()));
+                added.not_added.extend(rest);
             }
         }
 
@@ -380,12 +255,214 @@ impl PrivateWorkspaces {
         waiting_hashes.sort();
 
         if !added.waiting.is_empty() {
-            let pending = self.build_pending(work, &waiting_src, staging, &rules, &record.vault)?;
-            added.pending_version = Some(waiting_version(&waiting_hashes, &pending)?);
-            added.pending = Some(pending);
+            let asked = self
+                .build_pending(work, &waiting_src, staging, &rules, &record.vault)
+                .and_then(|pending| Ok((waiting_version(&waiting_hashes, &pending)?, pending)));
+            match asked {
+                Ok((version, pending)) => {
+                    added.pending_version = Some(version);
+                    added.pending = Some(pending);
+                }
+                Err(why) => {
+                    let waiting = std::mem::take(&mut added.waiting).into_iter();
+                    added
+                        .not_added
+                        .extend(waiting.map(|name| (name, why.to_string())));
+                    added.not_added.sort();
+                    added.has_new_not_added = true;
+                }
+            }
         }
 
         Ok(added)
+    }
+
+    /// Brings one file into the copy, or says in `added` why not. An error is about this file alone.
+    fn place_one(
+        &self,
+        desk: &Desk<'_>,
+        record: &mut Record,
+        entry: Entry,
+        added: &mut Added,
+        waiting_hashes: &mut Vec<(String, String)>,
+    ) -> Result<()> {
+        if let Some(remembered) = record.not_added.get(&entry.name).cloned() {
+            match files::hash(&entry.path) {
+                Ok(now) if now == remembered.hash => {
+                    added.not_added.push((entry.name, remembered.why));
+                    return Ok(());
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    forget_not_added(desk.path, record, &entry.name)?;
+                    added
+                        .not_added
+                        .push((entry.name, "it cannot be read".to_owned()));
+                    added.has_new_not_added = true;
+                    return Ok(());
+                }
+            }
+        }
+
+        let one_dir = desk.staging.join("one");
+        files::remove(&one_dir)?;
+        let one_src = one_dir.join("src");
+        let one_trial_out = one_dir.join("trial");
+        let one_real_out = one_dir.join("real");
+        let one_trial_vault = one_dir.join("vault");
+        let staged_src = one_src.join(&entry.name);
+
+        match files::copy(&entry.path, &staged_src) {
+            Ok(()) => {}
+            Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+                forget_not_added(desk.path, record, &entry.name)?;
+                added
+                    .not_added
+                    .push((entry.name, "it cannot be read".to_owned()));
+                added.has_new_not_added = true;
+                return Ok(());
+            }
+            Err(_) => {
+                forget_not_added(desk.path, record, &entry.name)?;
+                added
+                    .not_added
+                    .push((entry.name, "it could not be copied to staging".to_owned()));
+                added.has_new_not_added = true;
+                return Ok(());
+            }
+        }
+        let original_hash = match files::hash(&staged_src) {
+            Ok(hash) => hash,
+            Err(_) => {
+                forget_not_added(desk.path, record, &entry.name)?;
+                added
+                    .not_added
+                    .push((entry.name, "it cannot be read".to_owned()));
+                added.has_new_not_added = true;
+                return Ok(());
+            }
+        };
+
+        let questions = self.questions(&one_src, desk.rules, &record.vault)?;
+        if !questions.are_answered() {
+            forget_not_added(desk.path, record, &entry.name)?;
+            files::copy(&staged_src, &desk.waiting_src.join(&entry.name))?;
+            waiting_hashes.push((entry.name.clone(), original_hash));
+            added.waiting.push(entry.name);
+            return Ok(());
+        }
+        if questions
+            .columns
+            .left_out
+            .iter()
+            .any(|one| one == &entry.name)
+        {
+            let why = "this file is not copied".to_owned();
+            remember_not_added(desk.path, record, &entry.name, &original_hash, &why)?;
+            added.not_added.push((entry.name, why));
+            added.has_new_not_added = true;
+            return Ok(());
+        }
+        if let Some(refused) = questions.columns.refused.first() {
+            remember_not_added(desk.path, record, &entry.name, &original_hash, &refused.why)?;
+            added.not_added.push((entry.name, refused.why.clone()));
+            added.has_new_not_added = true;
+            return Ok(());
+        }
+
+        // Trial mask first with a copy of the vault so waiting or colliding files never change
+        // the real vault.
+        files::copy(desk.vault_file, &one_trial_vault)?;
+        let mut trial_vault = Vault::open_to_write(&one_trial_vault, &self.keys)?;
+        let trial = mask_one(
+            &one_src,
+            &one_trial_out,
+            desk.rules,
+            &mut trial_vault,
+            desk.work,
+        )?;
+        drop(trial_vault);
+        match trial {
+            MaskOutcome::Waiting => {
+                forget_not_added(desk.path, record, &entry.name)?;
+                files::copy(&staged_src, &desk.waiting_src.join(&entry.name))?;
+                waiting_hashes.push((entry.name.clone(), original_hash));
+                added.waiting.push(entry.name);
+                return Ok(());
+            }
+            MaskOutcome::NotAdded(why) => {
+                remember_not_added(desk.path, record, &entry.name, &original_hash, &why)?;
+                added.not_added.push((entry.name, why));
+                added.has_new_not_added = true;
+                return Ok(());
+            }
+            MaskOutcome::Ready(_) => {}
+        }
+
+        let mut real_vault = self.open_vault(&record.vault)?;
+        let real = mask_one(
+            &one_src,
+            &one_real_out,
+            desk.rules,
+            &mut real_vault,
+            desk.work,
+        )?;
+        drop(real_vault);
+        let masked = match real {
+            MaskOutcome::Waiting => {
+                forget_not_added(desk.path, record, &entry.name)?;
+                files::copy(&staged_src, &desk.waiting_src.join(&entry.name))?;
+                waiting_hashes.push((entry.name.clone(), original_hash));
+                added.waiting.push(entry.name);
+                return Ok(());
+            }
+            MaskOutcome::NotAdded(why) => {
+                remember_not_added(desk.path, record, &entry.name, &original_hash, &why)?;
+                added.not_added.push((entry.name, why));
+                added.has_new_not_added = true;
+                return Ok(());
+            }
+            MaskOutcome::Ready(masked) => masked,
+        };
+
+        if !ensure_parents(desk.work, &masked.copy)? {
+            let why = "something else is in the place of a folder in the copy".to_owned();
+            remember_not_added(desk.path, record, &entry.name, &original_hash, &why)?;
+            added.not_added.push((entry.name, why));
+            added.has_new_not_added = true;
+            return Ok(());
+        }
+
+        let placing = Placing {
+            original: entry.name.clone(),
+            original_hash: original_hash.clone(),
+            copy: masked.copy.clone(),
+            copy_hash: masked.copy_hash,
+            rules: desk.rules_toml.clone(),
+        };
+        save_placing(desk.path, record, placing.clone())?;
+        step();
+
+        let target = desk.work.join(&masked.copy);
+        match fs::hard_link(&masked.staged, &target) {
+            Ok(()) => {
+                step();
+                let _ = fs::remove_file(&masked.staged);
+                step();
+                finish_placing(desk.path, record, placing)?;
+                step();
+                added.added.push(entry.name);
+            }
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                drop_placing(desk.path, record)?;
+                let why = "a file with this name is already in the copy".to_owned();
+                remember_not_added(desk.path, record, &entry.name, &original_hash, &why)?;
+                added.not_added.push((entry.name, why));
+                added.has_new_not_added = true;
+            }
+            Err(err) => return Err(err.into()),
+        }
+        Ok(())
     }
 
     fn build_pending(

@@ -373,7 +373,8 @@ pub(super) fn added(data_dir: &Path, body: &str) -> Reply {
 
 /// Applies one answer, prepares the copy again (or re-checks waiting files when a chat already
 /// exists), and gives what is still open. For waiting files, `expected` must match the current
-/// `pending_version`; otherwise nothing is saved and a conflict reply carries the new questions.
+/// `pending_version`; otherwise the answer is not kept, and the page has to read the questions anew
+/// with [`added`].
 fn change(
     data_dir: &Path,
     session: &str,
@@ -396,11 +397,15 @@ fn change(
                 Err(err) => return failed(err),
             };
             let Some(pending) = added.pending.as_ref() else {
-                return (409, json_error("No new files are waiting for answers."));
+                return questions_changed("No new files are waiting for answers.");
             };
             match (added.pending_version.as_deref(), expected) {
                 (Some(current), Some(sent)) if current == sent => {}
-                _ => return stale_waiting_reply(session, &added),
+                _ => {
+                    return questions_changed(
+                        "Waiting files changed. Review the updated questions and answer again.",
+                    )
+                }
             }
             if let Err(err) = answer(&all, pending, folder) {
                 return failed(err);
@@ -563,7 +568,7 @@ fn prepared_json(session: &str, prepared: &Prepared) -> String {
     value.to_string()
 }
 
-fn added_value(session: &str, added: &Added) -> Value {
+fn added_json(session: &str, added: &Added) -> String {
     let pending = added.pending.as_ref().map(prepared_value);
     json!({
         "session": session,
@@ -575,19 +580,12 @@ fn added_value(session: &str, added: &Added) -> Value {
         "pending": pending,
         "pending_version": added.pending_version,
     })
+    .to_string()
 }
 
-fn added_json(session: &str, added: &Added) -> String {
-    added_value(session, added).to_string()
-}
-
-fn stale_waiting_reply(session: &str, added: &Added) -> Reply {
-    let mut value = added_value(session, added);
-    if let Some(map) = value.as_object_mut() {
-        map.insert(
-            "error".to_owned(),
-            json!("Waiting files changed. Review the updated questions and answer again."),
-        );
-    }
-    (409, value.to_string())
+/// The refusal of an answer to questions that are no longer the current ones. An error can end up in
+/// a log or a notice, so it holds no names: the questions come from [`added`] alone.
+fn questions_changed(message: &str) -> Reply {
+    let body = json!({ "error": message, "code": "questions_changed" });
+    (409, body.to_string())
 }
