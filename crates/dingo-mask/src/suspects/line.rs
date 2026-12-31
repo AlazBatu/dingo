@@ -328,13 +328,20 @@ impl<'a> Line<'a> {
             if after.gap != " " || !after.starts_with_any(AFTER_ILE_ENTITY) {
                 continue;
             }
-            // Walk backwards up to 10 tokens from `ile`.
+            // Walk backwards from `ile` to the start of its sentence: a token
+            // that starts a sentence after `prev` ends the walk, so words from
+            // the previous sentence never join the name. The other guards below
+            // (gap, capital, generic actor, `ve`) still bound the phrase.
             let mut start = j;
-            let mut checked = 0;
-            while start > 0 && checked < 10 {
+            while start > 0 {
                 let prev = &self.tokens[start - 1];
                 let next = &self.tokens[start];
-                let close = matches!(next.gap, " " | "-" | "." | ". ");
+                if next.starts_sentence {
+                    break;
+                }
+                // ". " survives only where `next` does not start a sentence:
+                // after a short legal/title token (`A.Ş. ile`, `Dr. Ahmet`).
+                let close = matches!(next.gap, " " | "-" | ".") || next.gap == ". ";
                 if !close || prev.has_ending {
                     break;
                 }
@@ -364,7 +371,6 @@ impl<'a> Line<'a> {
                     break;
                 }
                 start -= 1;
-                checked += 1;
             }
             // Trim leading `ve` / `ile`.
             while start < j && matches!(self.tokens[start].small.as_str(), "ve" | "ile") {
