@@ -613,7 +613,7 @@ fn person_names_stay_open_or_non_harmless_in_mixed_casing() {
 }
 
 #[test]
-fn answering_main_entry_hides_company_short_forms_and_unlinked_initials() {
+fn answering_main_entry_keeps_one_identity_and_consistent_answers() {
     use dingo_mask::{mask, names, Existing, Key, KeySource, Rules, Vault};
     use std::fs;
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -666,17 +666,10 @@ fn answering_main_entry_hides_company_short_forms_and_unlinked_initials() {
     mask(&real, &masked, &rules, &mut vault, Existing::Overwrite).unwrap();
 
     let second = names::list(&masked, &rules, &vault).unwrap();
-    assert!(
-        second.open.is_empty(),
-        "re-asked: {:?}",
-        second.open.iter().map(|s| &s.name).collect::<Vec<_>>()
-    );
+    // Only the exact entries the user answered are stored — no hidden extra short-form records.
+    assert_eq!(second.answered.len(), 3, "{:?}", second.answered);
     let out = fs::read_to_string(masked.join("not.txt")).unwrap();
-    for secret in ["Kuzey", "Poyraz", "Ahmet", "Yılmaz", "ahmet.y"] {
-        assert!(!out.contains(secret), "{secret} left open in: {out}");
-    }
-    // Linked person short forms share the person's pseudonym (not a second `Kişi_`).
-    // Only `ahmet.y` (which `alias.rs` does not link) gets its own hidden pseudonym.
+    // Linked person short forms share the person's single `Kişi_` pseudonym and are not re-asked.
     let re = regex::Regex::new(r"Kişi_(\d+) geldi").unwrap();
     let digits = &re.captures(&out).expect(&out)[1];
     assert!(out.contains(&format!("KişiAd_{digits} aradı")), "{out}");
@@ -685,9 +678,61 @@ fn answering_main_entry_hides_company_short_forms_and_unlinked_initials() {
         "{out}"
     );
     assert!(out.contains(&format!("KişiKısa_{digits} yazdı")), "{out}");
-    assert_eq!(out.matches("Kişi_").count(), 2, "{out}");
+    assert_eq!(out.matches("Kişi_").count(), 1, "{out}");
+    for linked in ["Ahmet", "Yılmaz", "A. Yılmaz"] {
+        assert!(!out.contains(linked), "{linked} left open in: {out}");
+        assert!(
+            second.open.iter().all(|s| s.name != linked),
+            "{linked} re-asked"
+        );
+    }
+
+    // Unlinked company short forms (`Kuzey`, `Poyraz`) are NOT silently given a second identity
+    // or hidden behind stale vault answers: they remain open until `alias.rs` links them.
+    // For `ahmet.y`, `detect.rs` already replaces `ahmet` with `KişiAd_{digits}` (no second `Kişi_`).
+    assert!(!out.contains("ahmet"), "ahmet left open in: {out}");
+    for unlinked in ["Kuzey", "Poyraz"] {
+        assert!(
+            second.open.iter().any(|s| s.name == unlinked),
+            "{unlinked} should stay askable without alias link: {:?}",
+            second.open.iter().map(|s| &s.name).collect::<Vec<_>>()
+        );
+    }
+
+    // Changing parent answers leaves no stale short-form entries in `answered`.
+    let revised = vec![
+        names::Answered {
+            name: "Kuzey Lojistik".to_owned(),
+            answer: names::Answer::Harmless,
+        },
+        names::Answered {
+            name: "Poyraz Tekstil Sanayi A.Ş.".to_owned(),
+            answer: names::Answer::Harmless,
+        },
+        names::Answered {
+            name: "Ahmet Yılmaz".to_owned(),
+            answer: names::Answer::Harmless,
+        },
+    ];
+    names::answer(&second, &revised, &mut vault).unwrap();
+    let after_change = names::list(&masked, &rules, &vault).unwrap();
+    assert_eq!(
+        after_change.answered.len(),
+        3,
+        "{:?}",
+        after_change.answered
+    );
+    assert!(
+        after_change
+            .answered
+            .iter()
+            .all(|a| a.answer == names::Answer::Harmless),
+        "{:?}",
+        after_change.answered
+    );
 
     // Vault-known competing person prevents folding a new short form into one suspect.
+    names::answer(&after_change, &answers[2..3], &mut vault).unwrap();
     let real2 = dir.join("real2");
     let masked2 = dir.join("masked2");
     fs::create_dir_all(&real2).unwrap();
