@@ -461,3 +461,148 @@ fn a_vault_from_before_the_answers_still_opens() {
     );
     comes_back(&desk);
 }
+
+#[test]
+fn a_known_multi_word_company_of_ordinary_words_is_hidden_in_any_case() {
+    let desk = Desk::new(RULES);
+    let setup = "Dün Bulut Gıda, Bakır Plastik, Dalga Kağıt, Çınar Lojistik, Çelik Yapı ve Kale İnşaat yazdı.\n";
+    let text = "Bulut Gıda ile bulut gıda ve BULUT GIDA yazdı.\n\
+                bakır plastik, dalga kağıt, çınar lojistik, çelik yapı ve kale inşaat geçti.\n\
+                Ayrıca güven duyduk, kale kapısı açık, deniz kenarı sakin.\n";
+    mask_text(&desk, setup);
+    say(
+        &desk,
+        "company Bulut Gıda\ncompany Bakır Plastik\ncompany Dalga Kağıt\n\
+         company Çınar Lojistik\ncompany Çelik Yapı\ncompany Kale İnşaat\n",
+    );
+    let copy = mask_text(&desk, text);
+    assert_eq!(
+        holds(
+            copy.as_bytes(),
+            &[
+                "bulut gıda",
+                "Bulut Gıda",
+                "BULUT GIDA",
+                "bakır plastik",
+                "dalga kağıt",
+                "çınar lojistik",
+                "çelik yapı",
+                "kale inşaat",
+            ]
+        ),
+        None,
+        "{copy}"
+    );
+    let first = copy.lines().next().unwrap();
+    let digits = &first["Firma_".len()..][..3];
+    assert!(
+        first.contains(&format!("Firma_{digits} ile Firma_{digits}"))
+            && first.contains(&format!("ve Firma_{digits}")),
+        "{first}"
+    );
+    assert!(
+        copy.ends_with("Ayrıca güven duyduk, kale kapısı açık, deniz kenarı sakin.\n"),
+        "{copy}"
+    );
+    comes_back(&desk);
+}
+
+#[test]
+fn a_unique_company_prefix_links_as_short_and_shared_prefix_is_unclear() {
+    let desk = Desk::new(RULES);
+    let one = "Mervaka Lojistik aradı. Mervaka ödedi, Mervaka'ya yazdık, mervaka onayladı. \
+               Mervaka A.Ş. ayrı. xmervakax açık.\n";
+    let shared = "Tolvana ödeme yaptı.\n";
+    let three = "Nektora ve Nektora Enerji geldi. Nektora Enerji Lojistik onayladı.\n";
+    let ordinary = "Dün Kale geldi. Bugün Deniz geldi.\n";
+    desk.write(
+        "real/setup.txt",
+        "Dün Mervaka Lojistik, Tolvana Kimya, Tolvana Gıda, Nektora Enerji Lojistik, \
+         Kale İnşaat ve Deniz Lojistik yazdı.\n",
+    );
+    desk.write("real/one.txt", one);
+    desk.write("real/shared.txt", shared);
+    desk.write("real/three.txt", three);
+    desk.write("real/ordinary.txt", ordinary);
+    desk.mask();
+    say(
+        &desk,
+        "company Mervaka Lojistik\ncompany Tolvana Kimya\ncompany Tolvana Gıda\n\
+         company Nektora Enerji Lojistik\ncompany Kale İnşaat\ncompany Deniz Lojistik\n",
+    );
+    desk.mask();
+
+    let copy_one = desk.text("masked/one.txt");
+    let digits = &copy_one["Firma_".len()..][..3];
+    assert!(
+        copy_one.starts_with(&format!("Firma_{digits} aradı. "))
+            && copy_one.contains(&format!("FirmaKısa_{digits} ödedi, "))
+            && copy_one.contains(&format!("FirmaKısa_{digits}'ya yazdık, "))
+            && copy_one.contains(&format!("FirmaKısa_{digits}v2 onayladı. "))
+            && copy_one.contains("BelirsizFirma_")
+            && copy_one.contains(" A.Ş. ayrı. xmervakax açık.\n"),
+        "{copy_one}"
+    );
+
+    let copy_shared = desk.text("masked/shared.txt");
+    assert!(
+        copy_shared.starts_with("BelirsizFirma_") && copy_shared.ends_with(" ödeme yaptı.\n"),
+        "{copy_shared}"
+    );
+
+    let copy_three = desk.text("masked/three.txt");
+    let full = copy_three
+        .split("geldi. ")
+        .nth(1)
+        .unwrap()
+        .strip_suffix(" onayladı.\n")
+        .unwrap();
+    let three_digits = &full["Firma_".len()..][..3];
+    assert!(
+        copy_three.starts_with(&format!(
+            "FirmaKısa_{three_digits} ve FirmaKısa_{three_digits}v2 geldi. "
+        )),
+        "{copy_three}"
+    );
+
+    let copy_ordinary = desk.text("masked/ordinary.txt");
+    assert_eq!(copy_ordinary, ordinary);
+    let listed = list(&desk);
+    let open = words(&listed.open);
+    assert!(
+        open.contains(&"Kale") && open.contains(&"Deniz"),
+        "{open:?}"
+    );
+    comes_back(&desk);
+}
+
+#[test]
+fn a_confirmed_person_is_hidden_with_first_name_and_last_initial() {
+    let desk = Desk::new(RULES);
+    let text = "Selin Demir geldi. Selin D. imzaladı. Selin D.'nin notu. Selin D gitti.\n";
+    mask_text(&desk, text);
+    say(&desk, "person Selin Demir");
+    let copy = mask_text(&desk, text);
+    let digits = &copy["Kişi_".len()..][..3];
+    assert!(
+        copy.starts_with(&format!(
+            "Kişi_{digits} geldi. KişiKısa_{digits}. imzaladı. \
+             KişiKısa_{digits}.'nin notu. BelirsizKişiAd_"
+        )) && copy.ends_with(" D gitti.\n"),
+        "{copy}"
+    );
+    comes_back(&desk);
+
+    let separate = "Selin D. onayladı.\n";
+    desk.write("real/diger.txt", "Dün Selin Dere yazdı.\n");
+    desk.mask();
+    say(&desk, "person Selin Dere");
+    desk.write("real/diger.txt", separate);
+    desk.mask();
+    let other = desk.text("masked/diger.txt");
+    assert!(
+        other.starts_with("BelirsizKişi_") && other.ends_with(". onayladı.\n"),
+        "{other}"
+    );
+    comes_back(&desk);
+}

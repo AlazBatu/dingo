@@ -165,6 +165,7 @@ impl Finder {
                 known.form.ordinary &= form.ordinary;
                 known.form.accents &= form.accents;
                 known.form.small |= form.small;
+                known.form.single &= form.single;
                 known.values.push(value);
             }
             None => known.push(Known {
@@ -287,7 +288,12 @@ impl Finder {
                     let rest = apart::rest_of_word(text, end + run(&text[end..], fold::is_silent));
                     let known = node.known.iter();
                     let known = known.filter(|known| !known.form.soft || before_vowel(rest));
-                    known.for_each(|known| add(known, None));
+                    for known in known {
+                        if known.form.shape == Shape::Prefix && ending(text, end).is_some() {
+                            or_a_stranger = true;
+                        }
+                        add(known, None);
+                    }
                     return false;
                 }
                 let is_core = |known: &&Known| known.form.shape == Shape::Core && !known.form.soft;
@@ -858,7 +864,9 @@ mod tests {
 
     #[test]
     fn known_values_are_found_in_other_spellings() {
-        let finder = known(&["Ayşe Yılmaz", "Işık Dağıtım A.Ş."]);
+        let mut finder = Finder::default();
+        assert!(finder.add("Ayşe Yılmaz", PERSON, 0, false));
+        assert!(finder.add("Işık Dağıtım A.Ş.", "Firma", 1, false));
         for name in [
             "Ayşe Yılmaz",
             "AYŞE YILMAZ",

@@ -212,9 +212,14 @@ fn can_mean(written: &Written, name: &Name) -> bool {
                     && (firsts.contains(&rest[0]) || is_short(rest[0]) && is(rest[0], firsts[0]));
                 all && !(is_after && mixed) || one
             };
+            let first_and_last_initial = said
+                .last()
+                .is_some_and(|one| is_short(one) && is(one, last))
+                && (said[..said.len() - 1] == *firsts || said.len() == 2 && said[0] == firsts[0]);
             let alone =
                 said == [*last] || said == *firsts || said.len() == 1 && firsts.contains(&said[0]);
             alone
+                || first_and_last_initial
                 || said.last() == Some(last) && rest_fits(&said[..said.len() - 1], false)
                 || said.first() == Some(last) && rest_fits(&said[1..], true)
         }

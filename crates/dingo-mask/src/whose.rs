@@ -230,12 +230,13 @@ impl Question<'_> {
         closest: Option<&(Vec<&Fit<'_>>, bool)>,
     ) -> Option<(Option<&str>, Who)> {
         let (fits, is_full) = closest?;
-        let is_only_one = self.fits.all.len() == 1 && !self.fits.or_a_stranger;
+        let is_only_one = self.fits.all.len() == 1;
         let &[one] = &fits[..] else {
             return None;
         };
-        let is_known =
-            (*is_full || is_only_one) && !alias::is_of_another(one.shape, text, &self.range);
+        let is_known = !self.fits.or_a_stranger
+            && (*is_full || is_only_one)
+            && !alias::is_of_another(one.shape, text, &self.range);
         let label = self.fits.all.iter().find(|fit| fit.at == one.at)?.label;
         is_known.then_some((Some(label), Who::Known(one.at, one.part)))
     }

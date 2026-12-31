@@ -1026,3 +1026,71 @@ fn a_short_form_in_a_table_is_found_like_a_whole_name_and_is_asked_anew() {
     );
     assert_back(&desk);
 }
+
+#[test]
+fn first_name_and_last_initial_is_hidden_and_never_guessed() {
+    let table = "Yetkili\nSelin Demir\nMert Can Koç\n";
+    let text = "Selin D. geldi.\n\nSelin D.'nin notu.\n\nMert Can K. geldi.\n\nMert K. gitti.\n\n\
+                Selin D geldi.";
+    let (desk, copy, _) = masked(table, text);
+    let rows = rows(&desk);
+    let parts: Vec<_> = copy.split("\n\n").collect();
+    assert_eq!(
+        parts[0],
+        format!("KişiKısa_{}. geldi.", digits(&rows[0])),
+        "{copy}"
+    );
+    assert_eq!(
+        parts[1],
+        format!("KişiKısa_{}.'nin notu.", digits(&rows[0])),
+        "{copy}"
+    );
+    assert_eq!(
+        parts[2],
+        format!("KişiKısa_{}. geldi.", digits(&rows[1])),
+        "{copy}"
+    );
+    assert_eq!(
+        parts[3],
+        format!("KişiKısa_{}v2. gitti.", digits(&rows[1])),
+        "{copy}"
+    );
+    assert!(parts[4].ends_with(" D geldi."), "{copy}");
+
+    let table = "Yetkili\nSelin Demir\nSelin Dere\n";
+    let (_, copy, _) = masked(table, "Selin D. geldi.");
+    assert!(
+        copy.starts_with("BelirsizKişi_") && copy.ends_with(". geldi."),
+        "{copy}"
+    );
+}
+
+#[test]
+fn the_last_check_knows_prefix_initial_and_lowercase_multi_word_forms() {
+    let desk = Desk::new(RULES);
+    desk.write(
+        "real/a.csv",
+        "Yetkili;Müşteri\nSelin Demir;Mervaka Lojistik\n;Bulut Gıda\n",
+    );
+    let wide = |text: &str| -> String {
+        let wide = |c: char| match c {
+            'a'..='z' | 'A'..='Z' => char::from_u32(c as u32 + 0xfee0).unwrap(),
+            c => c,
+        };
+        text.chars().map(wide).collect()
+    };
+    let names = ["Mervaka", "Selin D.", "bulut gida"];
+    for (at, name) in names.iter().enumerate() {
+        desk.write(
+            &format!("real/{at}.txt"),
+            format!("Bugün {} geldi.", wide(name)),
+        );
+    }
+    let said = common::printed(&desk.run(&["mask", "real", "masked"]), 3);
+    assert_eq!(desk.files("masked"), ["a.csv"], "{said}");
+    assert_eq!(
+        said.matches("a real value is left in").count(),
+        names.len(),
+        "{said}"
+    );
+}

@@ -27,6 +27,8 @@ pub enum Shape {
     Reversed,
     /// `Örnek Gıda` of `Örnek Gıda San. ve Tic. A.Ş.`
     Core,
+    /// `Zerkova` of `Zerkova Lojistik`.
+    Prefix,
     /// `Ayşe Yılmaz` of `Ayşe Nur Yılmaz`.
     Shortened,
     /// `Yılmaz Ayşe` of `Ayşe Nur Yılmaz`.
@@ -54,6 +56,7 @@ impl Shape {
             Self::Whole | Self::Plain | Self::Reversed => Part::Whole,
             Self::Cell
             | Self::Core
+            | Self::Prefix
             | Self::Shortened
             | Self::ShortenedReversed
             | Self::Initials => Part::Short,
@@ -1013,8 +1016,51 @@ pub fn forms(value: &str, label: &str) -> Vec<(String, Form)> {
         let words = fold::words(core).into_iter();
         let words: Vec<_> = words.map(|word| &core[word.range]).collect();
         forms.add(Shape::Core, &words);
+        if label == pseudonym::COMPANY && cell.names.is_empty() {
+            add_company_prefixes(&mut forms, core);
+        }
+    } else if label == pseudonym::COMPANY && cell.names.is_empty() {
+        add_company_prefixes(&mut forms, value);
     }
     forms.0
+}
+
+fn is_company_prefix_word(word: &str) -> bool {
+    const JOIN_WORDS: [&str; 9] = [
+        "ve", "veya", "veyahut", "yahut", "ile", "and", "or", "und", "hem",
+    ];
+    let folded = fold::loose(word);
+    word.chars().any(char::is_alphabetic)
+        && !is_digits(word)
+        && !JOIN_WORDS.contains(&folded.as_str())
+        && !LEGAL.iter().any(|(legal, _)| *legal == folded)
+}
+
+fn add_company_prefixes(forms: &mut Forms, core: &str) {
+    let words = fold::words(core);
+    if words.len() < 2 {
+        return;
+    }
+    // `"Vestel A.Ş. 2024"` already has a legal ending inside it; `companies` extracts `"Vestel A.Ş."`.
+    if words[..words.len() - 1]
+        .iter()
+        .any(|word| legal_ending(&core[word.range.end..]).is_some())
+    {
+        return;
+    }
+    for len in 1..words.len() {
+        let prefix: Vec<&str> = words[..len]
+            .iter()
+            .map(|word| &core[word.range.clone()])
+            .collect();
+        if prefix.iter().any(|word| !is_company_prefix_word(word)) {
+            break;
+        }
+        let form = Form::new(Shape::Prefix, prefix.iter().copied());
+        if !form.ordinary {
+            forms.add(Shape::Prefix, &prefix);
+        }
+    }
 }
 
 fn add_person(forms: &mut Forms, words: &[&str]) {
@@ -1037,6 +1083,7 @@ fn add_person(forms: &mut Forms, words: &[&str]) {
     forms.add(Shape::Plain, words);
     forms.add(Shape::Reversed, &[&[last], firsts].concat());
     let in_full = || firsts.iter().filter(|first| initial(first) != **first);
+    let last_initial = initial(last);
     if firsts.len() > 1 {
         for first in in_full() {
             forms.add(Shape::Shortened, &[first, last]);
@@ -1046,10 +1093,16 @@ fn add_person(forms: &mut Forms, words: &[&str]) {
         forms.add(Shape::Initials, &short_first);
         let short_others = [&firsts[..1], &initials[1..], &[last]].concat();
         forms.add(Shape::Initials, &short_others);
+        if firsts.iter().all(|first| initial(first) != *first) {
+            forms.add(Shape::Initials, &[firsts, &[last_initial]].concat());
+        }
         forms.add(Shape::First, firsts);
     }
     forms.add(Shape::Initials, &[&initials[..], &[last]].concat());
     forms.add(Shape::Initials, &[initials[0], last]);
+    if initial(firsts[0]) != firsts[0] {
+        forms.add(Shape::Initials, &[firsts[0], last_initial]);
+    }
     forms.add(Shape::Initials, &[&[last], &initials[..]].concat());
     forms.add(Shape::Initials, &[last, initials[0]]);
     for first in in_full() {
@@ -1180,7 +1233,7 @@ pub fn is_ordinary(form: Form, text: &str, range: Range<usize>) -> bool {
         return part.contains(char::is_whitespace) && !part.contains(is_name);
     }
     let is_one = !part.contains(char::is_whitespace);
-    let is_confirmed = form.small && (is_one || !form.single);
+    let is_confirmed = form.small && is_one || !form.single;
     let is_small = !part.contains(char::is_uppercase) && !is_confirmed;
     let other_letters = form.accents && part.is_ascii();
     (is_small || is_one && (other_letters || is_date(text, &range)))
@@ -1344,6 +1397,13 @@ pub fn read(form: Form, text: &str, range: Range<usize>) -> Reading {
         }
         Shape::Core if capital => Reading::Hide,
         Shape::Core => Reading::Count,
+        Shape::Prefix => {
+            if form.ordinary || !between(" \u{a0}._-", 3) || sentence_ends() {
+                Reading::No
+            } else {
+                Reading::Hide
+            }
+        }
         Shape::Reversed | Shape::Shortened | Shape::ShortenedReversed => {
             if is_glued {
                 return if letters >= 8 {
