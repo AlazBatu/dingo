@@ -10188,6 +10188,7 @@ def test_sidebar_row_update_keeps_nodes_and_focus():
         session("Zephyr", "Main task with agents", status="completed"),
         dict(session("Sub-1", "Child task", status="completed"), parent_run_id="zephyr", role="hunter"),
         session("Aurora", "Second session", status="completed"),
+        dict(session("Sub-2", "Second child", status="completed"), parent_run_id="aurora", role="scout"),
         session("Cobalt", "Third session", status="failed"),
     ]
     def handler(route):
@@ -10248,6 +10249,20 @@ def test_sidebar_row_update_keeps_nodes_and_focus():
         assert check2["sameTwist"], check2
         assert check2["sameAurora"], check2
         assert check2["sameAvatar"], check2
+
+        # Case 3: focus stays on an UNSELECTED row's twist button through both poll updates and toggling it.
+        unselected_twist = page.locator('#run-list .run-row[data-run-id="aurora"] .twist-btn')
+        unselected_twist.focus()
+        page.evaluate("""() => {
+            window.__unselectedTwist = document.activeElement;
+        }""")
+        runs[0] = dict(runs[0], name="Zephyr Third", updated_at_ms=runs[0]["updated_at_ms"] + 5000, tokens={"in": 3456, "out": 89})
+        expect(page.locator('#run-list .run-row[data-run-id="zephyr"] .run-name')).to_have_text("Zephyr Third")
+        assert page.evaluate("() => window.__unselectedTwist === document.activeElement"), "unselected twist lost focus on poll"
+        # Use Enter because macOS WebKit focuses the parent treeitem on mouse click of a button.
+        unselected_twist.press("Enter")
+        expect(page.locator('#run-list .run-row[data-run-id="sub-2"]')).to_have_count(1)
+        assert page.evaluate("() => window.__unselectedTwist === document.activeElement"), "unselected twist lost focus on toggle"
         browser.close()
     runs[:] = saved
     forget_requests()

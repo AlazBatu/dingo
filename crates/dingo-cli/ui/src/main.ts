@@ -45,6 +45,7 @@ export function mountSessionList(target: HTMLElement, helpers: SidebarHelpers): 
     }
   }) as ReturnType<typeof mount> & { setPlan: (next: SidebarPlan) => void };
   let lastPlan: SidebarPlan | null = null;
+  let lastSelectedId: string | null = null;
 
   function update(input: SidebarInput): string[] {
     const active = document.activeElement;
@@ -56,6 +57,8 @@ export function mountSessionList(target: HTMLElement, helpers: SidebarHelpers): 
       if (rowEl) focusId = rowEl.getAttribute('data-run-id');
     }
 
+    const selectionChanged = input.selectedId !== lastSelectedId;
+    lastSelectedId = input.selectedId;
     const plan = planSidebar(input, helpers);
     lastPlan = plan;
     flushSync(() => {
@@ -63,12 +66,20 @@ export function mountSessionList(target: HTMLElement, helpers: SidebarHelpers): 
     });
 
     if (focusId) {
-      const focusTargetId =
+      const selectedVisible = !!(
         input.selectedId && plan.visibleIds.indexOf(input.selectedId) >= 0
+      );
+      const focusVisible = plan.visibleIds.indexOf(focusId) >= 0;
+      const focusTargetId =
+        selectionChanged && selectedVisible
           ? input.selectedId
-          : focusId;
+          : focusVisible
+            ? focusId
+            : selectedVisible
+              ? input.selectedId
+              : null;
       const stillFocused = focusTargetId === focusId && document.activeElement === active;
-      if (!stillFocused) {
+      if (focusTargetId && !stillFocused) {
         const rows = target.querySelectorAll('.run-row');
         for (let i = 0; i < rows.length; i++) {
           const row = rows[i]!;
@@ -126,6 +137,7 @@ export function mountSessionList(target: HTMLElement, helpers: SidebarHelpers): 
 
   function destroy(): void {
     lastPlan = null;
+    lastSelectedId = null;
     void unmount(instance);
   }
 
