@@ -8976,19 +8976,33 @@ def test_private_names_stay_in_the_page():
             page.click("#new-session-btn")
             expect(page).to_have_title("Dingo")
             titles(page)
+            # This list is asked for before the session is there, and comes after it.
+            page.lists = []
+            refresh(page)
             send(page, f"Start with Mira, {link}")
             assert titles(page) == ["Dingo"]
             expect(page.locator('#timeline a[href]')).to_have_count(0)
-            # The list that names the session takes a while. Dingo never sends one without it after this answer.
-            page.lists = []
+            late, page.lists = page.lists, []
+            assert late, "the page did not ask for the list"
             page.held.pop().fulfill(json=dict(ok=True, run_id="fresh", left=None))
+            # The next list, which would name the session, fails.
+            for _ in range(200):
+                while page.lists:
+                    page.lists.pop().fulfill(status=503, json=dict(error="busy"))
+                if page.evaluate("sessionStorage.getItem('dingo.session')") == "fresh":
+                    break
+                page.wait_for_timeout(50)
+            else:
+                raise AssertionError("the new session did not open")
+            for route in late:
+                respond(route)
             page.wait_for_timeout(300)
-            assert titles(page) == ["Dingo"]
+            assert titles(page) == ["Dingo"], "an old list opened another session"
             runs.insert(0, dict(session("Fresh", f"Start with Mira, {link}", "running"), private=private))
             lists, page.lists = page.lists, None
-            assert lists, "the page did not ask for the list"
             for route in lists:
                 respond(route)
+            refresh(page)
             expect(page).to_have_title("Dingo" if private else "Fresh · Dingo")
             assert not any("Mira" in title for title in titles(page))
             expect(page.locator('#timeline a[href*="example.test"]')).to_have_count(0 if private else 1)

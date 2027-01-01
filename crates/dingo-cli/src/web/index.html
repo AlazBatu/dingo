@@ -8519,6 +8519,7 @@
         ['diff-stats','count-diff','count-checks'].forEach(function(id) { document.getElementById(id).textContent = ''; });
       }
       state.selectedId = runId;
+      if (changed) pollBeforeChoice = pollSerial;
       if (changed && state.activeTab === 'board') loadBoard();
       if (changed && state.activeTab === 'checks') loadMaintenance();
       try {
@@ -18785,6 +18786,8 @@
     }
 
     var lastAppliedPoll = 0, pollSerial = 0, pollFailureStreak = 0;
+    /* The last list that was asked for before the open session was chosen. One without that session is older than it. */
+    var pollBeforeChoice = 0;
     var OFFLINE_FAILURE_THRESHOLD = 3;
     var POLL_MAX_BACKOFF_MS = 15000;
     var pollTimer = null;
@@ -18826,6 +18829,7 @@
       var serial = ++pollSerial;
       return apiGet('/api/runs?limit=' + state.runLimit).then(function (data) {
         if (serial < lastAppliedPoll) return;
+        if (serial <= pollBeforeChoice && state.selectedId && !(data.runs || []).some(function (r) { return r.id === state.selectedId; })) return;
         lastAppliedPoll = serial;
         pollFailureStreak = 0;
         lastRunsOkAt = Date.now();
