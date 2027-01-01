@@ -22,7 +22,8 @@ Dingo is open source. The person who asks for a feature is one of its users, not
 
 The repository is public. It holds the product, and what somebody needs to build, test and change it.
 
-- Reviews, reports, plans, drafts and measurements go to `docs/`. Git ignores that folder.
+- Reviews, reports, plans, drafts, measurements and the maintainer's own procedures go to `docs/`. Git ignores that folder.
+- Roles and skills of one person stay with that person, not in `.dingo/` or `.claude/` of this repository.
 - Everything in the repository is in English, commit messages too, whatever language the chat is in. The exceptions are words that the program has to recognize, and test data.
 
 ## Design Before Patch
@@ -51,7 +52,7 @@ Always install local release builds with:
 
 ## Releases
 
-Follow `.claude/skills/release/SKILL.md` for every release: it lists what has to change (version, README, pictures, site, GitHub page) and in which order. `python3 scripts/release.py check` fails when a place names another version.
+The maintainer follows `docs/release.md` for every release: it lists what has to change (version, README, pictures, site, GitHub page) and in which order. Like all of `docs/` it is not published. `python3 scripts/release.py check` fails when a place names another version.
 
 ## Interface Work
 

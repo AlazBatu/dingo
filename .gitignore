@@ -12,6 +12,8 @@ node_modules/
 # Work on Dingo itself stays on this computer: notes, reviews, drafts, and settings of other tools
 /docs/
 /reviews/
+/.claude/
+/.dingo/
 /preview*.html
 /.mcp.json*
 daemon.start.log

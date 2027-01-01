@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The mechanical parts of a Dingo release. `.claude/skills/release/SKILL.md` has the whole procedure.
+"""The mechanical parts of a Dingo release. The maintainer's `docs/release.md` has the whole procedure.
 
     scripts/release.py bump 0.1.3          write the version everywhere it has to be
     scripts/release.py check               every place names the same version (CI runs this)
