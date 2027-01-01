@@ -8174,8 +8174,9 @@ def test_a_line_draws_the_sent_message():
             assert all(near(f["place"], path[0]["place"]) for f in path), path
             # The words come when the outline is nearly there, and the line goes.
             shown = next(f["at"] for f in path if not f["hidden"])
-            gone = next(f["at"] for f in path if not f["line"] and f["at"] > shown)
-            assert 400 <= shown and gone <= 1800, (shown, gone)
+            # Counted from the first frame, because a slow computer takes a while to get there.
+            began, line = path[0]["at"], [f["at"] for f in path if f["line"]]
+            assert 400 <= shown and line[-1] - began <= 1500 and not path[-1]["line"], (began, shown, line[-1])
             fronts = [round(f["front"], 4) for f in drawn if f["front"] is not None]
             # A slow computer may not draw the last piece, which is no longer than the one before it.
             assert fronts == sorted(fronts) and 2 * fronts[-1] - fronts[-2] >= .99, fronts
@@ -8852,12 +8853,14 @@ def test_private_names_stay_in_the_page():
             page = browser.new_page(viewport={"width": width, "height": 860}, reduced_motion="reduce")
             page.set_default_timeout(4000)
             keep_errors(page, problems)
-            page.held = []
+            page.held, page.lists = [], None
 
             def handler(route):
                 path = route.request.url.split("?")[0]
                 if route.request.method == "POST" and path.endswith(("/follow", "/api/runs")):
                     return page.held.append(route)
+                if path.endswith("/api/runs") and page.lists is not None:
+                    return page.lists.append(route)
                 if path.endswith("/zephyr/events"):
                     after = int(route.request.url.split("after=")[1].split("&")[0]) if "after=" in route.request.url else -1
                     return route.fulfill(json=dict(events=[e for e in log if e["seq"] > after], truncated=False))
@@ -8976,11 +8979,16 @@ def test_private_names_stay_in_the_page():
             send(page, f"Start with Mira, {link}")
             assert titles(page) == ["Dingo"]
             expect(page.locator('#timeline a[href]')).to_have_count(0)
+            # The list that names the session takes a while. Dingo never sends one without it after this answer.
+            page.lists = []
             page.held.pop().fulfill(json=dict(ok=True, run_id="fresh", left=None))
             page.wait_for_timeout(300)
             assert titles(page) == ["Dingo"]
             runs.insert(0, dict(session("Fresh", f"Start with Mira, {link}", "running"), private=private))
-            refresh(page)
+            lists, page.lists = page.lists, None
+            assert lists, "the page did not ask for the list"
+            for route in lists:
+                respond(route)
             expect(page).to_have_title("Dingo" if private else "Fresh · Dingo")
             assert not any("Mira" in title for title in titles(page))
             expect(page.locator('#timeline a[href*="example.test"]')).to_have_count(0 if private else 1)

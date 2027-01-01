@@ -76,11 +76,13 @@ class InstallLocalPs1Tests(unittest.TestCase):
         self.assertEqual((self.keep_dir / "previous.exe").read_bytes(), b"v1", "a second -Undo brings the own build back")
 
     def make_fake_installer(self, out: Path, tag: str, exit_code: int = 0) -> None:
+        # Without a condition: PowerShell refuses code that can never run.
+        write = f"File.WriteAllText(Path.Combine(d, \"dingo-desktop.exe\"), \"{tag}\");" if exit_code == 0 else ""
         src = (
             "using System; using System.IO; class P { static int Main() {"
             f" var d = Path.Combine(Environment.GetEnvironmentVariable(\"LOCALAPPDATA\"), \"Dingo\");"
             f" Directory.CreateDirectory(d);"
-            f" if ({exit_code} == 0) File.WriteAllText(Path.Combine(d, \"dingo-desktop.exe\"), \"{tag}\");"
+            f" {write}"
             f" return {exit_code}; }}" + "}"
         )
         cmd = f"Add-Type -TypeDefinition '{src}' -OutputAssembly '{out}' -OutputType ConsoleApplication"

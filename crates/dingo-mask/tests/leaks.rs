@@ -328,23 +328,27 @@ fn a_number_or_a_code_in_an_unknown_attribute_refuses_the_workbook() {
     assert_eq!(desk.files("masked"), wanted);
 }
 
-/// Reading the rest of the word again for each name in it would take minutes.
+/// Reading the rest of the word again for each name in it took a minute for 125 KB.
 #[test]
-fn a_megabyte_of_names_without_a_space_takes_seconds() {
+fn the_time_for_names_without_a_space_grows_with_their_length() {
     let desk = Desk::new(RULES);
     desk.write("real/0.csv", known());
-    let word = |names: &[&str]| names.concat().repeat(1_000_000 / names.concat().len());
-    desk.write(
-        "real/a.txt",
-        word(&["AyşeYılmaz", "Arçelik", "Ali", "Kaya", "Can"]),
-    );
-    desk.write("real/b.txt", word(&["ayşeyılmaz", "ali", "arçeliği"]));
-    desk.write("real/c.txt", word(&["Ali2", "Kaya7", "Can\u{ad}"]));
-    let start = std::time::Instant::now();
-    desk.mask();
-    // Less than a second for each, also without optimizations.
-    let took = start.elapsed();
-    assert!(took.as_secs() < 20, "{took:?}");
+    let mask = |size: usize| {
+        let word = |names: &[&str]| names.concat().repeat(size / names.concat().len());
+        desk.write(
+            "real/a.txt",
+            word(&["AyşeYılmaz", "Arçelik", "Ali", "Kaya", "Can"]),
+        );
+        desk.write("real/b.txt", word(&["ayşeyılmaz", "ali", "arçeliği"]));
+        desk.write("real/c.txt", word(&["Ali2", "Kaya7", "Can\u{ad}"]));
+        let start = std::time::Instant::now();
+        desk.mask();
+        start.elapsed()
+    };
+    // Eight times the text takes about eight times as long, on any computer. Reading again for
+    // each name would take up to 64 times as long.
+    let (short, long) = (mask(30_000), mask(240_000));
+    assert!(long < short * 16, "{short:?}, then {long:?}");
     for file in ["a", "b", "c"] {
         let masked = desk.text(&format!("masked/{file}.txt"));
         assert!(!bare(&masked).contains("yilmaz"), "{file}");
