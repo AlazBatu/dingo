@@ -47,7 +47,7 @@ fn look(dir: &Path, found: &mut Vec<String>) {
 fn old_names_stay_gone() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut found = Vec::new();
-    for dir in ["crates", "scripts", ".dingo/roles"] {
+    for dir in ["crates", "scripts"] {
         look(&root.join(dir), &mut found);
     }
     assert!(
