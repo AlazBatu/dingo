@@ -63,12 +63,17 @@ class InstallLocalPs1Tests(unittest.TestCase):
         (self.repo / "website" / "install.ps1").write_text("exit 1\n")
         self.assertNotEqual(self.run_ps("-Undo").returncode, 0)
         self.assertTrue((self.keep_dir / "previous.txt").is_file() and (self.keep_dir / "current.exe").is_file())
+        (self.repo / "website" / "install.ps1").write_text("exit 0\n")
+        self.assertNotEqual(self.run_ps("-Undo").returncode, 0, "the app is missing, and that is no success")
+        self.assertTrue((self.keep_dir / "previous.txt").is_file())
+        (self.install_dir / "dingo-desktop.exe").write_text("released")
         (self.repo / "website" / "install.ps1").write_text("Set-Content -LiteralPath $env:MARKER -Value \"$($env:DINGO_VERSION)|$($env:DINGO_CLI_ONLY)|$($env:DINGO_ZIP_URL)\" -NoNewline\n")
         marker = self.root / "ver.txt"
         res = self.run_ps("-Undo", MARKER=str(marker), DINGO_CLI_ONLY="1", DINGO_ZIP_URL="https://example.invalid/x.zip")
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
         self.assertEqual(marker.read_text(), "0.1.9||")
         self.assertFalse((self.keep_dir / "previous.txt").exists() or (self.keep_dir / "current.exe").exists())
+        self.assertEqual((self.keep_dir / "previous.exe").read_bytes(), b"v1", "a second -Undo brings the own build back")
 
     def make_fake_installer(self, out: Path, tag: str, exit_code: int = 0) -> None:
         src = (
@@ -148,6 +153,16 @@ class InstallLocalPs1Tests(unittest.TestCase):
         self.assertEqual((self.keep_dir / "current.exe").read_bytes(), v2.read_bytes())
         self.assertEqual((self.keep_dir / "previous.exe").read_bytes(), v1.read_bytes())
         self.assertFalse((self.keep_dir / "previous.txt").exists())
+
+        shutil.copy2(Path(os.environ["SystemRoot"]) / "System32" / "PING.EXE", self.install_dir / "dingo.exe")
+        running = subprocess.Popen([str(self.install_dir / "dingo.exe"), "-n", "60", "127.0.0.1"], stdout=subprocess.DEVNULL)
+        try:
+            refused = self.run_ps("-Undo", DINGO_UNINSTALL_KEY=reg_key)
+        finally:
+            running.kill()
+            running.wait()
+        self.assertIn("Dingo is open", refused.stderr + refused.stdout)
+        self.assertEqual((self.install_dir / "dingo-desktop.exe").read_text(), "v2")
 
         u1 = self.run_ps("-Undo", DINGO_UNINSTALL_KEY=reg_key)
         self.assertEqual(u1.returncode, 0, u1.stderr + u1.stdout)

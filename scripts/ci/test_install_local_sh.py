@@ -96,8 +96,12 @@ class InstallLocalShTests(unittest.TestCase):
         res = self.run_sh("--app", DINGO_INSTALL_APP=str(target), FAKE_VER="v2")
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual((read_ver(target), read_ver(prev)), ("v2", "v1"))
-        self.assertIn("--undo", res.stdout)
         self.assertIn("reopen", res.stdout.lower())
+        # The command that it prints works as it stands, for this app and no other.
+        undo = next(line for line in res.stdout.splitlines() if line.startswith("To undo: "))[len("To undo: "):]
+        r0 = subprocess.run(["bash", "-c", undo], env={**os.environ, "HOME": str(self.root)}, capture_output=True, text=True)
+        self.assertEqual((r0.returncode, read_ver(target)), (0, "v1"), r0.stderr)
+        self.run_sh("--undo", DINGO_INSTALL_APP=str(target))
         r1 = self.run_sh("--undo", DINGO_INSTALL_APP=str(target))
         self.assertEqual(r1.returncode, 0, r1.stderr)
         self.assertEqual((read_ver(target), read_ver(prev)), ("v1", "v2"))
@@ -113,6 +117,11 @@ class InstallLocalShTests(unittest.TestCase):
         for flag in ("--app", "--undo"):
             bad = self.run_sh(flag, DINGO_INSTALL_APP=str(self.dest / "Dingo.bin"))
             self.assertNotEqual(bad.returncode, 0)
+
+    def test_first_install_offers_no_undo(self) -> None:
+        res = self.run_sh("--app", DINGO_INSTALL_APP=str(self.dest / "Dingo.app"))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertNotIn("undo", res.stdout)
 
     def test_low_disk_and_missing_tauri_cli(self) -> None:
         target = self.dest / "Dingo.AppImage"

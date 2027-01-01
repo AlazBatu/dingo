@@ -36,6 +36,11 @@ resolve_app_target() {
     prev="$dest_dir/.${name}.previous"
 }
 
+# The same target again: without it the command would undo another app.
+undo_command() {
+    printf '%s%q --undo' "${DINGO_INSTALL_APP:+DINGO_INSTALL_APP=$(printf '%q' "$target") }" "$0"
+}
+
 check_disk_space() {
     local dir="$1" free_kb
     while [[ ! -e "$dir" ]]; do dir="$(dirname "$dir")"; done
@@ -118,7 +123,7 @@ install_app() {
     swap "$target" "$prev" "$new"
     trap - EXIT
     echo "Installed $target"
-    echo "To undo: $0 --undo"
+    if [[ -e "$prev" ]]; then echo "To undo: $(undo_command)"; fi
     echo "Quit and reopen Dingo to use the new version."
 }
 
@@ -142,7 +147,7 @@ undo_app() {
         mv "$prev" "$target"
     fi
     echo "Restored $target"
-    echo "Run '$0 --undo' again to switch back."
+    if [[ -e "$prev" ]]; then echo "To switch back: $(undo_command)"; fi
     echo "Quit and reopen Dingo to use this version."
 }
 

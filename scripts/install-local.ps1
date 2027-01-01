@@ -19,6 +19,7 @@ if ($App -and $Undo) { throw 'Choose either -App or -Undo, not both.' }
 $repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $installDir = Join-Path $env:LOCALAPPDATA 'Dingo'
 $keepDir = Join-Path $env:LOCALAPPDATA 'DingoLocalBuild'
+$appExe = Join-Path $installDir 'dingo-desktop.exe'
 $currentExe = Join-Path $keepDir 'current.exe'
 $previousExe = Join-Path $keepDir 'previous.exe'
 $previousTxt = Join-Path $keepDir 'previous.txt'
@@ -37,6 +38,12 @@ function Assert-DingoNotRunning {
     if ($running.Count -gt 0) {
         throw "Dingo is open (process $($running.Id -join ', ')). Quit it and run this command again."
     }
+}
+
+# Runs an installer without windows. True when it went well and the app is there.
+function Invoke-Setup([string]$Path) {
+    $proc = Start-Process -FilePath $Path -ArgumentList '/S' -Wait -PassThru
+    return $proc.ExitCode -eq 0 -and (Test-Path -LiteralPath $appExe -PathType Leaf)
 }
 
 function Assert-FreeSpace {
@@ -104,17 +111,15 @@ function Install-App {
     if ($exes.Count -ne 1) { throw "Expected 1 installer .exe in $bundleDir, found $($exes.Count)." }
     $installer = $exes[0].FullName
     $priorVersion = Get-InstalledVersion
-    $appExe = Join-Path $installDir 'dingo-desktop.exe'
 
-    $proc = Start-Process -FilePath $installer -ArgumentList '/S' -Wait -PassThru
-    if ($proc.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $appExe -PathType Leaf)) {
+    if (-not (Invoke-Setup $installer)) {
         $hint = if (Test-Path -LiteralPath $currentExe -PathType Leaf) {
             "To restore the previous app, run: & `"$currentExe`" /S"
         } elseif ($priorVersion) {
             $webPs1 = [IO.Path]::Combine($repoRoot, 'website', 'install.ps1')
             "To restore version $priorVersion, run: `$env:DINGO_VERSION='$priorVersion'; & `"$webPs1`""
         } else { 'No previous local build is saved.' }
-        throw "Installer failed (exit code $($proc.ExitCode)) or $appExe is missing. $hint"
+        throw "The installer failed, or $appExe is missing. $hint"
     }
 
     if (-not (Test-Path -LiteralPath $keepDir)) { New-Item -ItemType Directory -Path $keepDir -Force | Out-Null }
@@ -138,14 +143,16 @@ function Install-App {
     }
 
     Write-Host "Installed $appExe"
-    Write-Host 'To undo: .\scripts\install-local.ps1 -Undo'
-    Write-Host 'Quit and reopen Dingo to use the new version.'
+    if ((Test-Path -LiteralPath $previousExe) -or (Test-Path -LiteralPath $previousTxt)) {
+        Write-Host 'To undo: .\scripts\install-local.ps1 -Undo'
+    }
+    Write-Host 'Open Dingo to use the new version.'
 }
 
 function Undo-App {
+    Assert-DingoNotRunning
     if (Test-Path -LiteralPath $previousExe -PathType Leaf) {
-        $proc = Start-Process -FilePath $previousExe -ArgumentList '/S' -Wait -PassThru
-        if ($proc.ExitCode -ne 0) { throw "Previous installer failed with exit code $($proc.ExitCode)." }
+        if (-not (Invoke-Setup $previousExe)) { throw "The installer of the previous app failed, or $appExe is missing: $previousExe" }
         $swapExe = Join-Path $keepDir 'swap.exe'
         if (Test-Path -LiteralPath $currentExe -PathType Leaf) {
             Move-Item -LiteralPath $currentExe -Destination $swapExe -Force
@@ -158,8 +165,8 @@ function Undo-App {
                 throw
             }
         } else { Move-Item -LiteralPath $previousExe -Destination $currentExe -Force }
-        Write-Host 'Restored the previous desktop app. Run -Undo again to switch back.'
-        Write-Host 'Quit and reopen Dingo to use this version.'
+        Write-Host 'Restored the previous desktop app.'
+        if (Test-Path -LiteralPath $previousExe) { Write-Host 'Run -Undo again to switch back.' }
     } elseif (Test-Path -LiteralPath $previousTxt -PathType Leaf) {
         $ver = (Get-Content -LiteralPath $previousTxt -Raw).Trim()
         if (-not $ver) { throw 'Nothing to undo.' }
@@ -176,9 +183,10 @@ function Undo-App {
                 else { Set-Item "Env:$k" -Value $saved[$k] }
             }
         }
-        Remove-Item -LiteralPath $previousTxt, $currentExe -Force -ErrorAction SilentlyContinue
-        Write-Host "Restored released version $ver."
-        Write-Host 'Quit and reopen Dingo to use this version.'
+        if (-not (Test-Path -LiteralPath $appExe -PathType Leaf)) { throw "$appExe is missing after website\install.ps1." }
+        if (Test-Path -LiteralPath $currentExe -PathType Leaf) { Move-Item -LiteralPath $currentExe -Destination $previousExe -Force }
+        Remove-Item -LiteralPath $previousTxt -Force -ErrorAction SilentlyContinue
+        Write-Host "Restored released version $ver. Run -Undo again for your own build."
     } else { throw 'Nothing to undo.' }
 }
 
