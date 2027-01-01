@@ -3870,13 +3870,13 @@ pub fn execute_queued_run_with_routing(
         trigger: options.actor.trigger.as_deref(),
     });
     match place {
-        Ok(place) => execute_queued_run_in(
+        Ok(place) => execute_turn(
             &place,
             store,
             provider_adapter,
             watchdog_adapter,
-            options,
             initial,
+            TurnKind::New { options },
             on_progress,
         ),
         Err(reason) => Err(fail_run_before_loop(
@@ -3887,6 +3887,148 @@ pub fn execute_queued_run_with_routing(
             reason,
             on_progress,
         )),
+    }
+}
+
+struct TurnCommon<'a> {
+    data_dir: &'a Path,
+    watchdog: Option<ProviderId>,
+    max_retries: u32,
+    max_tool_calls: u32,
+    verify: &'a VerifyConfig,
+    role_instructions: Option<&'a str>,
+    watchdog_instructions: Option<&'a str>,
+    cancel_flag: &'a Option<Arc<AtomicBool>>,
+    permission_policy: &'a PermissionPolicy,
+    approval_handler: &'a Option<ApprovalCallback>,
+}
+
+enum TurnKind<'a> {
+    New {
+        options: &'a RunOptions,
+    },
+    FollowUp {
+        options: &'a ContinueOptions,
+        follow_up: crate::private_chat::Accepted,
+        is_follow_up: bool,
+    },
+}
+
+impl<'a> TurnKind<'a> {
+    fn common(&self) -> TurnCommon<'a> {
+        match self {
+            TurnKind::New { options } => TurnCommon {
+                data_dir: &options.data_dir,
+                watchdog: options.watchdog,
+                max_retries: options.max_retries,
+                max_tool_calls: options.max_tool_calls,
+                verify: &options.verify,
+                role_instructions: options.role_instructions.as_deref(),
+                watchdog_instructions: options.watchdog_instructions.as_deref(),
+                cancel_flag: &options.cancel_flag,
+                permission_policy: &options.permission_policy,
+                approval_handler: &options.approval_handler,
+            },
+            TurnKind::FollowUp { options, .. } => TurnCommon {
+                data_dir: &options.data_dir,
+                watchdog: options.watchdog,
+                max_retries: options.max_retries,
+                max_tool_calls: options.max_tool_calls,
+                verify: &options.verify,
+                role_instructions: options.role_instructions.as_deref(),
+                watchdog_instructions: options.watchdog_instructions.as_deref(),
+                cancel_flag: &options.cancel_flag,
+                permission_policy: &options.permission_policy,
+                approval_handler: &options.approval_handler,
+            },
+        }
+    }
+}
+
+struct PreparedWorkspace {
+    worktree_handle: Option<WorktreeHandle>,
+    owns_worktree: bool,
+    created_worktree: Option<(PathBuf, String)>,
+    exec_dir: PathBuf,
+}
+
+fn fail_pre_loop(
+    turn: &TurnKind<'_>,
+    store: &SqliteStore,
+    data_dir: &Path,
+    run_id: &str,
+    max_attempts: u32,
+    err: EngineError,
+    on_progress: &mut dyn FnMut(RunProgress),
+) -> EngineError {
+    match turn {
+        TurnKind::New { .. } => {
+            fail_run_before_loop(store, data_dir, run_id, max_attempts, err, on_progress)
+        }
+        TurnKind::FollowUp { .. } => err,
+    }
+}
+
+fn prepare_turn_workspace(
+    place: &Place,
+    store: &SqliteStore,
+    run: &RunRecord,
+    turn: &TurnKind<'_>,
+    is_direct_mode: bool,
+) -> Result<PreparedWorkspace, EngineError> {
+    match turn {
+        TurnKind::New { options } => {
+            // Before a worktree is made of it.
+            check_private_folders(&[&options.project_root])?;
+            let (worktree_handle, owns_worktree, created_worktree) =
+                resolve_session_worktree(place, store, options, &run.id, is_direct_mode)?;
+            let exec_dir = worktree_handle
+                .as_ref()
+                .map(|h| h.worktree_path.clone())
+                .unwrap_or_else(|| options.project_root.clone());
+            ensure_exec_dir_matches_session_worktree(
+                store,
+                &run.id,
+                &options.project_root,
+                &exec_dir,
+                worktree_handle.as_ref(),
+                is_direct_mode,
+            )?;
+            check_private_folders(&[&exec_dir])?;
+            place.check_exec_dir(&options.data_dir, &exec_dir)?;
+            Ok(PreparedWorkspace {
+                worktree_handle,
+                owns_worktree,
+                created_worktree,
+                exec_dir,
+            })
+        }
+        TurnKind::FollowUp { options, .. } => {
+            let worktree_handle = reconstruct_session_worktree(place, store, run, is_direct_mode)?;
+            let exec_dir = worktree_handle
+                .as_ref()
+                .map(|h| h.worktree_path.clone())
+                .or_else(|| run.worktree_path.clone().filter(|p| p.exists()))
+                .unwrap_or_else(|| run.project_root.clone());
+            check_private_folders(&[&run.project_root, &exec_dir])?;
+            place.check_exec_dir(&options.data_dir, &exec_dir)?;
+            ensure_exec_dir_matches_session_worktree(
+                store,
+                &run.id,
+                &run.project_root,
+                &exec_dir,
+                worktree_handle.as_ref(),
+                is_direct_mode,
+            )?;
+            let owns_worktree =
+                !is_direct_mode && worktree_handle.is_some() && run.worktree_path.is_some();
+            Ok(PreparedWorkspace {
+                worktree_handle,
+                owns_worktree,
+                created_worktree: None,
+                exec_dir,
+            })
+        }
     }
 }
 
@@ -4062,8 +4204,7 @@ fn guard_waiting_folder_and_session(
     if run.status == RunStatus::Waiting && !is_follow_up {
         if let Some(previous) = previous_exec_dir.as_deref().filter(|previous| {
             !previous.is_dir()
-                || (same_exec_dir(exec_dir, project_root)
-                    && !same_exec_dir(previous, project_root))
+                || (same_exec_dir(exec_dir, project_root) && !same_exec_dir(previous, project_root))
         }) {
             return Err(EngineError::FolderGone(previous.to_path_buf()));
         }
@@ -4085,16 +4226,15 @@ fn maybe_auto_compact(
     provider_adapter: &dyn CliAdapter,
     config: &ProjectConfig,
     existing_events: &[StoredEvent],
-    context_window_tokens: u64,
-    auto_compact_threshold_pct: u8,
+    options: &ContinueOptions,
     on_progress: &mut dyn FnMut(RunProgress),
 ) -> Result<(), EngineError> {
     let (used_tokens, effective_window, effective_threshold) = resolve_auto_compact_params(
         existing_events,
         run,
         config,
-        context_window_tokens,
-        auto_compact_threshold_pct,
+        options.context_window_tokens,
+        options.auto_compact_threshold_pct,
     );
     if !should_auto_compact(used_tokens, effective_window, effective_threshold) {
         return Ok(());
@@ -4229,209 +4369,289 @@ fn prepare_follow_up_prompt(
     })
 }
 
-fn execute_queued_run_in(
+fn project_git_baseline(
+    place: &Place,
+    project_root: &Path,
+    worktree_handle: Option<&WorktreeHandle>,
+    is_direct_mode: bool,
+) -> (Option<NoRepo>, Option<String>) {
+    let no_repo = missing_worktree(place, project_root, worktree_handle, is_direct_mode);
+    // Without a repository to make a worktree from, the project's own files are the right ones.
+    let initial_project_porcelain =
+        if !is_direct_mode && worktree_handle.is_none() && no_repo.is_none() && !place.is_private()
+        {
+            git_status_porcelain(project_root)
+        } else {
+            None
+        };
+    (no_repo, initial_project_porcelain)
+}
+
+fn execute_turn(
     place: &Place,
     store: &SqliteStore,
     provider_adapter: &dyn CliAdapter,
     watchdog_adapter: Option<&dyn CliAdapter>,
-    options: &RunOptions,
-    initial: RunRecord,
+    mut run: RunRecord,
+    turn: TurnKind<'_>,
     on_progress: &mut dyn FnMut(RunProgress),
 ) -> Result<RunRecord, EngineError> {
-    let mut initial = initial;
-    let mut policy = options.permission_policy.clone();
-    if let Some(profile) = store.begin_bot_turn(&mut initial, true)? {
-        profile.limit(&mut policy);
+    let common = turn.common();
+    let (project_root, role_name, parent_run_id, provider, requested_merge_policy) = match &turn {
+        TurnKind::New { options } => (
+            options.project_root.clone(),
+            options.role_name.clone(),
+            options.parent_run_id.clone(),
+            options.provider,
+            options.merge_policy,
+        ),
+        TurnKind::FollowUp { .. } => (
+            run.project_root.clone(),
+            run.role_name.clone(),
+            run.parent_run_id.clone(),
+            run.provider,
+            run.merge_policy,
+        ),
+    };
+
+    let mut policy = common.permission_policy.clone();
+    // Preserves the current call order on each path (new: bot turn then note_turn;
+    // follow-up: note_turn then bot turn).
+    match &turn {
+        TurnKind::New { .. } => {
+            if let Some(profile) = store.begin_bot_turn(&mut run, true)? {
+                profile.limit(&mut policy);
+            }
+            store.note_turn(&run.id, common.approval_handler.is_some())?;
+        }
+        TurnKind::FollowUp { .. } => {
+            store.note_turn(&run.id, common.approval_handler.is_some())?;
+            if let Some(profile) = store.begin_bot_turn(&mut run, false)? {
+                profile.limit(&mut policy);
+            }
+        }
     }
-    let run_id = initial.id.clone();
-    store.note_turn(&run_id, options.approval_handler.is_some())?;
-    let read_only = is_read_only_role(&options.role_name)
+    let run_id = run.id.clone();
+    let read_only = is_read_only_role(&role_name)
         || policy.mode == crate::permissions::PermissionMode::ReadOnly;
-    let is_direct_mode = read_only || is_direct_role(&options.role_name);
+    let is_direct_mode = read_only || is_direct_role(&role_name);
     let max_attempts = if is_direct_mode {
         1
     } else {
-        options.max_retries.saturating_add(1)
+        common.max_retries.saturating_add(1)
     };
-    let created_at_ms = initial.created_at_ms;
-    let run_name = initial.name.clone().unwrap_or_else(|| run_id.clone());
+    let run_name = run.name.clone().unwrap_or_else(|| run_id.clone());
     let _heartbeat_guard =
         RunHeartbeatGuard::start(store.clone(), run_id.clone(), DEFAULT_HEARTBEAT_INTERVAL);
 
-    let config = match ProjectConfig::load_for_new_run(&options.project_root, &options.data_dir) {
-        Ok(config) => config,
-        Err(err) => {
-            return Err(fail_run_before_loop(
-                store,
-                &options.data_dir,
-                &run_id,
-                max_attempts,
-                err.into(),
-                on_progress,
-            ));
-        }
-    };
-
-    configure_global_sandbox(&options.data_dir, &config);
-    // Before a worktree is made of it.
-    if let Err(reason) = check_private_folders(&[&options.project_root]) {
-        return Err(fail_run_before_loop(
+    let fail = |err: EngineError, on_progress: &mut dyn FnMut(RunProgress)| {
+        fail_pre_loop(
+            &turn,
             store,
-            &options.data_dir,
-            &run_id,
-            max_attempts,
-            reason,
-            on_progress,
-        ));
-    }
-
-    let (worktree_handle, owns_worktree, created_worktree) =
-        match resolve_session_worktree(place, store, options, &run_id, is_direct_mode) {
-            Ok(resolved) => resolved,
-            Err(err) => {
-                return Err(fail_run_before_loop(
-                    store,
-                    &options.data_dir,
-                    &run_id,
-                    max_attempts,
-                    err,
-                    on_progress,
-                ));
-            }
-        };
-
-    let exec_dir = worktree_handle
-        .as_ref()
-        .map(|h| h.worktree_path.clone())
-        .unwrap_or_else(|| options.project_root.clone());
-    if let Err(err) = ensure_exec_dir_matches_session_worktree(
-        store,
-        &run_id,
-        &options.project_root,
-        &exec_dir,
-        worktree_handle.as_ref(),
-        is_direct_mode,
-    ) {
-        return Err(fail_run_before_loop(
-            store,
-            &options.data_dir,
+            common.data_dir,
             &run_id,
             max_attempts,
             err,
             on_progress,
-        ));
-    }
-    let checked = check_private_folders(&[&exec_dir])
-        .and_then(|()| place.check_exec_dir(&options.data_dir, &exec_dir));
-    if let Err(reason) = checked {
-        return Err(fail_run_before_loop(
-            store,
-            &options.data_dir,
-            &run_id,
-            max_attempts,
-            reason,
-            on_progress,
-        ));
-    }
-    let writer = worktree_handle
+        )
+    };
+    let config = match ProjectConfig::load_for_new_run(&project_root, common.data_dir) {
+        Ok(config) => config,
+        Err(err) => return Err(fail(err.into(), on_progress)),
+    };
+    configure_global_sandbox(common.data_dir, &config);
+
+    let workspace = match prepare_turn_workspace(place, store, &run, &turn, is_direct_mode) {
+        Ok(workspace) => workspace,
+        Err(err) => return Err(fail(err, on_progress)),
+    };
+    let writer = workspace
+        .worktree_handle
         .as_ref()
         .map(|h| crate::workspace::lock_writer(&h.worktree_path))
         .transpose()
-        .map_err(|err| {
-            fail_run_before_loop(
-                store,
-                &options.data_dir,
-                &run_id,
-                max_attempts,
-                err.into(),
-                on_progress,
-            )
-        })?;
-    if let Err(err) = store.set_last_exec_dir(&run_id, &exec_dir) {
+        .map_err(|err| fail(err.into(), on_progress))?;
+    if let TurnKind::FollowUp { is_follow_up, .. } = &turn {
+        guard_waiting_folder_and_session(
+            store,
+            &mut run,
+            &project_root,
+            &workspace.exec_dir,
+            *is_follow_up,
+        )?;
+    }
+    if let Err(err) = store.set_last_exec_dir(&run_id, &workspace.exec_dir) {
         eprintln!("dingo: failed to record exec dir for {run_id}: {err}");
     }
 
     let _lifecycle_guard = RunLifecycleGuard::start(
         place,
         &run_id,
-        Some(&run_name),
-        &options.project_root,
-        &exec_dir,
-        &options.data_dir,
+        match &turn {
+            TurnKind::New { .. } => Some(run_name.as_str()),
+            TurnKind::FollowUp { .. } => run.name.as_deref(),
+        },
+        &project_root,
+        &workspace.exec_dir,
+        common.data_dir,
     );
-
-    emit_run_started(
-        on_progress,
-        &initial.id,
-        options.parent_run_id.as_deref(),
-        &options.role_name,
-        options.provider,
-        options.watchdog,
-        is_direct_mode,
-        initial.prompt.clone(),
-        Some(run_name),
-        &exec_dir,
-        worktree_handle.as_ref().map(|h| h.worktree_path.clone()),
-    );
-    let prepared = prepare_new_turn_prompt(
-        store,
-        &config,
-        options,
-        &initial.prompt,
-        worktree_handle.as_ref(),
-        created_worktree,
-        on_progress,
-    );
-
-    let no_repo = missing_worktree(
-        place,
-        &options.project_root,
-        worktree_handle.as_ref(),
-        is_direct_mode,
-    );
-    // Without a repository to make a worktree from, the project's own files are the right ones.
-    let initial_project_porcelain =
-        if !is_direct_mode && worktree_handle.is_none() && no_repo.is_none() && !place.is_private()
-        {
-            git_status_porcelain(&options.project_root)
-        } else {
-            None
-        };
 
     // Nobody could do the work for it in a private session.
-    let alpha_delegate_only =
-        !place.is_private() && alpha_delegate_only_for(&options.role_name, &config);
-    let merge_policy = merge_policy_after(options.merge_policy, &options.verify);
-    let recorder = start_turn_recorder(
-        store,
-        &exec_dir,
-        &run_id,
-        read_only,
-        place.is_private(),
-        alpha_delegate_only,
-        worktree_handle.as_ref(),
-        Some(1),
-    );
+    let alpha_delegate_only = !place.is_private() && alpha_delegate_only_for(&role_name, &config);
+    let merge_policy = merge_policy_after(requested_merge_policy, common.verify);
+    let (prepared, recorder, no_repo, initial_project_porcelain) = match &turn {
+        TurnKind::New { options } => {
+            emit_run_started(
+                on_progress,
+                &run_id,
+                parent_run_id.as_deref(),
+                &role_name,
+                provider,
+                common.watchdog,
+                is_direct_mode,
+                run.prompt.clone(),
+                Some(run_name),
+                &workspace.exec_dir,
+                workspace
+                    .worktree_handle
+                    .as_ref()
+                    .map(|h| h.worktree_path.clone()),
+            );
+            let prepared = prepare_new_turn_prompt(
+                store,
+                &config,
+                options,
+                &run.prompt,
+                workspace.worktree_handle.as_ref(),
+                workspace.created_worktree,
+                on_progress,
+            );
+            let (no_repo, initial_project_porcelain) = project_git_baseline(
+                place,
+                &project_root,
+                workspace.worktree_handle.as_ref(),
+                is_direct_mode,
+            );
+            // Started after worktree setup so the first snapshot includes copied files and setup output.
+            let recorder = start_turn_recorder(
+                store,
+                &workspace.exec_dir,
+                &run_id,
+                read_only,
+                place.is_private(),
+                alpha_delegate_only,
+                workspace.worktree_handle.as_ref(),
+                Some(1),
+            );
+            (prepared, recorder, no_repo, initial_project_porcelain)
+        }
+        TurnKind::FollowUp {
+            options,
+            follow_up,
+            is_follow_up,
+        } => {
+            let (include_prompt, existing_events) = active_transcript(store.list_events(&run.id)?);
+            // Notifications are not user turns. Missing checkpoints must not shift later turns.
+            let turn_seq = is_follow_up.then(|| {
+                existing_events.iter().filter(|e| user_message(e)).count() as u32
+                    + u32::from(include_prompt && !run.prompt.is_empty())
+                    + 1
+            });
+            let recorder = start_turn_recorder(
+                store,
+                &workspace.exec_dir,
+                &run_id,
+                read_only,
+                place.is_private(),
+                alpha_delegate_only,
+                workspace.worktree_handle.as_ref(),
+                turn_seq,
+            );
+            maybe_auto_compact(
+                store,
+                &mut run,
+                provider_adapter,
+                &config,
+                &existing_events,
+                options,
+                on_progress,
+            )?;
+            let prepared = prepare_follow_up_prompt(
+                place,
+                store,
+                &run,
+                common.data_dir,
+                follow_up,
+                *is_follow_up,
+                alpha_delegate_only,
+            )?;
+            let (no_repo, initial_project_porcelain) = project_git_baseline(
+                place,
+                &project_root,
+                workspace.worktree_handle.as_ref(),
+                is_direct_mode,
+            );
+            emit_run_started(
+                on_progress,
+                &run_id,
+                parent_run_id.as_deref(),
+                &role_name,
+                provider,
+                common.watchdog,
+                is_direct_mode,
+                prepared.started_prompt.clone(),
+                run.name.clone(),
+                &workspace.exec_dir,
+                workspace
+                    .worktree_handle
+                    .as_ref()
+                    .map(|h| h.worktree_path.clone())
+                    .or_else(|| run.worktree_path.clone().filter(|p| p.exists())),
+            );
+            (prepared, recorder, no_repo, initial_project_porcelain)
+        }
+    };
 
+    // Preserves the current difference: new turns inspect options.permission_policy before
+    // begin_bot_turn limits `policy`, while follow-ups inspect the limited `policy`.
+    let tools_read_only = match &turn {
+        TurnKind::New { options } => {
+            options.permission_policy.mode == crate::permissions::PermissionMode::ReadOnly
+        }
+        TurnKind::FollowUp { .. } => policy.mode == crate::permissions::PermissionMode::ReadOnly,
+    };
     let frozen_system_instructions = if place.is_private() {
         Some(crate::private_run::instructions(
-            &exec_dir,
-            &options.role_name,
+            &workspace.exec_dir,
+            &role_name,
         ))
     } else {
         build_effective_role_instructions_with_data_dir(
-            &options.project_root,
-            &exec_dir,
-            Some(&options.data_dir),
-            &options.role_name,
-            options.role_instructions.as_deref(),
+            &project_root,
+            &workspace.exec_dir,
+            Some(common.data_dir),
+            &role_name,
+            common.role_instructions,
             &crate::session_tools::names_in_session(
                 provider_adapter.kind(),
-                options.approval_handler.is_some(),
-                options.permission_policy.mode == crate::permissions::PermissionMode::ReadOnly,
+                common.approval_handler.is_some(),
+                tools_read_only,
                 alpha_delegate_only,
             ),
         )
+    };
+
+    let actor = match &turn {
+        TurnKind::New { options } if run.bot_id.is_none() => options.actor.clone(),
+        _ => ActorContext::for_execution(&run, alpha_delegate_only),
+    };
+    let session_id = match &turn {
+        TurnKind::New { .. } => None,
+        TurnKind::FollowUp { .. } => run.session_id.clone(),
+    };
+    let initial_status = match &turn {
+        TurnKind::New { .. } => RunStatus::Queued,
+        TurnKind::FollowUp { .. } => run.status,
     };
 
     let mut ctx = RunContext {
@@ -4439,16 +4659,16 @@ fn execute_queued_run_in(
         store,
         config: &config,
         run_id: &run_id,
-        role_name: &options.role_name,
-        data_dir: &options.data_dir,
-        project_root: &options.project_root,
+        role_name: &role_name,
+        data_dir: common.data_dir,
+        project_root: &project_root,
         seq: prepared.seq,
         max_attempts,
-        max_tool_calls: options.max_tool_calls,
-        cancel_flag: options.cancel_flag.clone(),
+        max_tool_calls: common.max_tool_calls,
+        cancel_flag: common.cancel_flag.clone(),
         permission_policy: &policy,
-        approval_handler: options.approval_handler.clone(),
-        session_id: None,
+        approval_handler: common.approval_handler.clone(),
+        session_id,
         shortened: false,
         cached_quota_snapshot: None,
         fetch_live_quota_for_fallback: true,
@@ -4457,14 +4677,10 @@ fn execute_queued_run_in(
         backoff_cap_ms: DEFAULT_BACKOFF_CAP_MS,
         fallback_adapter_factory: None,
         alpha_delegate_only,
-        actor: if initial.bot_id.is_some() {
-            ActorContext::for_execution(&initial, alpha_delegate_only)
-        } else {
-            options.actor.clone()
-        },
+        actor,
         turn_end: TurnEnd {
             recorder,
-            hook_dir: may_run_finish_hooks(&options.role_name, &policy).then(|| exec_dir.clone()),
+            hook_dir: may_run_finish_hooks(&role_name, &policy).then(|| workspace.exec_dir.clone()),
             merges: !is_direct_mode && merge_policy == MergePolicy::AutoMerge,
             brings_results: place.is_private(),
         },
@@ -4474,7 +4690,7 @@ fn execute_queued_run_in(
     if let Some(reason) = &no_repo {
         ctx.warn_about_missing_worktree(reason, watchdog_adapter.is_some());
     }
-    ctx.warn_about_skipped_files(&options.role_name);
+    ctx.warn_about_skipped_files(&role_name);
     ctx.warn_about_pictures(&prepared.pictures_text);
     if let Some(notice) = ctx.place.added_notice() {
         ctx.emit_system_notice(warning(notice));
@@ -4492,31 +4708,31 @@ fn execute_queued_run_in(
             watchdog_adapter
         },
         &LoopParams {
-            initial_status: RunStatus::Queued,
-            primary_role: &options.role_name,
+            initial_status,
+            primary_role: &role_name,
             raw_task_prompt: &prepared.raw_task_prompt,
             turn_body: &prepared.turn_body,
             said: prepared
                 .said_only_user_text
                 .then_some(&prepared.pictures_text),
-            run_started_ms: created_at_ms,
-            exec_dir: &exec_dir,
-            worktree_handle: worktree_handle.as_ref(),
-            owns_worktree,
+            run_started_ms: run.created_at_ms,
+            exec_dir: &workspace.exec_dir,
+            worktree_handle: workspace.worktree_handle.as_ref(),
+            owns_worktree: workspace.owns_worktree,
             initial_project_porcelain: initial_project_porcelain.as_deref(),
             verify: if is_direct_mode {
                 &no_verify
             } else {
-                &options.verify
+                common.verify
             },
             role_instructions: frozen_system_instructions.as_deref(),
-            watchdog_instructions: options.watchdog_instructions.as_deref(),
+            watchdog_instructions: common.watchdog_instructions,
         },
     );
     let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(err) => {
-            notify_parent_best_effort(store, &options.data_dir, &run_id);
+            notify_parent_best_effort(store, common.data_dir, &run_id);
             return Err(err);
         }
     };
@@ -4533,17 +4749,17 @@ fn execute_queued_run_in(
         &outcome,
         is_direct_mode,
         merge_policy,
-        worktree_handle.as_ref(),
+        workspace.worktree_handle.as_ref(),
         max_attempts,
     ) {
-        notify_parent_best_effort(store, &options.data_dir, &run_id);
+        notify_parent_best_effort(store, common.data_dir, &run_id);
         return Err(err);
     }
 
     let record = store
         .get_run(&run_id)?
         .ok_or_else(|| StoreError::RunNotFound(run_id.clone()))?;
-    notify_parent_best_effort(store, &options.data_dir, &run_id);
+    notify_parent_best_effort(store, common.data_dir, &run_id);
     Ok(record)
 }
 
@@ -4856,7 +5072,7 @@ pub fn continue_run(
     options: &ContinueOptions,
     on_progress: &mut dyn FnMut(RunProgress),
 ) -> Result<RunRecord, EngineError> {
-    let mut run = store
+    let run = store
         .get_run(run_id)?
         .ok_or_else(|| StoreError::RunNotFound(run_id.to_owned()))?;
 
@@ -4884,258 +5100,19 @@ pub fn continue_run(
     // Before anything is stored.
     let follow_up = (options.follow_up_prompt).accept(&options.data_dir, &run.project_root)?;
     let is_follow_up = !options.follow_up_prompt.is_blank();
-    store.note_turn(&run.id, options.approval_handler.is_some())?;
-
-    let mut policy = options.permission_policy.clone();
-    if let Some(profile) = store.begin_bot_turn(&mut run, false)? {
-        profile.limit(&mut policy);
-    }
-    let _heartbeat_guard =
-        RunHeartbeatGuard::start(store.clone(), run.id.clone(), DEFAULT_HEARTBEAT_INTERVAL);
-
-    let config = ProjectConfig::load_for_new_run(&run.project_root, &options.data_dir)?;
-
-    configure_global_sandbox(&options.data_dir, &config);
-
-    let read_only = is_read_only_role(&run.role_name)
-        || policy.mode == crate::permissions::PermissionMode::ReadOnly;
-    let is_direct_mode = read_only || is_direct_role(&run.role_name);
-    let worktree_handle = reconstruct_session_worktree(&place, store, &run, is_direct_mode)?;
-
-    let exec_dir = worktree_handle
-        .as_ref()
-        .map(|h| h.worktree_path.clone())
-        .or_else(|| run.worktree_path.clone().filter(|p| p.exists()))
-        .unwrap_or_else(|| run.project_root.clone());
-    check_private_folders(&[&run.project_root, &exec_dir])?;
-    place.check_exec_dir(&options.data_dir, &exec_dir)?;
-    ensure_exec_dir_matches_session_worktree(
-        store,
-        &run.id,
-        &run.project_root,
-        &exec_dir,
-        worktree_handle.as_ref(),
-        is_direct_mode,
-    )?;
-    let writer = worktree_handle
-        .as_ref()
-        .map(|h| crate::workspace::lock_writer(&h.worktree_path))
-        .transpose()?;
-    let project_root = run.project_root.clone();
-    guard_waiting_folder_and_session(store, &mut run, &project_root, &exec_dir, is_follow_up)?;
-    if let Err(err) = store.set_last_exec_dir(&run.id, &exec_dir) {
-        eprintln!("dingo: failed to record exec dir for {}: {err}", run.id);
-    }
-    let owns_worktree = !is_direct_mode && worktree_handle.is_some() && run.worktree_path.is_some();
-    let _lifecycle_guard = RunLifecycleGuard::start(
+    execute_turn(
         &place,
-        &run.id,
-        run.name.as_deref(),
-        &run.project_root,
-        &exec_dir,
-        &options.data_dir,
-    );
-
-    let (include_prompt, existing_events) = active_transcript(store.list_events(&run.id)?);
-    let alpha_delegate_only =
-        !place.is_private() && alpha_delegate_only_for(&run.role_name, &config);
-    let merge_policy = merge_policy_after(run.merge_policy, &options.verify);
-    // Notifications are not user turns. Missing checkpoints must not shift later turns.
-    let turn_seq = is_follow_up.then(|| {
-        existing_events.iter().filter(|e| user_message(e)).count() as u32
-            + u32::from(include_prompt && !run.prompt.is_empty())
-            + 1
-    });
-    let recorder = start_turn_recorder(
         store,
-        &exec_dir,
-        &run.id,
-        read_only,
-        place.is_private(),
-        alpha_delegate_only,
-        worktree_handle.as_ref(),
-        turn_seq,
-    );
-
-    maybe_auto_compact(
-        store,
-        &mut run,
         provider_adapter,
-        &config,
-        &existing_events,
-        options.context_window_tokens,
-        options.auto_compact_threshold_pct,
-        on_progress,
-    )?;
-
-    let max_attempts = if is_direct_mode {
-        1
-    } else {
-        options.max_retries.saturating_add(1)
-    };
-    let prepared = prepare_follow_up_prompt(
-        &place,
-        store,
-        &run,
-        &options.data_dir,
-        &follow_up,
-        is_follow_up,
-        alpha_delegate_only,
-    )?;
-
-    let no_repo = missing_worktree(
-        &place,
-        &run.project_root,
-        worktree_handle.as_ref(),
-        is_direct_mode,
-    );
-    let initial_project_porcelain =
-        if !is_direct_mode && worktree_handle.is_none() && no_repo.is_none() && !place.is_private()
-        {
-            git_status_porcelain(&run.project_root)
-        } else {
-            None
-        };
-
-    emit_run_started(
-        on_progress,
-        &run.id,
-        run.parent_run_id.as_deref(),
-        &run.role_name,
-        run.provider,
-        options.watchdog,
-        is_direct_mode,
-        prepared.started_prompt,
-        run.name.clone(),
-        &exec_dir,
-        worktree_handle
-            .as_ref()
-            .map(|h| h.worktree_path.clone())
-            .or_else(|| run.worktree_path.clone().filter(|p| p.exists())),
-    );
-
-    let frozen_system_instructions = if place.is_private() {
-        Some(crate::private_run::instructions(&exec_dir, &run.role_name))
-    } else {
-        build_effective_role_instructions_with_data_dir(
-            &run.project_root,
-            &exec_dir,
-            Some(&options.data_dir),
-            &run.role_name,
-            options.role_instructions.as_deref(),
-            &crate::session_tools::names_in_session(
-                provider_adapter.kind(),
-                options.approval_handler.is_some(),
-                policy.mode == crate::permissions::PermissionMode::ReadOnly,
-                alpha_delegate_only,
-            ),
-        )
-    };
-
-    let mut ctx = RunContext {
-        place: &place,
-        store,
-        config: &config,
-        run_id: &run.id,
-        role_name: &run.role_name,
-        data_dir: &options.data_dir,
-        project_root: &run.project_root,
-        seq: prepared.seq,
-        max_attempts,
-        max_tool_calls: options.max_tool_calls,
-        cancel_flag: options.cancel_flag.clone(),
-        permission_policy: &policy,
-        approval_handler: options.approval_handler.clone(),
-        session_id: run.session_id.clone(),
-        shortened: false,
-        cached_quota_snapshot: None,
-        fetch_live_quota_for_fallback: true,
-        adapter_retry_max: DEFAULT_ADAPTER_MAX_RETRIES,
-        backoff_base_ms: DEFAULT_BACKOFF_BASE_MS,
-        backoff_cap_ms: DEFAULT_BACKOFF_CAP_MS,
-        fallback_adapter_factory: None,
-        alpha_delegate_only,
-        actor: ActorContext::for_execution(&run, alpha_delegate_only),
-        turn_end: TurnEnd {
-            recorder,
-            hook_dir: may_run_finish_hooks(&run.role_name, &policy).then(|| exec_dir.clone()),
-            merges: !is_direct_mode && merge_policy == MergePolicy::AutoMerge,
-            brings_results: place.is_private(),
+        watchdog_adapter,
+        run,
+        TurnKind::FollowUp {
+            options,
+            follow_up,
+            is_follow_up,
         },
         on_progress,
-    };
-
-    if let Some(reason) = &no_repo {
-        ctx.warn_about_missing_worktree(reason, watchdog_adapter.is_some());
-    }
-    ctx.warn_about_skipped_files(&run.role_name);
-    ctx.warn_about_pictures(&prepared.pictures_text);
-    if let Some(notice) = ctx.place.added_notice() {
-        ctx.emit_system_notice(warning(notice));
-    }
-    let no_verify = VerifyConfig::default();
-    let outcome = run_execution_loop(
-        &mut ctx,
-        provider_adapter,
-        if is_direct_mode {
-            None
-        } else {
-            watchdog_adapter
-        },
-        &LoopParams {
-            initial_status: run.status,
-            primary_role: &run.role_name,
-            raw_task_prompt: &prepared.raw_task_prompt,
-            turn_body: &prepared.turn_body,
-            said: prepared
-                .said_only_user_text
-                .then_some(&prepared.pictures_text),
-            run_started_ms: run.created_at_ms,
-            exec_dir: &exec_dir,
-            worktree_handle: worktree_handle.as_ref(),
-            owns_worktree,
-            initial_project_porcelain: initial_project_porcelain.as_deref(),
-            verify: if is_direct_mode {
-                &no_verify
-            } else {
-                &options.verify
-            },
-            role_instructions: frozen_system_instructions.as_deref(),
-            watchdog_instructions: options.watchdog_instructions.as_deref(),
-        },
-    );
-    let outcome = match outcome {
-        Ok(outcome) => outcome,
-        Err(err) => {
-            notify_parent_best_effort(store, &options.data_dir, &run.id);
-            return Err(err);
-        }
-    };
-
-    drop(writer);
-    if outcome.status == RunStatus::Waiting {
-        return Ok(store
-            .get_run(&run.id)?
-            .ok_or_else(|| StoreError::RunNotFound(run.id.clone()))?);
-    }
-    if let Err(err) = finalize_run(
-        &mut ctx,
-        &config,
-        &outcome,
-        is_direct_mode,
-        merge_policy,
-        worktree_handle.as_ref(),
-        max_attempts,
-    ) {
-        notify_parent_best_effort(store, &options.data_dir, &run.id);
-        return Err(err);
-    }
-
-    let record = store
-        .get_run(&run.id)?
-        .ok_or_else(|| StoreError::RunNotFound(run.id.clone()))?;
-    notify_parent_best_effort(store, &options.data_dir, &run.id);
-    Ok(record)
+    )
 }
 
 fn build_review_prompt(
@@ -10565,9 +10542,7 @@ EOF
         let store = SqliteStore::open_in_memory().expect("open store");
         let work_dir = TempDirGuard::new("dingo-bot-ro-work");
         let data_dir = TempDirGuard::new("dingo-bot-ro-data");
-        let base = store
-            .bot_snapshot("alpha", None)
-            .expect("alpha snapshot");
+        let base = store.bot_snapshot("alpha", None).expect("alpha snapshot");
         let mut profile = base.profile;
         profile.read_only = true;
         store
