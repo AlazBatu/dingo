@@ -1,2 +1,3 @@
 # Tests compare these byte by byte. Git for Windows would change their line endings.
 crates/dingo-mask/tests/data/** -text
+crates/dingo-cli/src/web/ui.js text eol=lf
