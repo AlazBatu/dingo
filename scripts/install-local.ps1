@@ -9,7 +9,8 @@ if ($Help) {
 Usage: .\scripts\install-local.ps1 [-App | -Undo | -Help]
   (no option)  Build and install the dingo CLI into %USERPROFILE%\.cargo\bin.
   -App         Build and install the desktop app, keeping the previous installer.
-  -Undo        Run the previous installer (or restore the previous released version).
+  -Undo        Run the previous installer, or install the previous released version,
+               which also brings its command line tool.
   -Help        Show this help.
 '@
     exit 0

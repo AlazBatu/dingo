@@ -118,6 +118,15 @@ class InstallLocalShTests(unittest.TestCase):
             bad = self.run_sh(flag, DINGO_INSTALL_APP=str(self.dest / "Dingo.bin"))
             self.assertNotEqual(bad.returncode, 0)
 
+    def test_a_run_that_was_cut_off_keeps_the_only_app(self) -> None:
+        target, prev = self.dest / "Dingo.app", self.dest / ".Dingo.app.previous"
+        self.seed_app(prev, "v1")
+        res = self.run_sh("--app", DINGO_INSTALL_APP=str(target), FAKE_VER="v2")
+        self.assertEqual((res.returncode, read_ver(target), read_ver(prev)), (0, "v2", "v1"), res.stderr)
+        shutil.rmtree(target)
+        self.assertEqual(self.run_sh("--undo", DINGO_INSTALL_APP=str(target)).returncode, 0)
+        self.assertEqual(read_ver(target), "v1")
+
     def test_first_install_offers_no_undo(self) -> None:
         res = self.run_sh("--app", DINGO_INSTALL_APP=str(self.dest / "Dingo.app"))
         self.assertEqual(res.returncode, 0, res.stderr)

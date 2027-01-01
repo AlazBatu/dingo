@@ -120,7 +120,8 @@ architecture.
 ## Package
 
 Build and install the desktop app from the repository root with one command
-(`--undo` / `-Undo` restores the previous one):
+(`--undo` / `-Undo` restores the previous one; on Windows a released version comes
+back with its command line tool):
 
 ```sh
 ./scripts/install-local.sh --app  # macOS and Linux

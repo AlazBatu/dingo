@@ -60,8 +60,9 @@ ensure_tauri_cli() {
 
 swap() {
     local target_path="$1" prev_path="$2" new_path="$3" had_prev=0
-    rm -rf "$prev_path"
+    # Without an app in place, a run was cut off here, and the previous one is all there is.
     if [[ -e "$target_path" || -L "$target_path" ]]; then
+        rm -rf "$prev_path"
         mv "$target_path" "$prev_path"
         had_prev=1
     fi
