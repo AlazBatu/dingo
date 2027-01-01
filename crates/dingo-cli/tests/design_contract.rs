@@ -234,9 +234,10 @@ fn ui_sources_add_no_raw_html_and_no_styles() {
     );
     // The page loads `ui.js` only. Styles of a component would end up in a file that nobody loads.
     assert_clean(
-        "Styles live in index.html, where the other rules check them.",
+        "Styles live in index.html, where the other rules check them. Only the depth of a row is set here.",
         ui_lines(|line| {
-            ["<style", "style=", "var(--"]
+            let line = line.replace("style:padding-left=", "");
+            ["<style", "style=", "style:", "var(--"]
                 .iter()
                 .any(|css| line.contains(css))
         }),

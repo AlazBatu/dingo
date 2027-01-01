@@ -10274,6 +10274,27 @@ def test_sidebar_row_update_keeps_nodes_and_focus():
     assert not problems, problems
 
 
+def test_sidebar_says_when_its_script_did_not_arrive():
+    """Without ui.js the list offers a reload, the rest of the page works, and the reload brings the sessions."""
+    problems, lost = [], [True]
+    with sync_playwright() as p:
+        browser = launch(p)
+        page = browser.new_page(viewport={"width": 1360, "height": 860}, reduced_motion="reduce")
+        page.set_default_timeout(6000)
+        keep_errors(page, problems)
+        page.route("**/*", respond)
+        page.route("**/ui.js", lambda route: route.abort() if lost[0] else respond(route))
+        page.goto(PRIVATE_LINK)
+        expect(page.locator("#run-list")).to_contain_text("Sessions could not be loaded")
+        page.click("#new-session-btn")
+        lost[0] = False
+        page.locator("#run-list").get_by_role("button", name="Reload").click()
+        expect(page.locator('#run-list [data-run-id="vega"]')).to_be_visible()
+        browser.close()
+    forget_requests()
+    assert not problems, problems
+
+
 def test_sidebar_state_sync_keeps_svelte_in_sync():
     """In-place state sync (e.g. clicking Stop) must go through Svelte so later updates never stall."""
     saved = list(runs)

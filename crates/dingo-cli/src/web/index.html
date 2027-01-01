@@ -892,6 +892,7 @@
     @media (hover: hover) { button.run-list-more:hover { background: var(--hover); color: var(--text); } }
     .run-list-empty { padding: 12px 8px; color: var(--muted); font-size: var(--t2); }
     .run-list-empty strong { display: block; color: var(--text); font-weight: 500; }
+    .run-list-empty .btn-secondary { margin-top: 12px; }
     .bot-list-wrap { flex: 1; min-height: 0; display: flex; flex-direction: column; }
     .bot-row { position: relative; display: flex; align-items: center; gap: 12px; width: 100%; padding: 9px; border: 0; border-radius: var(--r2); background: none; color: var(--text); text-align: left; cursor: pointer; }
     .bot-row.selected { background: var(--active); }
@@ -6767,6 +6768,13 @@
       if (renderSidebar.__sig === sidebarSig) return;
       renderSidebar.__sig = sidebarSig;
       renderBotsSidebar();
+      /* `ui.js` comes in a request of its own, which a lost connection can cut off. */
+      if (!window.DingoUI) {
+        var lost = el('div', 'run-list-empty');
+        lost.append(el('strong', '', 'Sessions could not be loaded'), plainButton('btn-secondary', 'Reload', function () { window.location.reload(); }));
+        document.getElementById('run-list').replaceChildren(lost);
+        return;
+      }
       state.visibleIds = getSessionList().update({
         runs: state.runs,
         selectedId: state.selectedId,
