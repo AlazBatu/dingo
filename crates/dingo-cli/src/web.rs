@@ -523,6 +523,15 @@ fn handle_connection(
                 include_str!("web/mic.js"),
             );
         }
+        ("GET", Route::UiScript) => {
+            respond(
+                &mut stream,
+                200,
+                "OK",
+                "text/javascript; charset=utf-8",
+                include_str!("web/ui.js"),
+            );
+        }
         ("GET", Route::Status) => {
             respond_json(&mut stream, 200, &api_status(data_dir, access.host));
         }
@@ -1452,6 +1461,7 @@ enum Route {
     PrivateDelete,
     PrivateAdded,
     MicScript,
+    UiScript,
     Dictation,
     DictationQuiet,
     DictationLive,
@@ -1543,6 +1553,7 @@ type RouteBuilder = fn(&[&str]) -> Option<Route>;
 static ROUTES: &[(&str, RouteBuilder)] = &[
     ("/", |_| Some(Route::Index)),
     ("/mic.js", |_| Some(Route::MicScript)),
+    ("/ui.js", |_| Some(Route::UiScript)),
     ("/api/status", |_| Some(Route::Status)),
     ("/api/config", |_| Some(Route::Config)),
     ("/api/runs", |_| Some(Route::Runs)),
@@ -1760,7 +1771,7 @@ static ROUTES: &[(&str, RouteBuilder)] = &[
 /// The only routes that answer without the access key. They serve fixed files,
 /// because the browser cannot attach the key to a page or script load.
 fn is_public(route: &Route) -> bool {
-    matches!(route, Route::Index | Route::MicScript)
+    matches!(route, Route::Index | Route::MicScript | Route::UiScript)
 }
 
 fn route(path: &str) -> Route {
@@ -8297,7 +8308,7 @@ mod tests {
         let dir = temp_data_dir("no-key");
         seed_run(&dir);
         let addr = start_server(&dir);
-        let public = ["/", "/mic.js"];
+        let public = ["/", "/mic.js", "/ui.js"];
         let other_key = format!("X-Dingo-Editor: {}\r\n", uuid::Uuid::new_v4());
         let mut protected = 0;
         for (pattern, _) in ROUTES {
@@ -8904,7 +8915,8 @@ mod tests {
             "view panes need the tabpanel role"
         );
         assert!(
-            INDEX_HTML.contains("row.setAttribute('role', 'treeitem')"),
+            include_str!("../ui/src/SessionList.svelte").contains(r#"role="treeitem""#)
+                && include_str!("web/ui.js").contains("treeitem"),
             "session rows need tree item semantics"
         );
         assert!(

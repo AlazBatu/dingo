@@ -2495,6 +2495,7 @@
   </div>
   <div id="toast-host" class="toast-host" aria-live="polite"></div>
 
+  <script src="/ui.js"></script>
   <script>
   (function () {
     'use strict';
@@ -6638,17 +6639,6 @@
     /* -------------------------------------------------------------------
        Column 1: Sessions Sidebar
        ------------------------------------------------------------------- */
-    /* Single lowercased searchable string per run, built once per render pass. */
-    function runHaystack(r) {
-      return [
-        r.name, r.id, r.role, packRoleLabel(r.role), r.provider, r.watchdog, r.status,
-        r.branch, r.base_branch, r.prompt, r.summary, r.error, r.project_root,
-        r.private_folder || ''
-      ].map(function (v) {
-        return v === null || v === undefined ? '' : String(v).toLowerCase();
-      }).join('\n');
-    }
-
     /* Drops cached event-text hits and invalidates any in-flight search response. */
     function clearSearchHits() {
       state.searchHitQuery = '';
@@ -6709,6 +6699,49 @@
       scheduleSearchHits();
     }
 
+    var sessionListHandle = null;
+    function getSessionList() {
+      if (sessionListHandle) return sessionListHandle;
+      sessionListHandle = window.DingoUI.mountSessionList(document.getElementById('run-list'), {
+        runAvatar: function (run, size) { return runAvatar(run, size); },
+        avatarKey: function (run) {
+          var b = botForRun(run);
+          var prof = (b && b.profile) || b || {};
+          var botId = (b && b.bot_id) || 'alpha';
+          var color = /^#[0-9a-f]{6}$/i.test(prof.color || '') ? prof.color : '#f2b43c';
+          return run.id + '|' + botId + '|' + color + '|' + (prof.avatar || '');
+        },
+        updateAvatarMood: function (node, mood) { dingoFaces.mood(node, mood); },
+        runSign: function (run) { return runSign(run); },
+        runName: function (run) { return runName(run); },
+        sessionTitle: function (run) { return sessionTitle(run); },
+        projectName: function (run) { return projectName(run); },
+        packRoleLabel: function (role) { return packRoleLabel(role); },
+        modelLabel: function (provider, model) { return modelLabel(provider, model); },
+        statusLabel: function (status) { return statusLabel(status); },
+        taskSummary: function (run) { return taskSummary(run); },
+        plural: function (n, one, many) { return plural(n, one, many); },
+        icon: function (name) { return icon(name); },
+        selectRun: function (runId) { selectRun(runId); },
+        toggleProject: function (path) {
+          if (state.closedProjects[path]) delete state.closedProjects[path];
+          else state.closedProjects[path] = 1;
+          try { localStorage.setItem('dingo.closedProjects', JSON.stringify(state.closedProjects)); } catch (_) {}
+          renderSidebar();
+        },
+        toggleParent: function (runId, expanded) {
+          state.expandedParents[runId] = expanded;
+          renderSidebar();
+        },
+        toggleAllAgents: function (runId, showAll) {
+          state.allAgents[runId] = showAll;
+          renderSidebar();
+        },
+        loadOlderRuns: function () { loadOlderRuns(); }
+      });
+      return sessionListHandle;
+    }
+
     function renderSidebar() {
       /* Skip the rebuild while runs and filters are unchanged: focus and selection survive. */
       var sidebarSig = [
@@ -6728,193 +6761,23 @@
       if (renderSidebar.__sig === sidebarSig) return;
       renderSidebar.__sig = sidebarSig;
       renderBotsSidebar();
-      var list = document.getElementById('run-list');
-      /* Keep keyboard focus on the same row (or its twist control) when the
-         list is rebuilt by polling. */
-      var active = document.activeElement;
-      var focusId = null;
-      var focusTwist = false;
-      if (active && list.contains(active)) {
-        focusTwist = active.classList.contains('twist-btn');
-        var rowEl = active.closest ? active.closest('.run-row') : null;
-        if (rowEl) focusId = rowEl.getAttribute('data-run-id');
-      }
-      list.textContent = '';
-
-      var byId = {};
-      var childrenOf = {};
-      state.runs.forEach(function (r) { byId[r.id] = r; });
-      state.runs.forEach(function (r) {
-        if (r.parent_run_id && byId[r.parent_run_id]) {
-          if (!childrenOf[r.parent_run_id]) childrenOf[r.parent_run_id] = [];
-          childrenOf[r.parent_run_id].push(r);
-        }
+      state.visibleIds = getSessionList().update({
+        runs: state.runs,
+        selectedId: state.selectedId,
+        page: state.page,
+        filter: state.filter,
+        search: state.search,
+        searchHitQuery: state.searchHitQuery,
+        searchHits: state.searchHits,
+        pendingApprovals: state.pendingApprovals,
+        expandedParents: state.expandedParents,
+        closedProjects: state.closedProjects,
+        allAgents: state.allAgents,
+        runLimit: state.runLimit,
+        runLimitStep: RUN_LIMIT_STEP,
+        runLimitMax: RUN_LIMIT_MAX,
+        activeStatuses: ACTIVE_STATUSES
       });
-
-      /* Pending approvals per run, plus each run's total including descendants. */
-      var ownPending = {};
-      state.pendingApprovals.forEach(function (a) {
-        ownPending[a.run_id] = (ownPending[a.run_id] || 0) + 1;
-      });
-      var treePending = {};
-      function pendingTree(r, seen) {
-        if (treePending[r.id] !== undefined) return treePending[r.id];
-        if (seen[r.id]) return 0;
-        seen[r.id] = true;
-        var n = ownPending[r.id] || 0;
-        (childrenOf[r.id] || []).forEach(function (k) { n += pendingTree(k, seen); });
-        treePending[r.id] = n;
-        return n;
-      }
-      state.runs.forEach(function (r) { pendingTree(r, {}); });
-
-      var terms = state.search.toLowerCase().split(/\s+/).filter(Boolean);
-      var filtering = terms.length > 0;
-      var eventHits = filtering && state.searchHitQuery === state.search.trim().toLowerCase()
-        ? state.searchHits
-        : null;
-      var haystacks = {};
-      if (filtering) {
-        state.runs.forEach(function (r) { haystacks[r.id] = runHaystack(r); });
-      }
-      function haystackOf(r) {
-        var hay = haystacks[r.id];
-        if (hay === undefined) { hay = runHaystack(r); haystacks[r.id] = hay; }
-        return hay;
-      }
-      function matches(r) {
-        if (state.filter === 'active' && !ACTIVE_STATUSES[r.status] && r.status !== 'waiting') return false;
-        if (state.filter === 'ready_for_merge' && r.status !== 'ready_for_merge') return false;
-        if (state.filter === 'done' && r.status !== 'completed') return false;
-        if (state.filter === 'failed' && r.status !== 'failed') return false;
-        if (state.filter === 'cancelled' && r.status !== 'cancelled') return false;
-        if (!filtering) return true;
-        /* Server-side event-text hits are an extra OR source next to the field terms. */
-        if (eventHits && eventHits.has(r.id)) return true;
-        var hay = haystackOf(r);
-        return terms.every(function (t) { return hay.indexOf(t) >= 0; });
-      }
-
-      var roots = state.runs.filter(function (r) {
-        if (r.trigger === 'bot_chat') return false;
-        return !r.parent_run_id || !byId[r.parent_run_id];
-      });
-
-      var rendered = 0;
-      var visibleIds = [];
-      var projects = new Map();
-      roots.forEach(function (root) {
-        var path = root.project_root || '';
-        if (!projects.has(path)) projects.set(path, []);
-        projects.get(path).push(root);
-      });
-      /* The open session carries its agents with it: working ones first, then the
-         newest, folded after five. */
-      var selectedRoot = state.selectedId;
-      for (var hop = 0; hop < 16 && byId[selectedRoot] && byId[byId[selectedRoot].parent_run_id]; hop++) selectedRoot = byId[selectedRoot].parent_run_id;
-      function rank(r) { return ACTIVE_STATUSES[r.status] ? 0 : treePending[r.id] ? 0 : r.id === state.selectedId ? 1 : 2; }
-      projects.forEach(function (sessions, path) {
-        var closed = !!state.closedProjects[path] && !filtering && state.filter === 'all';
-        var heading = el('button', 'project-heading');
-        heading.type = 'button';
-        heading.title = sessions[0] && sessions[0].private ? projectName(sessions[0]) : path;
-        heading.setAttribute('aria-expanded', String(!closed));
-        heading.append(icon('down'), el('span', '', projectName(sessions[0])));
-        heading.addEventListener('click', function () {
-          if (state.closedProjects[path]) delete state.closedProjects[path];
-          else state.closedProjects[path] = 1;
-          try { localStorage.setItem('dingo.closedProjects', JSON.stringify(state.closedProjects)); } catch (_) {}
-          renderSidebar();
-        });
-        function branch(run, depth) {
-          var kids = childrenOf[run.id] || [];
-          var descendants = kids.slice().sort(function (a, b) { return rank(a) - rank(b) || b.created_at_ms - a.created_at_ms; })
-            .map(function (r) { return branch(r, depth + 1); }).filter(Boolean);
-          if (!matches(run) && !descendants.length) return null;
-          var expanded = state.expandedParents[run.id] !== undefined ? !!state.expandedParents[run.id]
-            : run.id === selectedRoot || ((filtering || state.filter !== 'all') && descendants.length > 0);
-          return function (host) {
-            rendered++;
-            /* A collapsed branch hides its children, so it carries their approvals. */
-            var pending = expanded ? (ownPending[run.id] || 0) : (treePending[run.id] || 0);
-            host.appendChild(buildRunRow(run, depth, kids.length, expanded, pending));
-            visibleIds.push(run.id);
-            if (!expanded) return;
-            var fold = !filtering && descendants.length > 6 && !state.allAgents[run.id];
-            descendants.slice(0, fold ? 5 : descendants.length).forEach(function (show) { show(host); });
-            if (descendants.length <= 6 || filtering) return;
-            var more = el('button', 'run-more', fold ? 'Show ' + (descendants.length - 5) + ' more' : 'Show fewer');
-            more.type = 'button';
-            more.addEventListener('click', function () { state.allAgents[run.id] = fold; renderSidebar(); });
-            host.appendChild(more);
-          };
-        }
-        sessions.forEach(function (root) {
-          var show = branch(root, 0);
-          if (!show) return;
-          if (!heading.isConnected) list.appendChild(heading);
-          if (closed) return;
-          var group = el('div', 'run-group' + (root.id === selectedRoot && state.page === 'session' ? ' on' : ''));
-          group.setAttribute('role', 'none');
-          list.appendChild(group);
-          show(group);
-        });
-      });
-      state.visibleIds = visibleIds;
-
-      if (!rendered) {
-        var empty = el('div', 'run-list-empty');
-        if (!state.runs.length) {
-          empty.appendChild(el('strong', '', 'No sessions yet'));
-          empty.appendChild(document.createTextNode('Describe a task to start the first one.'));
-        } else {
-          empty.textContent = 'No sessions match.';
-        }
-        list.appendChild(empty);
-      }
-
-      /* A full page means the server may hold older sessions outside the window. */
-      if (state.runs.length >= state.runLimit && state.runLimit < RUN_LIMIT_MAX) {
-        var step = Math.min(RUN_LIMIT_STEP, RUN_LIMIT_MAX - state.runLimit);
-        var more = el('button', 'run-list-more', 'Load older sessions (+' + step + ')');
-        more.type = 'button';
-        more.setAttribute('aria-label', 'Load older sessions, ' + step + ' more');
-        more.addEventListener('click', function () { loadOlderRuns(); });
-        list.appendChild(more);
-      }
-
-      /* Event-text hits can point at runs outside the loaded page; say so instead of hiding them. */
-      if (eventHits) {
-        var knownIds = {};
-        state.runs.forEach(function (r) { knownIds[r.id] = 1; });
-        var outside = 0;
-        eventHits.forEach(function (id) { if (!knownIds[id]) outside++; });
-        if (outside > 0) {
-          if (state.runLimit < RUN_LIMIT_MAX) {
-            var moreHits = el('button', 'run-list-more', outside + ' match(es) outside the loaded list (+' +
-              Math.min(RUN_LIMIT_STEP, RUN_LIMIT_MAX - state.runLimit) + ')');
-            moreHits.type = 'button';
-            moreHits.setAttribute('aria-label', 'Load older sessions to see ' + outside + ' matching session(s)');
-            moreHits.addEventListener('click', function () { loadOlderRuns(); });
-            list.appendChild(moreHits);
-          } else {
-            var note = el('div', 'run-list-more', outside + ' match(es) outside the ' + RUN_LIMIT_MAX + '-run window');
-            note.setAttribute('role', 'status');
-            list.appendChild(note);
-          }
-        }
-      }
-
-      if (focusId) {
-        var focusTargetId = state.visibleIds.indexOf(state.selectedId) >= 0 ? state.selectedId : focusId;
-        var rows = list.querySelectorAll('.run-row');
-        for (var i = 0; i < rows.length; i++) {
-          if (rows[i].getAttribute('data-run-id') !== focusTargetId) continue;
-          var target = focusTwist && focusTargetId === focusId ? rows[i].querySelector('.twist-btn') : rows[i];
-          if (target) target.focus();
-          break;
-        }
-      }
     }
 
     /* Grows the /api/runs page size by one step (cap RUN_LIMIT_MAX) and refetches.
@@ -6924,62 +6787,6 @@
       if (next === state.runLimit) return;
       state.runLimit = next;
       pollRuns();
-    }
-
-    function buildRunRow(run, depth, childCount, expanded, pending) {
-      var isChild = depth > 0;
-      var selected = state.selectedId === run.id;
-      var row = el('div', 'run-row' + (isChild ? ' child' : '') + (selected ? ' selected' : ''));
-      /* A row is a keyboard-selectable treeitem; the count button stays the
-         separate control for opening and closing the subagent branch. */
-      row.setAttribute('role', 'treeitem');
-      row.setAttribute('data-run-id', run.id);
-      row.setAttribute('aria-selected', selected ? 'true' : 'false');
-      row.setAttribute('aria-level', String(depth + 1));
-      if (depth > 0) row.style.paddingLeft = (12 + 14 * (Math.min(depth, 4) - 1)) + 'px';
-      row.setAttribute('tabindex', selected ? '0' : '-1');
-      var face = runAvatar(run, 20);
-      face.classList.add('run-row-avatar');
-      row.appendChild(face);
-      row.appendChild(el('span', 'run-name', isChild ? runName(run) : sessionTitle(run)));
-      if (childCount > 0) {
-        row.setAttribute('aria-expanded', expanded ? 'true' : 'false');
-        var tw = el('button', 'twist-btn', String(childCount));
-        tw.type = 'button';
-        tw.setAttribute('aria-expanded', expanded ? 'true' : 'false');
-        tw.setAttribute('aria-label', (expanded ? 'Hide ' : 'Show ') + plural(childCount, 'agent'));
-        tw.title = tw.getAttribute('aria-label');
-        tw.addEventListener('click', function (ev) {
-          ev.stopPropagation();
-          state.expandedParents[run.id] = !expanded;
-          renderSidebar();
-        });
-        row.appendChild(tw);
-      }
-      if (pending > 0) {
-        var badge = el('span', 'run-state need session-approval-badge', 'Needs you' + (pending > 1 ? ' (' + pending + ')' : ''));
-        badge.title = plural(pending, 'permission request') + ' waiting';
-        row.setAttribute('data-pending-approvals', String(pending));
-        row.appendChild(badge);
-      } else {
-        row.appendChild(stateNode(run));
-      }
-      row.title = [runName(run), packRoleLabel(run.role), modelLabel((run.routing || {}).provider || run.provider, (run.routing || {}).model), statusLabel(run.status), taskSummary(run)].filter(Boolean).join('\n');
-      /* The first click opens the session, the next one hides or shows its agents. The second
-         half of a double click does nothing, or a session would open without them. */
-      function choose(again) {
-        if (state.selectedId !== run.id || state.page !== 'session' || !childCount) { selectRun(run.id); return; }
-        if (again) return;
-        state.expandedParents[run.id] = !expanded;
-        renderSidebar();
-      }
-      row.addEventListener('click', function (e) { choose(e.detail > 1); });
-      row.addEventListener('keydown', function (e) {
-        if (e.target !== row || (e.key !== 'Enter' && e.key !== ' ')) return;
-        e.preventDefault();
-        choose(e.repeat);
-      });
-      return row;
     }
 
     /* -------------------------------------------------------------------
