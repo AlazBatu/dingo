@@ -187,9 +187,8 @@ const READS: &[(&str, Read)] = &[
     ("uncommitted changes", |it| {
         assert!(workspace::worktree_has_uncommitted_changes(&it.repo_root));
     }),
-    ("changed paths", |it| {
-        let paths = workspace::worktree_changed_paths(it).expect("paths");
-        assert!(paths.iter().any(|path| path == "a.t"));
+    ("uncommitted files", |it| {
+        assert!(workspace::uncommitted_file_count(&it.worktree_path).expect("count") > 0);
     }),
     ("branch diff", |it| {
         workspace::diff_worktree_branch(&it.repo_root, "main", "side", false).expect("diff");
@@ -517,7 +516,7 @@ fn a_new_worktree_with_converted_files_is_unchanged() {
         Some("")
     );
     assert!(!workspace::worktree_has_uncommitted_changes(folder));
-    assert_eq!(workspace::worktree_changed_paths(&copy).unwrap(), [""; 0]);
+    assert_eq!(workspace::uncommitted_file_count(folder).unwrap(), 0);
     assert!(!workspace::commit_worktree_changes(&copy, "nothing").unwrap());
 }
 

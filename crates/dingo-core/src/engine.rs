@@ -20,7 +20,10 @@ use crate::adapter::{
     adapter_for_with_timeouts, AdapterError, AdapterRequest, AgentEvent, CliAdapter, ProviderId,
 };
 use crate::build_dirs::BuildDirs;
-use crate::commit_message::{build_commit_message, CommitContext};
+use crate::commit_message::{
+    ask_for_commit_title, build_commit_message, parse_commit_title,
+    without_answers as without_commit_answers,
+};
 use crate::config::{
     clamp_auto_compact_threshold_pct, discover_roles, format_roles_catalog, load_project_context,
     resolve_context_window_for_model, resolve_provider_default_model, ProjectConfig,
@@ -44,10 +47,11 @@ use crate::tools::{enter_run_context, ToolRunContext};
 use crate::turn_context::{Heard, Listener, TurnContext};
 use crate::workflows::{discover_workflows, format_workflows_catalog};
 use crate::workspace::{
-    commit_worktree_changes, create_worktree, detect_git_repo, diff_worktree_branch, find_git_repo,
-    merge_worktree_branch, reconstruct_worktree_handle,
-    run_verification_commands_with_options_in_project, start_from_worktree, worktree_changed_paths,
-    GitRepoInfo, MergePolicy, NoRepo, VerificationResult, WorkspaceError, WorktreeHandle,
+    create_worktree, detect_git_repo, diff_worktree_branch, find_git_repo, merge_worktree_branch,
+    recent_commit_titles, reconstruct_worktree_handle, run_git_with_identity,
+    run_verification_commands_with_options_in_project, stage_changes, staged_files,
+    start_from_worktree, uncommitted_file_count, GitRepoInfo, MergePolicy, NoRepo,
+    VerificationResult, WorkspaceError, WorktreeHandle,
 };
 use crate::worktree_setup::{
     copy_included_files, run_setup_command, setup_not_approved, NotInCopy,
@@ -1080,37 +1084,106 @@ impl<'a> RunContext<'a> {
             if !has_changed || self.store.has_decided_since(self.run_id, began_ms)? {
                 return Ok(());
             }
-            let question = AdapterRequest {
-                prompt: self.store.ask_the_lead(self.run_id),
-                working_dir: params.exec_dir.to_path_buf(),
-                role_instructions: params.role_instructions.map(ToOwned::to_owned),
-            };
-            let last_seq = self.store.next_event_seq(self.run_id)? - 1;
-            let mut aside = Aside::begin(self.store, self.run_id, last_seq, &self.cancel_flag);
-            let role = params.primary_role;
-            let asked = self.run_agent(
-                role,
+            let (said, open, _, res) = self.ask_aside(
                 adapter,
-                &question,
-                None,
-                Some(&session),
-                Some(&mut aside),
+                params,
+                self.store.ask_the_lead(self.run_id),
+                &session,
             )?;
-            if aside.is_open() {
-                turn.error = asked.error;
-                turn.limit_resets_at = asked.limit_resets_at;
-                if !asked.output_text.is_empty() {
-                    turn.output_text = asked.output_text;
-                    turn.summary = asked.summary;
+            if open {
+                turn.error = res.error;
+                turn.limit_resets_at = res.limit_resets_at;
+                if !res.output_text.is_empty() {
+                    turn.output_text = res.output_text;
+                    turn.summary = res.summary;
                 }
             }
             self.store
-                .record_own_decisions(self.run_id, &aside.said, now_ms())
+                .record_own_decisions(self.run_id, &said, now_ms())
         };
         if let Err(err) = recorded {
             eprintln!("dingo: decisions of {} are not listed: {err}", self.run_id);
         }
         Ok(())
+    }
+
+    /// Asks the active session one short question outside the chat transcript.
+    fn ask_aside(
+        &mut self,
+        adapter: &dyn CliAdapter,
+        params: &LoopParams<'_>,
+        prompt: String,
+        session: &str,
+    ) -> Result<(String, bool, bool, AgentPhaseResult), EngineError> {
+        let req = AdapterRequest {
+            prompt,
+            working_dir: params.exec_dir.to_path_buf(),
+            role_instructions: params.role_instructions.map(ToOwned::to_owned),
+        };
+        let last = self.store.next_event_seq(self.run_id)? - 1;
+        let mut aside = Aside::begin(self.store, self.run_id, last, &self.cancel_flag);
+        let role = params.primary_role;
+        let res = self.run_agent(role, adapter, &req, None, Some(session), Some(&mut aside))?;
+        Ok((aside.said.clone(), aside.is_open(), aside.failed, res))
+    }
+
+    /// Commits staged worktree changes with an aside title, or warns on review/read-only leftovers.
+    fn commit_worktree_turn(
+        &mut self,
+        adapter: &dyn CliAdapter,
+        params: &LoopParams<'_>,
+        verifications: &[VerificationResult],
+    ) -> Result<bool, EngineError> {
+        let no_commit = crate::role_id_for_name(params.primary_role) == "watchdog"
+            || is_read_only_role(params.primary_role)
+            || self.permission_policy.mode == crate::permissions::PermissionMode::ReadOnly;
+        let Some(handle) = params.worktree_handle else {
+            return Ok(self.is_cancelled());
+        };
+        if no_commit {
+            let dir = handle.worktree_path.as_path();
+            if let Ok(n @ 1..) = uncommitted_file_count(dir) {
+                let (noun, verb) = if n == 1 {
+                    ("file", "is")
+                } else {
+                    ("files", "are")
+                };
+                let text = format!(
+                    "{n} {noun} in {} {verb} not committed. A review does not commit.",
+                    dir.display()
+                );
+                self.emit_system_notice(warning(&text));
+            }
+            return Ok(self.is_cancelled());
+        }
+        let staged = stage_changes(&handle.worktree_path)?;
+        if staged.is_empty() {
+            return Ok(self.is_cancelled());
+        }
+        let title = self.session_id.clone().and_then(|session| {
+            let recent = recent_commit_titles(&handle.repo_root, &handle.base_branch, 5);
+            let (said, open, failed, res) = self
+                .ask_aside(
+                    adapter,
+                    params,
+                    ask_for_commit_title(&recent, &staged),
+                    &session,
+                )
+                .ok()?;
+            (!open && !failed && !self.is_cancelled() && res.error.is_none())
+                .then(|| parse_commit_title(&said))
+                .flatten()
+        });
+        let verified: Vec<_> = verifications
+            .iter()
+            .filter(|r| r.passed)
+            .map(|r| r.command.clone())
+            .collect();
+        // Somebody may have staged more while the agent answered.
+        let staged = staged_files(&handle.worktree_path)?;
+        let msg = build_commit_message(title.as_deref(), &staged, &verified);
+        run_git_with_identity(&handle.worktree_path, &["commit", "-m", &msg])?;
+        Ok(self.is_cancelled())
     }
 
     /// Runs the `on_finish` hooks and ends the record of the turn, once.
@@ -1480,6 +1553,9 @@ impl<'a> RunContext<'a> {
 
                 // Nobody knows of this question, so nobody has to hear that it failed.
                 if aside.as_ref().is_some_and(|aside| !aside.is_open()) && !self.is_cancelled() {
+                    if let Some(aside) = aside.as_deref_mut() {
+                        aside.failed = true;
+                    }
                     return Ok(AgentPhaseResult::default());
                 }
                 let err = match err {
@@ -1778,6 +1854,8 @@ struct Aside {
     line_is_open: bool,
     /// The user has written.
     open: Arc<AtomicBool>,
+    /// The adapter returned an error while the aside stayed hidden.
+    failed: bool,
     /// Ends the agent: the user stopped the run, or it takes too long to answer.
     stop: Arc<AtomicBool>,
     done: Arc<AtomicBool>,
@@ -1818,6 +1896,7 @@ impl Aside {
             line: String::new(),
             line_is_open: false,
             open,
+            failed: false,
             stop,
             done,
         }
@@ -1855,7 +1934,9 @@ impl Aside {
                 if self.said.trim().is_empty() {
                     self.said.push_str(&summary);
                 }
-                let summary = decided::without_answers(&summary).trim().to_owned();
+                let summary = without_commit_answers(&decided::without_answers(&summary))
+                    .trim()
+                    .to_owned();
                 let summary = Some(summary).filter(|text| !text.is_empty());
                 self.is_open().then_some(AgentEvent::Completed { summary })
             }
@@ -1883,7 +1964,7 @@ impl Aside {
     fn take_line(&mut self) -> String {
         let line = std::mem::take(&mut self.line);
         if self.line_is_open {
-            decided::without_answers(&line)
+            without_commit_answers(&decided::without_answers(&line))
         } else {
             String::new()
         }
@@ -2067,7 +2148,6 @@ fn run_execution_loop_inner(
     watchdog_adapter: Option<&dyn CliAdapter>,
     params: &LoopParams<'_>,
 ) -> Result<LoopOutcome, EngineError> {
-    let short_id: String = ctx.run_id.chars().take(8).collect();
     let mut status = params.initial_status;
     let mut final_summary: Option<String> = None;
     let mut retry_feedback: Option<String> = None;
@@ -2362,26 +2442,19 @@ fn run_execution_loop_inner(
             });
         }
 
-        if let Some(handle) = params.worktree_handle {
-            let changed_paths = worktree_changed_paths(handle).unwrap_or_default();
-            let verified_commands: Vec<String> = verifications
-                .iter()
-                .filter(|result| result.passed)
-                .map(|result| result.command.clone())
-                .collect();
-            let commit_msg = build_commit_message(&CommitContext {
-                task: params.raw_task_prompt,
-                summary: final_summary
-                    .as_deref()
-                    .or(Some(provider_res.output_text.as_str())),
-                changed_paths: &changed_paths,
-                verified_commands: &verified_commands,
-                run_id: &short_id,
+        if ctx.commit_worktree_turn(provider_adapter, params, &verifications)? {
+            status = ctx.transition(
+                status,
+                RunStatus::Cancelled,
                 attempt,
-                role: params.primary_role,
-                provider: provider_adapter.kind().name(),
+                final_summary.as_deref(),
+                Some("cancelled by user"),
+            )?;
+            return Ok(LoopOutcome {
+                status,
+                final_summary,
+                ready_for_merge: false,
             });
-            let _ = commit_worktree_changes(handle, &commit_msg)?;
         }
         // The summary is what workflow steps, parent sessions, and handoffs read. Those are
         // agents, so it leaves out how to approve the commands.
@@ -2408,21 +2481,6 @@ fn run_execution_loop_inner(
             !is_left_out
         });
         if let Some(watchdog) = watchdog_adapter {
-            if ctx.is_cancelled() {
-                status = ctx.transition(
-                    status,
-                    RunStatus::Cancelled,
-                    attempt,
-                    final_summary.as_deref(),
-                    Some("cancelled by user"),
-                )?;
-                return Ok(LoopOutcome {
-                    status,
-                    final_summary,
-                    ready_for_merge: false,
-                });
-            }
-
             let diff_text = match params.worktree_handle {
                 Some(handle) => diff_worktree_branch(
                     &handle.repo_root,
@@ -6533,12 +6591,17 @@ mod tests {
         let seen = provider.seen_sessions.borrow();
         assert_eq!(seen[0], None, "first turn starts a fresh session");
         assert_eq!(
-            seen[1], None,
+            seen[1].as_deref(),
+            Some("sess-1"),
+            "commit-title aside uses the active session"
+        );
+        assert_eq!(
+            seen[2], None,
             "stale session id from the removed worktree must not be resumed"
         );
 
         let stored = store.get_run(&first.id).expect("get").expect("exists");
-        assert_eq!(stored.session_id.as_deref(), Some("sess-2"));
+        assert_eq!(stored.session_id.as_deref(), Some("sess-3"));
         let digest = stored.compacted_context.expect("digest kept from old dir");
         assert!(digest.contains("Build the parser"), "digest: {digest}");
         assert_eq!(
@@ -6585,7 +6648,7 @@ mod tests {
         };
         continue_run(&store, &lead.id, &provider, None, &options, &mut |_| {}).expect("lead again");
         let seen = provider.seen_sessions.borrow();
-        assert_eq!(seen[2..], [None, Some("sess-3".to_owned())]);
+        assert_eq!(seen[3..], [None, Some("sess-4".to_owned())]);
         assert_eq!(
             store.last_exec_dir(&lead.id).unwrap(),
             Some(made.0.clone()),
@@ -10344,8 +10407,19 @@ EOF
             let run = execute_run(&store, &hunter, Some(&watchdog), &options, &mut |_| {}).unwrap();
             assert_eq!(run.status, RunStatus::ReadyForMerge, "{:?}", run.error);
             let asked = watchdog.sent.borrow()[1].0.contains("DECIDED:");
-            // A subagent is not asked itself.
-            assert_eq!(hunter.sent.borrow().len(), 2);
+            // A subagent is not asked for decisions itself (only commit-title asides run).
+            let sent = hunter.sent.borrow();
+            assert!(
+                sent.iter().all(|(prompt, _)| !prompt.contains("DECIDED:")),
+                "{sent:?}"
+            );
+            assert_eq!(
+                sent.iter()
+                    .filter(|(prompt, _)| prompt.contains("COMMIT:"))
+                    .count(),
+                2
+            );
+            assert_eq!(sent.len(), 4);
             (
                 asked,
                 decided_of(&store, "lead"),
@@ -10654,6 +10728,269 @@ EOF
         assert!(
             !seen[1].1.contains("`spawn_subagent`"),
             "follow-up currently passes post-limit mode to names_in_session"
+        );
+    }
+
+    struct Ta {
+        calls: RefCell<Vec<(Option<String>, String)>>,
+        files: &'static [(&'static str, &'static str)],
+        sid: Option<&'static str>,
+        aside: Result<&'static str, Option<&'static str>>,
+        saw: RefCell<bool>,
+        cancel: Option<Arc<AtomicBool>>,
+    }
+    impl CliAdapter for Ta {
+        fn kind(&self) -> ProviderId {
+            ProviderId::CLAUDE
+        }
+        fn run(
+            &self,
+            r: &AdapterRequest,
+            on: &mut dyn FnMut(AgentEvent),
+        ) -> Result<(), AdapterError> {
+            self.run_with_session(r, None, on)
+        }
+        fn run_with_session(
+            &self,
+            r: &AdapterRequest,
+            sid: Option<&str>,
+            on: &mut dyn FnMut(AgentEvent),
+        ) -> Result<(), AdapterError> {
+            let first = self.calls.borrow().is_empty();
+            self.calls
+                .borrow_mut()
+                .push((sid.map(ToOwned::to_owned), r.prompt.clone()));
+            if first {
+                *self.saw.borrow_mut() = r.working_dir.join("user_dirty.txt").exists();
+                if let Some(s) = self.sid {
+                    on(AgentEvent::Started {
+                        cli: ProviderId::CLAUDE,
+                        model: None,
+                        session_id: Some(s.into()),
+                    });
+                }
+                for (n, b) in self.files {
+                    fs::write(r.working_dir.join(n), b).unwrap();
+                }
+                on(AgentEvent::TextDelta {
+                    text: "Karar: RED\nIndividual quota reached".into(),
+                });
+                return Ok(());
+            }
+            if let Some(flag) = &self.cancel {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            if self.aside == Ok("COMMIT: feat: add new") {
+                fs::write(r.working_dir.join("sneaky.txt"), "x").unwrap();
+            }
+            self.aside
+                .map(|t| on(AgentEvent::TextDelta { text: t.into() }))
+                .map_err(|m| {
+                    m.map_or(AdapterError::Cancelled, |m| AdapterError::UsageLimit {
+                        message: m.into(),
+                        resets_at_ms: 0,
+                    })
+                })
+        }
+    }
+    fn ta(
+        files: &'static [(&'static str, &'static str)],
+        sid: Option<&'static str>,
+        aside: Result<&'static str, Option<&'static str>>,
+    ) -> Ta {
+        Ta {
+            calls: Default::default(),
+            files,
+            sid,
+            aside,
+            saw: Default::default(),
+            cancel: None,
+        }
+    }
+    fn git(d: &Path, a: &[&str]) -> String {
+        crate::workspace::run_git(d, a).unwrap()
+    }
+    fn evs(st: &SqliteStore, id: &str) -> String {
+        st.list_events(id)
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| {
+                if let AgentEvent::TextDelta { text } = e.event {
+                    Some(text)
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+    fn rh(st: &SqliteStore, pr: &TempDirGuard, da: &TempDirGuard, a: &Ta) -> RunRecord {
+        let mut o = alpha_options(da, pr, ProviderId::CLAUDE);
+        o.role_name = "hunter".into();
+        execute_run(st, a, None, &o, &mut |_| {}).unwrap()
+    }
+    fn env() -> (SqliteStore, TempDirGuard, TempDirGuard) {
+        (
+            SqliteStore::open_in_memory().unwrap(),
+            repo_dir(),
+            TempDirGuard::new("dingo-t"),
+        )
+    }
+    #[test]
+    fn commit_title_aside_and_no_chat_leak() {
+        let (st, pr, da) = env();
+        let a = ta(
+            &[("new.rs", "fn b(){}")],
+            Some("s1"),
+            Ok("COMMIT: feat: add new"),
+        );
+        let r = rh(&st, &pr, &da, &a);
+        let wt = r.worktree_path.as_deref().unwrap();
+        let msg = git(wt, &["log", "-1", "--format=%B"]);
+        assert!(
+            a.calls.borrow().len() == 2
+                && a.calls.borrow()[1].0.as_deref() == Some("s1")
+                && msg.starts_with("feat: add new\n")
+                && msg.contains("- new.rs")
+                && !msg.contains("Karar: RED")
+                && !msg.contains("quota")
+                && !msg.contains("sneaky.txt")
+                && !git(wt, &["show", "--stat", "--format="]).contains("sneaky.txt")
+                && !evs(&st, &r.id).contains("COMMIT:")
+        );
+    }
+    #[test]
+    fn commit_falls_back_on_bad_error_cancel_and_no_session() {
+        for (sid, aside, n) in [
+            (Some("s1"), Ok("bad"), 2),
+            (Some("s2"), Err(Some("q")), 2),
+            (Some("s3"), Err(None), 2),
+            (None, Ok("COMMIT: x"), 1),
+        ] {
+            let (st, pr, da) = env();
+            let (fl, c) = (Arc::new(AtomicBool::new(false)), aside == Err(None));
+            let mut a = ta(&[("x.rs", "fn x(){}")], sid, aside);
+            a.cancel = c.then_some(fl.clone());
+            let mut o = alpha_options(&da, &pr, ProviderId::CLAUDE);
+            o.role_name = "hunter".into();
+            o.merge_policy = if c {
+                MergePolicy::AutoMerge
+            } else {
+                MergePolicy::ManualApproval
+            };
+            o.cancel_flag = Some(fl);
+            let r = execute_run(&st, &a, None, &o, &mut |_| {}).unwrap();
+            let wt = r.worktree_path.as_deref().unwrap();
+            let rng = format!(
+                "{}..{}",
+                r.base_branch.as_deref().unwrap(),
+                r.branch_name.as_deref().unwrap()
+            );
+            assert_eq!(
+                (
+                    a.calls.borrow().len(),
+                    git(wt, &["rev-list", "--count", &rng]).as_str(),
+                    git(wt, &["log", "-1", "--format=%s"]).as_str()
+                ),
+                (n, "1", "Add x.rs")
+            );
+            assert!(
+                !evs(&st, &r.id).contains("COMMIT:")
+                    && !pr.0.join("x.rs").exists()
+                    && (r.status == RunStatus::Cancelled) == c
+            );
+        }
+    }
+    #[test]
+    fn nothing_staged_skips_question() {
+        let (st, pr, da) = env();
+        let a = ta(&[], Some("s1"), Ok("COMMIT: nope"));
+        assert!(
+            rh(&st, &pr, &da, &a).status == RunStatus::Completed && a.calls.borrow().len() == 1
+        );
+    }
+    #[test]
+    fn commit_body_lists_only_this_commit() {
+        let (st, pr, da) = env();
+        let r = rh(
+            &st,
+            &pr,
+            &da,
+            &ta(&[("old.txt", "o")], Some("s"), Ok("COMMIT: Old")),
+        );
+        let f = ContinueOptions {
+            data_dir: da.0.clone(),
+            follow_up_prompt: "n".into(),
+            watchdog: None,
+            max_retries: 0,
+            max_tool_calls: 20,
+            context_window_tokens: 200_000,
+            auto_compact_threshold_pct: 80,
+            verify: Default::default(),
+            role_instructions: None,
+            watchdog_instructions: None,
+            cancel_flag: None,
+            permission_policy: Default::default(),
+            approval_handler: None,
+        };
+        let r = continue_run(
+            &st,
+            &r.id,
+            &ta(&[("new.txt", "n")], Some("s"), Ok("COMMIT: New")),
+            None,
+            &f,
+            &mut |_| {},
+        )
+        .unwrap();
+        let body = git(
+            r.worktree_path.as_deref().unwrap(),
+            &["log", "-1", "--format=%B"],
+        );
+        assert!(body.contains("- new.txt") && !body.contains("old.txt") && !body.contains("a.txt"));
+    }
+    #[test]
+    fn review_and_readonly_skip_commit_warn_and_see_dirty() {
+        use crate::permissions::PermissionMode as Pm;
+        let (st, pr, da) = env();
+        let p = rh(
+            &st,
+            &pr,
+            &da,
+            &ta(&[("p.rs", "fn p(){}")], Some("ps"), Ok("COMMIT: Add p")),
+        );
+        let wt = p.worktree_path.as_deref().unwrap();
+        for d in [wt, pr.0.as_path()] {
+            fs::write(d.join("user_dirty.txt"), "d").unwrap();
+        }
+        // In the user's own folder the files are the user's, and nobody warns of them.
+        for (role, mode, warns) in [
+            ("watchdog", Pm::Auto, true),
+            ("hunter", Pm::ReadOnly, false),
+        ] {
+            let a = ta(&[], Some("s"), Ok("COMMIT: nope"));
+            let mut o = alpha_options(&da, &pr, ProviderId::CLAUDE);
+            (o.role_name, o.parent_run_id, o.permission_policy.mode) = (
+                role.into(),
+                (role == "watchdog").then(|| p.id.clone()),
+                mode,
+            );
+            let r = execute_run(&st, &a, None, &o, &mut |_| {}).unwrap();
+            let said = evs(&st, &r.id);
+            assert!(*a.saw.borrow() && a.calls.borrow().len() == 1);
+            assert_eq!(said.contains("A review does not commit."), warns, "{said}");
+            assert!(!warns || said.contains(&format!("1 file in {} is not", wt.display())));
+        }
+        let rng = format!(
+            "{}..{}",
+            p.base_branch.as_deref().unwrap(),
+            p.branch_name.as_deref().unwrap()
+        );
+        assert_eq!(
+            (
+                git(wt, &["rev-list", "--count", &rng]).as_str(),
+                git(&pr.0, &["rev-list", "--count", "HEAD"]).as_str()
+            ),
+            ("1", "1")
         );
     }
 }

@@ -27,6 +27,8 @@ const ALLOWED_ENV_EXACT: &[&str] = &[
     "GIT_AUTHOR_EMAIL",
     "GIT_COMMITTER_NAME",
     "GIT_COMMITTER_EMAIL",
+    "EMAIL",
+    "GIT_CONFIG_GLOBAL",
     // Windows shell/runtime essentials (absent on Unix, so they are simply skipped there).
     "SystemRoot",
     "SystemDrive",

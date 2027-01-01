@@ -662,6 +662,7 @@ fn agent_command(binary: &str) -> Result<Command, AdapterError> {
             source,
         })?;
     }
+    cmd.envs(crate::workspace::git_fallback_env());
     Ok(cmd)
 }
 

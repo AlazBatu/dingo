@@ -1633,6 +1633,7 @@ fn tool_bash(working_dir: &Path, input: &Value) -> Result<String, String> {
     for (k, v) in crate::security::safe_bash_env() {
         cmd.env(k, v);
     }
+    cmd.envs(crate::workspace::git_fallback_env());
     if let Some(existing) = std::env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty()) {
         cmd.env("CARGO_TARGET_DIR", existing);
     }

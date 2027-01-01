@@ -254,6 +254,35 @@ pub(crate) fn run_git(dir: &Path, args: &[&str]) -> Result<String, WorkspaceErro
     Ok(run_git_raw(dir, args)?.trim().to_owned())
 }
 
+const DINGO_ADDRESS: &str = "dingo@baturella.com";
+
+/// An address for Git to fall back on, for the programs that an agent starts. Without one Git makes
+/// it up from the name of the computer or its network address, and that ends up in public. Git
+/// asks `EMAIL` last, so whatever the user has set for a repository comes first.
+pub fn git_fallback_env() -> Option<(&'static str, &'static str)> {
+    let is_set = std::env::var_os("EMAIL").is_some_and(|value| !value.is_empty());
+    (!is_set).then_some(("EMAIL", DINGO_ADDRESS))
+}
+
+/// Runs a command that commits, as the user that Git knows, or as Dingo when it knows nobody.
+pub(crate) fn run_git_with_identity(dir: &Path, args: &[&str]) -> Result<String, WorkspaceError> {
+    let mut cmd = crate::git::command(dir, args)?;
+    for who in ["AUTHOR", "COMMITTER"] {
+        let mut ask = crate::git::command(dir, &["var", &format!("GIT_{who}_IDENT")])?;
+        ask.envs(git_fallback_env());
+        let known = ask.output()?;
+        // With nothing but `author.email` set, Git leaves the address of the committer empty.
+        let is_nobody = |text: &str| text.contains("<>") || text.contains(DINGO_ADDRESS);
+        let is_known =
+            known.status.success() && !is_nobody(&String::from_utf8_lossy(&known.stdout));
+        if !is_known {
+            cmd.env(format!("GIT_{who}_NAME"), "Dingo");
+            cmd.env(format!("GIT_{who}_EMAIL"), DINGO_ADDRESS);
+        }
+    }
+    Ok(checked(cmd, args)?.trim().to_owned())
+}
+
 /// Detects whether `dir` belongs to a git repository with at least one commit (`HEAD`).
 pub fn detect_git_repo(dir: &Path) -> Option<GitRepoInfo> {
     find_git_repo(dir).ok()
@@ -415,26 +444,14 @@ pub fn reconstruct_worktree_handle(
     })
 }
 
-/// Stages and commits any uncommitted changes in the worktree, returning `true` if commits exist ahead of `base_commit`.
-pub fn commit_worktree_changes(
+/// For tests: commits what is uncommitted. True when the branch is ahead of `base_commit`.
+#[cfg(test)]
+pub(crate) fn commit_worktree_changes(
     handle: &WorktreeHandle,
     message: &str,
 ) -> Result<bool, WorkspaceError> {
-    let status = status_for_change(&handle.worktree_path)?;
-    if !status.is_empty() {
-        run_git(&handle.worktree_path, &["add", "-A"])?;
-        run_git(
-            &handle.worktree_path,
-            &[
-                "-c",
-                "user.name=dingo",
-                "-c",
-                "user.email=dingo@local",
-                "commit",
-                "-m",
-                message,
-            ],
-        )?;
+    if !stage_changes(&handle.worktree_path)?.is_empty() {
+        run_git_with_identity(&handle.worktree_path, &["commit", "-m", message])?;
     }
 
     let range = format!("{}..HEAD", handle.base_commit);
@@ -443,43 +460,75 @@ pub fn commit_worktree_changes(
     Ok(count > 0)
 }
 
-/// Lists repo-relative paths changed in the worktree.
-///
-/// Combines uncommitted `git status --porcelain` entries (rename `old -> new` maps to `new`) with
-/// `git diff --name-only <base_commit>..HEAD`, deduplicated in first-seen order.
-pub fn worktree_changed_paths(handle: &WorktreeHandle) -> Result<Vec<String>, WorkspaceError> {
-    let mut paths: Vec<String> = Vec::new();
-    let mut push_unique = |path: &str| {
-        let trimmed = path.trim();
-        if !trimmed.is_empty() && !paths.iter().any(|seen| seen == trimmed) {
-            paths.push(trimmed.to_owned());
+/// Counts uncommitted files without modifying the index or running repository filters.
+pub fn uncommitted_file_count(dir: &Path) -> Result<usize, WorkspaceError> {
+    let args = ["status", "--porcelain", "-z", "--untracked-files=all"];
+    let raw = checked(crate::git::command(dir, &args)?, &args)?;
+    let (mut parts, mut n) = (raw.split('\0'), 0);
+    while let Some(e) = parts.next() {
+        if e.len() >= 4 {
+            if matches!(e.as_bytes()[0], b'R' | b'C') || matches!(e.as_bytes()[1], b'R' | b'C') {
+                parts.next();
+            }
+            n += 1;
         }
-    };
+    }
+    Ok(n)
+}
 
-    let status = run_git_raw(
-        &handle.worktree_path,
-        &["-c", "core.quotepath=false", "status", "--porcelain"],
-    )?;
-    for line in status.lines() {
-        // Porcelain v1: "XY <path>" or "XY <old> -> <new>".
-        let entry = line.get(3..).unwrap_or("").trim();
-        if entry.is_empty() {
-            continue;
+/// Stages all changes and returns what is staged.
+pub fn stage_changes(
+    dir: &Path,
+) -> Result<Vec<crate::commit_message::ChangedFile>, WorkspaceError> {
+    run_git(dir, &["add", "-A"])?;
+    staged_files(dir)
+}
+
+/// The files that a commit made now would contain.
+pub(crate) fn staged_files(
+    dir: &Path,
+) -> Result<Vec<crate::commit_message::ChangedFile>, WorkspaceError> {
+    use crate::commit_message::{ChangedFile, FileChangeKind};
+    let args = [
+        "diff",
+        "--cached",
+        "--name-status",
+        "--no-renames",
+        "--ignore-submodules=none",
+        "-z",
+    ];
+    let raw = checked(crate::git::command(dir, &args)?, &args)?;
+    let (mut parts, mut files) = (raw.split('\0'), Vec::new());
+    while let (Some(st), Some(path)) = (parts.next(), parts.next()) {
+        if !st.is_empty() && !path.is_empty() {
+            let kind = match st.as_bytes()[0] {
+                b'A' => FileChangeKind::Added,
+                b'D' => FileChangeKind::Deleted,
+                _ => FileChangeKind::Updated,
+            };
+            files.push(ChangedFile {
+                path: path.to_owned(),
+                kind,
+            });
         }
-        let path = entry.rsplit(" -> ").next().unwrap_or(entry);
-        push_unique(path);
     }
+    Ok(files)
+}
 
-    let range = format!("{}..HEAD", handle.base_commit);
-    let diff = run_git_raw(
-        &handle.worktree_path,
-        &["-c", "core.quotepath=false", "diff", "--name-only", &range],
-    )?;
-    for line in diff.lines() {
-        push_unique(line);
-    }
-
-    Ok(paths)
+/// Returns up to `limit` recent commit subjects on `rev` (empty when absent or unborn).
+pub fn recent_commit_titles(dir: &Path, rev: &str, limit: usize) -> Vec<String> {
+    run_git(
+        dir,
+        &["log", "-n", &limit.to_string(), "--format=%s", rev, "--"],
+    )
+    .map(|s| {
+        s.lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_owned)
+            .collect()
+    })
+    .unwrap_or_default()
 }
 
 /// The base a run's branch is compared with.
@@ -814,37 +863,16 @@ fn merge_locked(
             .success();
         if has_staged {
             let msg = format!("Squash merge {branch_name} via Dingo");
-            if let Err(err) = run_git(
-                repo_root,
-                &[
-                    "-c",
-                    "user.name=dingo",
-                    "-c",
-                    "user.email=dingo@local",
-                    "commit",
-                    "-m",
-                    &msg,
-                ],
-            ) {
+            if let Err(err) = run_git_with_identity(repo_root, &["commit", "-m", &msg]) {
                 let _ = run_git(repo_root, &["reset", "--merge"]);
                 return Err(err);
             }
         }
     } else {
         let merge_msg = format!("Merge {branch_name} via Dingo");
-        if let Err(err) = run_git(
+        if let Err(err) = run_git_with_identity(
             repo_root,
-            &[
-                "-c",
-                "user.name=dingo",
-                "-c",
-                "user.email=dingo@local",
-                "merge",
-                "--no-ff",
-                branch_name,
-                "-m",
-                &merge_msg,
-            ],
+            &["merge", "--no-ff", branch_name, "-m", &merge_msg],
         ) {
             if run_git(repo_root, &["merge", "--abort"]).is_err() {
                 let _ = run_git(repo_root, &["reset", "--merge"]);
@@ -969,17 +997,8 @@ pub fn process_merge_queue(
             });
             continue;
         }
-        if let Err(err) = run_git(
-            &item.worktree_path,
-            &[
-                "-c",
-                "user.name=dingo",
-                "-c",
-                "user.email=dingo@local",
-                "rebase",
-                &item.base_branch,
-            ],
-        ) {
+        if let Err(err) = run_git_with_identity(&item.worktree_path, &["rebase", &item.base_branch])
+        {
             let _ = run_git(&item.worktree_path, &["rebase", "--abort"]);
             outcomes.push(MergeQueueOutcome {
                 run_id: item.run_id.clone(),
@@ -1759,96 +1778,6 @@ mod tests {
     }
 
     #[test]
-    fn worktree_changed_paths_merges_status_and_committed_diff() {
-        let repo_dir = TempDirGuard::new("dingo-wt-paths-repo");
-        let data_dir = TempDirGuard::new("dingo-wt-paths-data");
-
-        run_git(&repo_dir.0, &["init", "-b", "main"]).expect("git init");
-        fs::write(repo_dir.0.join("README.md"), "# test\n").expect("write readme");
-        run_git(&repo_dir.0, &["add", "."]).expect("git add");
-        run_git(
-            &repo_dir.0,
-            &[
-                "-c",
-                "user.name=tester",
-                "-c",
-                "user.email=tester@local",
-                "commit",
-                "-m",
-                "init",
-            ],
-        )
-        .expect("initial commit");
-
-        let info = detect_git_repo(&repo_dir.0).expect("detect git repo");
-        let handle = create_worktree(&info, &data_dir.0, "98765432-abcd").expect("create worktree");
-
-        // Committed change: appears only in `git diff base..HEAD`.
-        fs::write(handle.worktree_path.join("committed.txt"), "one\n").expect("write committed");
-        commit_worktree_changes(&handle, "committed change").expect("commit");
-
-        // Uncommitted changes: rename, modification, and an untracked file.
-        run_git(&handle.worktree_path, &["mv", "README.md", "RENAMED.md"]).expect("git mv");
-        fs::write(handle.worktree_path.join("untracked.txt"), "two\n").expect("write untracked");
-
-        let paths = worktree_changed_paths(&handle).expect("changed paths");
-        assert!(paths.contains(&"committed.txt".to_owned()), "{paths:?}");
-        assert!(paths.contains(&"RENAMED.md".to_owned()), "{paths:?}");
-        assert!(!paths.contains(&"README.md".to_owned()), "{paths:?}");
-        assert!(paths.contains(&"untracked.txt".to_owned()), "{paths:?}");
-        let mut deduped = paths.clone();
-        deduped.sort();
-        deduped.dedup();
-        assert_eq!(deduped.len(), paths.len(), "duplicate paths: {paths:?}");
-    }
-
-    #[test]
-    fn worktree_changed_paths_preserves_leading_space_on_first_unstaged_file() {
-        let repo_dir = TempDirGuard::new("dingo-wt-unstaged-repo");
-        let data_dir = TempDirGuard::new("dingo-wt-unstaged-data");
-
-        run_git(&repo_dir.0, &["init", "-b", "main"]).expect("git init");
-        fs::create_dir_all(repo_dir.0.join("src")).expect("mkdir src");
-        fs::write(repo_dir.0.join("src/lib.rs"), "pub fn a() {}\n").expect("write lib");
-        run_git(&repo_dir.0, &["add", "."]).expect("git add");
-        run_git(
-            &repo_dir.0,
-            &[
-                "-c",
-                "user.name=tester",
-                "-c",
-                "user.email=tester@local",
-                "commit",
-                "-m",
-                "init",
-            ],
-        )
-        .expect("initial commit");
-
-        let info = detect_git_repo(&repo_dir.0).expect("detect git repo");
-        let handle = create_worktree(&info, &data_dir.0, "11223344-abcd").expect("create worktree");
-
-        // Unstaged modification produces " M src/lib.rs" with a leading space.
-        fs::write(handle.worktree_path.join("src/lib.rs"), "pub fn b() {}\n").expect("modify lib");
-        let paths = worktree_changed_paths(&handle).expect("changed paths");
-        assert_eq!(paths, vec!["src/lib.rs".to_owned()]);
-
-        // Verify merge preflight dirty message also keeps the leading character intact.
-        fs::write(repo_dir.0.join("src/lib.rs"), "pub fn dirty() {}\n").expect("dirty main");
-        let err = merge_worktree_branch_with_options(
-            &repo_dir.0,
-            Some(&handle.worktree_path),
-            &handle.branch_name,
-            "main",
-            false,
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("src/lib.rs"), "unexpected error: {err}");
-        assert!(!err.contains("rc/lib.rs") || err.contains("src/lib.rs"));
-    }
-
-    #[test]
     fn branch_stats_preserve_paths_and_binary_changes() {
         let repo = TempDirGuard::new("dingo-branch-stats");
         let git = |args: &[&str]| {
@@ -2428,5 +2357,90 @@ mod tests {
             resolve_diff_base(&repo.0.join("missing"), "trunk", "dingo/run"),
             Err(DiffBaseError::Workspace(_))
         ));
+    }
+
+    #[test]
+    fn stage_changes_handles_special_names_and_unborn_repo() {
+        use crate::commit_message::FileChangeKind::*;
+        let r = TempDirGuard::new("dingo-stage-special");
+        let g = |a: &[&str]| run_git(&r.0, a).unwrap();
+        g(&["init", "-b", "main"]);
+        assert!(recent_commit_titles(&r.0, "main", 5).is_empty());
+        assert!(stage_changes(&r.0).unwrap().is_empty());
+        let ns = ["plain file.txt", "ğüşıöçİ.txt", "-leading-dash.txt"];
+        for n in ns {
+            fs::write(r.0.join(n), "d").unwrap();
+        }
+        let st = stage_changes(&r.0).unwrap();
+        let kind = |s: &[crate::commit_message::ChangedFile], p| {
+            s.iter().find(|c| c.path == p).map(|c| c.kind)
+        };
+        for n in ns {
+            assert_eq!(kind(&st, n), Some(Added));
+        }
+        run_git_with_identity(&r.0, &["commit", "-m", "i"]).unwrap();
+        fs::remove_file(r.0.join("-leading-dash.txt")).unwrap();
+        fs::write(r.0.join("ğüşıöçİ.txt"), "c").unwrap();
+        g(&["config", "filter.e.clean", "sh -c 'touch fr; cat'"]);
+        fs::write(r.0.join(".gitattributes"), "*.txt filter=e\n").unwrap();
+        assert_eq!(uncommitted_file_count(&r.0).unwrap(), 3);
+        assert!(!r.0.join("fr").exists());
+        fs::remove_file(r.0.join(".gitattributes")).unwrap();
+        let nx = stage_changes(&r.0).unwrap();
+        assert_eq!(uncommitted_file_count(&r.0).unwrap(), 2);
+        assert_eq!(kind(&nx, "-leading-dash.txt"), Some(Deleted));
+        assert_eq!(kind(&nx, "ğüşıöçİ.txt"), Some(Updated));
+    }
+    #[test]
+    fn commits_carry_the_users_identity_or_dingos() {
+        const CHILD: &str = "DINGO_TEST_IDENTITY_CHILD";
+        let name = "workspace::tests::commits_carry_the_users_identity_or_dingos";
+        let dingo = "Dingo <dingo@baturella.com>";
+        let only = "[user]\nuseConfigOnly=true\n";
+        // What the user set, in the settings and in the environment; then author and committer.
+        let cases = [
+            ("", "", [dingo, dingo]),
+            (only, "", [dingo, dingo]),
+            ("[user]\nname=A\nemail=a@e", "", ["A <a@e>", "A <a@e>"]),
+            (
+                "[user]\nname=A\n[author]\nemail=a@e",
+                "",
+                ["A <a@e>", dingo],
+            ),
+            // Git would refuse this one, and the work would stay uncommitted.
+            ("[user]\nuseConfigOnly=true\nemail=a@e", "", [dingo, dingo]),
+            ("[user]\nname=A", "EMAIL", ["A <e@e>", "A <e@e>"]),
+            ("[user]\nname=A", "GIT_AUTHOR_EMAIL", ["A <e@e>", dingo]),
+        ];
+        let Some(case) = std::env::var_os(CHILD) else {
+            let home = TempDirGuard::new("dingo-identity");
+            for (at, (settings, variable, _)) in cases.iter().enumerate() {
+                let global = home.0.join(format!("settings-{at}"));
+                fs::write(&global, settings).unwrap();
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                child.args(["--exact", name]).env(CHILD, at.to_string());
+                for unset in ["EMAIL", "GIT_CONFIG_COUNT"] {
+                    child.env_remove(unset);
+                }
+                for who in ["AUTHOR", "COMMITTER"] {
+                    child.env_remove(format!("GIT_{who}_NAME"));
+                    child.env_remove(format!("GIT_{who}_EMAIL"));
+                }
+                child.env("GIT_CONFIG_NOSYSTEM", "1").env("HOME", &home.0);
+                child.env("GIT_CONFIG_GLOBAL", global);
+                if !variable.is_empty() {
+                    child.env(variable, "e@e");
+                }
+                assert!(child.status().unwrap().success(), "case {at}");
+            }
+            return;
+        };
+        let (_, _, expected) = cases[case.to_string_lossy().parse::<usize>().unwrap()];
+        let repo = TempDirGuard::new("dingo-identity-repo");
+        run_git(&repo.0, &["init", "-b", "main"]).unwrap();
+        run_git_with_identity(&repo.0, &["commit", "--allow-empty", "-m", "x"]).unwrap();
+        let format = "--format=%an <%ae>%n%cn <%ce>";
+        let found = run_git(&repo.0, &["log", "-1", format]).unwrap();
+        assert_eq!(found.lines().collect::<Vec<_>>(), expected);
     }
 }
