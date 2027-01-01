@@ -2824,13 +2824,17 @@
       n.dataset.runState = run.id;
       return n;
     }
-    /* Faces and captions follow the run without rebuilding the lists around them. */
+    /* Faces and captions follow the run without rebuilding the lists around them.
+       #run-list is owned by Svelte, so its states and avatar moods update through it. */
     function syncDingoAvatarStates() {
+      var list = document.getElementById('run-list');
       document.querySelectorAll('.dg-av[data-dg-run]').forEach(function (node) {
+        if (list && list.contains(node)) return;
         var run = getRun(node.dataset.dgRun);
         if (run) dingoFaces.mood(node, runMood(run));
       });
       document.querySelectorAll('[data-run-state]').forEach(function (node) {
+        if (list && list.contains(node)) return;
         var run = getRun(node.dataset.runState);
         if (!run) return;
         var sign = runSign(run);
@@ -2845,6 +2849,7 @@
       document.querySelectorAll('.dg-av[data-dg-bot]:not([data-dg-run]):not([data-fixed-state])').forEach(function (node) {
         dingoFaces.mood(node, botMood(node.dataset.dgBot));
       });
+      if (sessionListHandle) sessionListHandle.syncStates();
     }
 
     function runName(r) { return r.name || r.id.slice(0, 8); }
@@ -6703,6 +6708,7 @@
     function getSessionList() {
       if (sessionListHandle) return sessionListHandle;
       sessionListHandle = window.DingoUI.mountSessionList(document.getElementById('run-list'), {
+        getRun: function (runId) { return getRun(runId); },
         runAvatar: function (run, size) { return runAvatar(run, size); },
         avatarKey: function (run) {
           var b = botForRun(run);

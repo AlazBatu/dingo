@@ -56,6 +56,7 @@ export interface SidebarInput {
 }
 
 export interface SidebarHelpers {
+  getRun: (runId: string) => RunRecord | null | undefined;
   runAvatar: (run: RunRecord, size: number) => HTMLElement;
   avatarKey: (run: RunRecord) => string;
   updateAvatarMood: (node: HTMLElement, mood: string) => void;

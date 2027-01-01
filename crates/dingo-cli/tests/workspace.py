@@ -10254,6 +10254,75 @@ def test_sidebar_row_update_keeps_nodes_and_focus():
     assert not problems, problems
 
 
+def test_sidebar_state_sync_keeps_svelte_in_sync():
+    """In-place state sync (e.g. clicking Stop) must go through Svelte so later updates never stall."""
+    saved = list(runs)
+    problems = []
+    runs[:] = [
+        session("Zephyr", "Live task", status="running"),
+        session("Aurora", "Other session", status="completed"),
+    ]
+    cancel_posts = []
+    held_cancel = []
+
+    def handler(route):
+        req = route.request
+        path = req.url.split("?")[0]
+        if path.endswith("/api/runs"):
+            return route.fulfill(json=dict(runs=runs, active_runs=sum(1 for r in runs if r["status"] == "running"), total=len(runs)))
+        if path.endswith("/api/runs/zephyr/cancel") and req.method == "POST":
+            cancel_posts.append(path)
+            held_cancel.append(route)
+            return
+        return respond(route)
+
+    with sync_playwright() as p:
+        browser = launch(p)
+        page = browser.new_page(viewport={"width": 1360, "height": 860}, reduced_motion="reduce")
+        page.set_default_timeout(6000)
+        keep_errors(page, problems)
+        page.route("**/*", handler)
+        page.goto(PRIVATE_LINK)
+
+        state_el = page.locator('#run-list [data-run-state="zephyr"]')
+        expect(state_el).to_have_text(re.compile(r"^(Working|Writing)$"))
+        expect(state_el).to_have_class("run-state busy")
+        page.evaluate("""() => {
+            window.__stateTextNode = document.querySelector('#run-list [data-run-state="zephyr"]').firstChild;
+        }""")
+
+        # Clicking Stop calls doCancel -> syncDingoAvatarStates() before /api/runs finishes.
+        page.locator("#main-stop-btn").click()
+        expect(state_el).to_have_text("Stopping")
+        for _ in range(40):
+            if held_cancel:
+                break
+            page.wait_for_timeout(50)
+        assert len(cancel_posts) == 1, cancel_posts
+        runs[0] = dict(runs[0], status="cancelled", updated_at_ms=runs[0]["updated_at_ms"] + 5000)
+        held_cancel.pop().fulfill(json=dict(ok=True))
+
+        # After cancel resolves, the real poll updates status to cancelled.
+        expect(state_el).to_have_text("Stopped")
+        expect(state_el).to_have_class("run-state")
+        same_text_node = page.evaluate("""() =>
+            window.__stateTextNode === document.querySelector('#run-list [data-run-state="zephyr"]').firstChild
+        """)
+        assert same_text_node, "syncDingoAvatarStates replaced Svelte's text node"
+
+        # Transitioning back to failed and completed must continue updating the visible text and class.
+        runs[0] = dict(runs[0], status="failed", updated_at_ms=runs[0]["updated_at_ms"] + 5000)
+        expect(state_el).to_have_text("Failed")
+        expect(state_el).to_have_class("run-state bad")
+        runs[0] = dict(runs[0], status="completed", updated_at_ms=runs[0]["updated_at_ms"] + 5000)
+        expect(state_el).to_have_text(re.compile(r"^(Done|\d+[smhd])$"))
+        expect(state_el).to_have_class("run-state")
+        browser.close()
+    runs[:] = saved
+    forget_requests()
+    assert not problems, problems
+
+
 def main(words):
     """Runs the tests in the named engines, or in both, each engine in its own process."""
     global engine

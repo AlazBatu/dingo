@@ -22,6 +22,7 @@ export type {
 
 export interface SessionListHandle {
   update: (input: SidebarInput) => string[];
+  syncStates: () => void;
   destroy: () => void;
 }
 
@@ -43,6 +44,7 @@ export function mountSessionList(target: HTMLElement, helpers: SidebarHelpers): 
       helpers
     }
   }) as ReturnType<typeof mount> & { setPlan: (next: SidebarPlan) => void };
+  let lastPlan: SidebarPlan | null = null;
 
   function update(input: SidebarInput): string[] {
     const active = document.activeElement;
@@ -55,6 +57,7 @@ export function mountSessionList(target: HTMLElement, helpers: SidebarHelpers): 
     }
 
     const plan = planSidebar(input, helpers);
+    lastPlan = plan;
     flushSync(() => {
       instance.setPlan(plan);
     });
@@ -83,9 +86,48 @@ export function mountSessionList(target: HTMLElement, helpers: SidebarHelpers): 
     return plan.visibleIds;
   }
 
+  function syncStates(): void {
+    if (!lastPlan) return;
+    let changed = false;
+    const nextProjects = lastPlan.projects.map((project) => {
+      let projectChanged = false;
+      const nextGroups = project.groups.map((group) => {
+        let groupChanged = false;
+        const nextItems = group.items.map((item) => {
+          if (item.kind !== 'row') return item;
+          const currentRun = helpers.getRun(item.run.id);
+          if (!currentRun) return item;
+          const sign = helpers.runSign(currentRun);
+          const stateClass = sign.tone ? `run-state ${sign.tone}` : 'run-state';
+          if (
+            item.stateText === sign.text &&
+            item.stateClass === stateClass &&
+            item.mood === sign.mood
+          ) {
+            return item;
+          }
+          groupChanged = true;
+          return { ...item, run: currentRun, stateText: sign.text, stateClass, mood: sign.mood };
+        });
+        if (!groupChanged) return group;
+        projectChanged = true;
+        return { ...group, items: nextItems };
+      });
+      if (!projectChanged) return project;
+      changed = true;
+      return { ...project, groups: nextGroups };
+    });
+    if (!changed) return;
+    lastPlan = { ...lastPlan, projects: nextProjects };
+    flushSync(() => {
+      instance.setPlan(lastPlan!);
+    });
+  }
+
   function destroy(): void {
+    lastPlan = null;
     void unmount(instance);
   }
 
-  return { update, destroy };
+  return { update, syncStates, destroy };
 }
