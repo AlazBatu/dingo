@@ -6770,9 +6770,11 @@
       renderBotsSidebar();
       /* `ui.js` comes in a request of its own, which a lost connection can cut off. */
       if (!window.DingoUI) {
+        var list = document.getElementById('run-list');
+        if (list.firstChild) return;
         var lost = el('div', 'run-list-empty');
         lost.append(el('strong', '', 'Sessions could not be loaded'), plainButton('btn-secondary', 'Reload', function () { window.location.reload(); }));
-        document.getElementById('run-list').replaceChildren(lost);
+        list.append(lost);
         return;
       }
       state.visibleIds = getSessionList().update({

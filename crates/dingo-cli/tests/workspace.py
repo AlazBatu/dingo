@@ -10276,6 +10276,7 @@ def test_sidebar_row_update_keeps_nodes_and_focus():
 
 def test_sidebar_says_when_its_script_did_not_arrive():
     """Without ui.js the list offers a reload, the rest of the page works, and the reload brings the sessions."""
+    saved = list(runs)
     problems, lost = [], [True]
     with sync_playwright() as p:
         browser = launch(p)
@@ -10287,10 +10288,18 @@ def test_sidebar_says_when_its_script_did_not_arrive():
         page.goto(PRIVATE_LINK)
         expect(page.locator("#run-list")).to_contain_text("Sessions could not be loaded")
         page.click("#new-session-btn")
+        reload = page.locator("#run-list").get_by_role("button", name="Reload")
+        reload.focus()
+        runs[0] = dict(runs[0], updated_at_ms=runs[0]["updated_at_ms"] + 5000)
+        with page.expect_response(re.compile(r"/api/runs(\?|$)")):
+            refresh(page)
+        page.wait_for_timeout(100)
+        expect(reload).to_be_focused()
         lost[0] = False
-        page.locator("#run-list").get_by_role("button", name="Reload").click()
+        reload.click()
         expect(page.locator('#run-list [data-run-id="vega"]')).to_be_visible()
         browser.close()
+    runs[:] = saved
     forget_requests()
     assert not problems, problems
 
