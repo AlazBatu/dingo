@@ -48,3 +48,9 @@ Linked into the `dingo` binary and run in a process of its own. They read local 
 
 - Palettes based on [Catppuccin](https://github.com/catppuccin/catppuccin), [Ayu](https://github.com/ayu-theme/ayu-colors), [Tokyo Night](https://github.com/enkia/tokyo-night-vscode-theme), [Gruvbox](https://github.com/morhetz/gruvbox) and [Rosé Pine](https://github.com/rose-pine/rose-pine-theme) (all MIT). Dingo changes a color that would be hard to read.
 - [sysinfo](https://github.com/GuillaumeGomez/sysinfo) (MIT): processor and memory use
+
+## Web UI bundle (`crates/dingo-cli/src/web/ui.js`)
+
+Built from `crates/dingo-cli/ui/` and committed so Cargo builds do not need Node.
+
+- [svelte](https://github.com/sveltejs/svelte) `5.64.0` (MIT, Copyright (c) 2016-2026 Svelte Contributors): the compiled reactive runtime bundled into `ui.js`.

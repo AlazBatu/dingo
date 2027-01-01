@@ -130,6 +130,28 @@ jobs:
       - name: Run Web UI UX regression
         run: python crates/dingo-cli/tests/workspace.py ${{ matrix.engine }}
 
+  ui:
+    name: UI (Svelte)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: crates/dingo-cli/ui/package-lock.json
+      - name: Install UI dependencies
+        working-directory: crates/dingo-cli/ui
+        run: npm ci --ignore-scripts
+      - name: Type-check Svelte sources
+        working-directory: crates/dingo-cli/ui
+        run: npm run check
+      - name: Build UI bundle
+        working-directory: crates/dingo-cli/ui
+        run: npm run build
+      - name: Verify committed ui.js matches build
+        run: git diff --exit-code crates/dingo-cli/src/web/ui.js
+
   ci-config:
     name: CI config and helper tests
     runs-on: ubuntu-latest
