@@ -157,8 +157,8 @@ Requires **Rust 1.92+**, **Git**, and at least one coding CLI or provider API ke
 git clone https://github.com/AlazBatu/dingo.git
 cd dingo
 
-./scripts/install-local.sh                       # builds & installs CLI atomically
-cd desktop && npx --yes @tauri-apps/cli@2 build  # or: cargo tauri build
+./scripts/install-local.sh        # builds & installs CLI atomically
+./scripts/install-local.sh --app  # builds & installs desktop app (--undo restores the previous one)
 ```
 
 <details>
@@ -168,8 +168,8 @@ cd desktop && npx --yes @tauri-apps/cli@2 build  # or: cargo tauri build
 git clone https://github.com/AlazBatu/dingo.git
 cd dingo
 
-.\scripts\install-local.ps1                      # builds & installs CLI into %USERPROFILE%\.cargo\bin
-cd desktop; npx --yes @tauri-apps/cli@2 build    # avoids compiling tauri-cli from source
+.\scripts\install-local.ps1       # builds & installs CLI into %USERPROFILE%\.cargo\bin
+.\scripts\install-local.ps1 -App  # builds & installs desktop app (-Undo restores the previous one)
 ```
 
 </details>

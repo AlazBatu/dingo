@@ -119,13 +119,15 @@ architecture.
 
 ## Package
 
-Install Tauri CLI v2 if it is not already available, then run one command from
-`desktop/`:
+Build and install the desktop app from the repository root with one command
+(`--undo` / `-Undo` restores the previous one):
 
 ```sh
-cd desktop
-cargo tauri build
+./scripts/install-local.sh --app  # macOS and Linux
+.\scripts\install-local.ps1 -App  # Windows (PowerShell)
 ```
+
+To build packages without installing them, run `cargo tauri build` from `desktop/`:
 
 `beforeBuildCommand` runs `cargo run --quiet --manifest-path
 desktop/scripts/prepare-sidecar/Cargo.toml` first; it builds `dingo-cli` for the target

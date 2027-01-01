@@ -38,10 +38,11 @@ On Apple Silicon macOS, an in-place `cp` reuses the old inode while the kernel k
 Always install local release builds with:
 
 ```bash
-./scripts/install-local.sh
+./scripts/install-local.sh        # CLI
+./scripts/install-local.sh --app  # desktop app (--undo restores the previous one)
 ```
 
-(Or `cargo install --path crates/dingo-cli`.) Both create a fresh inode and verify `$HOME/.cargo/bin/dingo --version`.
+(Or `cargo install --path crates/dingo-cli` for the CLI.) Both CLI paths create a fresh inode and verify `$HOME/.cargo/bin/dingo --version`. On Windows, use `.\scripts\install-local.ps1` and `.\scripts\install-local.ps1 -App` (`-Undo` restores the previous one).
 
 ## Verification Before Finishing
 
