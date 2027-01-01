@@ -53,4 +53,4 @@ Linked into the `dingo` binary and run in a process of its own. They read local 
 
 Built from `crates/dingo-cli/ui/` and committed so Cargo builds do not need Node.
 
-- [svelte](https://github.com/sveltejs/svelte) `5.64.0` (MIT, Copyright (c) 2016-2026 Svelte Contributors): the compiled reactive runtime bundled into `ui.js`.
+- [svelte](https://github.com/sveltejs/svelte) `5.64.0` (MIT, Copyright (c) 2016-2026 Svelte Contributors): the compiled reactive runtime bundled into `ui.js`. Its licence text stands at the top of that file and so travels with every package.

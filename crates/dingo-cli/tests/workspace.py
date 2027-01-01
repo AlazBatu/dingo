@@ -10263,6 +10263,11 @@ def test_sidebar_row_update_keeps_nodes_and_focus():
         unselected_twist.press("Enter")
         expect(page.locator('#run-list .run-row[data-run-id="sub-2"]')).to_have_count(1)
         assert page.evaluate("() => window.__unselectedTwist === document.activeElement"), "unselected twist lost focus on toggle"
+
+        # Case 4: with its last agent gone the count button goes too, and the row takes the focus.
+        runs[:] = [r for r in runs if r["id"] != "sub-2"]
+        expect(unselected_twist).to_have_count(0)
+        expect(page.locator('#run-list .run-row[data-run-id="aurora"]')).to_be_focused()
         browser.close()
     runs[:] = saved
     forget_requests()

@@ -84,11 +84,12 @@ export function mountSessionList(target: HTMLElement, helpers: SidebarHelpers): 
         for (let i = 0; i < rows.length; i++) {
           const row = rows[i]!;
           if (row.getAttribute('data-run-id') !== focusTargetId) continue;
-          const focusEl =
+          // A session whose last agent is gone has no count button, so its row takes the focus.
+          const twist =
             focusTwist && focusTargetId === focusId
               ? row.querySelector<HTMLElement>('.twist-btn')
-              : (row as HTMLElement);
-          if (focusEl) focusEl.focus();
+              : null;
+          (twist ?? (row as HTMLElement)).focus();
           break;
         }
       }
