@@ -4397,19 +4397,15 @@ fn execute_turn(
     on_progress: &mut dyn FnMut(RunProgress),
 ) -> Result<RunRecord, EngineError> {
     let common = turn.common();
-    let (project_root, role_name, parent_run_id, provider, requested_merge_policy) = match &turn {
+    let (project_root, role_name, requested_merge_policy) = match &turn {
         TurnKind::New { options } => (
             options.project_root.clone(),
             options.role_name.clone(),
-            options.parent_run_id.clone(),
-            options.provider,
             options.merge_policy,
         ),
         TurnKind::FollowUp { .. } => (
             run.project_root.clone(),
             run.role_name.clone(),
-            run.parent_run_id.clone(),
-            run.provider,
             run.merge_policy,
         ),
     };
@@ -4504,9 +4500,9 @@ fn execute_turn(
             emit_run_started(
                 on_progress,
                 &run_id,
-                parent_run_id.as_deref(),
+                options.parent_run_id.as_deref(),
                 &role_name,
-                provider,
+                options.provider,
                 common.watchdog,
                 is_direct_mode,
                 run.prompt.clone(),
@@ -4594,9 +4590,9 @@ fn execute_turn(
             emit_run_started(
                 on_progress,
                 &run_id,
-                parent_run_id.as_deref(),
+                run.parent_run_id.as_deref(),
                 &role_name,
-                provider,
+                run.provider,
                 common.watchdog,
                 is_direct_mode,
                 prepared.started_prompt.clone(),
@@ -10477,20 +10473,14 @@ EOF
         let store = SqliteStore::open_in_memory().expect("open store");
         let work_dir = repo_dir();
         let data_dir = TempDirGuard::new("dingo-lock-data");
-        let blocked = RefCell::new(Vec::new());
-        let waiters = RefCell::new(Vec::new());
+        let is_free = |dir: &Path| {
+            let lock = crate::workspace::open_git_lock(dir, crate::workspace::WRITER_LOCK)
+                .expect("open writer lock");
+            crate::process::try_lock_file_exclusive(&lock).expect("try writer lock")
+        };
+        let free_during_turn = RefCell::new(Vec::new());
         let provider = Played::new(|_, dir, emit| {
-            let dir = dir.to_path_buf();
-            let (tx, rx) = mpsc::channel();
-            let waiter = thread::spawn(move || {
-                tx.send(false).expect("started");
-                let _guard = crate::workspace::lock_writer(&dir).expect("acquire writer lock");
-                let _ = tx.send(true);
-            });
-            assert!(!rx.recv().expect("started"));
-            let acquired_while_running = rx.recv_timeout(Duration::from_millis(80)).is_ok();
-            blocked.borrow_mut().push(!acquired_while_running);
-            waiters.borrow_mut().push(waiter);
+            free_during_turn.borrow_mut().push(is_free(dir));
             emit(says("done"));
             emit(done());
             Ok(())
@@ -10501,16 +10491,66 @@ EOF
         options.isolated_worktree = true;
         let run = execute_run(&store, &provider, None, &options, &mut |_| {}).expect("first run");
         let wt = run.worktree_path.clone().expect("worktree created");
-        // Waiter unblocks once execute_run releases the writer lock.
-        waiters
-            .borrow_mut()
-            .pop()
-            .expect("first waiter")
-            .join()
-            .expect("first waiter finished");
-        drop(crate::workspace::lock_writer(&wt).expect("lock free after first turn"));
+        assert!(is_free(&wt), "free after the first turn");
 
-        let go_on = ContinueOptions {
+        let go_on = follow_up_options(&data_dir);
+        continue_run(&store, &run.id, &provider, None, &go_on, &mut |_| {}).expect("follow-up");
+        assert!(is_free(&wt), "free after the second turn");
+
+        assert_eq!(*free_during_turn.borrow(), vec![false, false]);
+    }
+
+    #[test]
+    fn a_follow_up_names_no_lead_that_was_deleted_while_it_compacted() {
+        let store = SqliteStore::open_in_memory().expect("open store");
+        let work_dir = repo_dir();
+        let data_dir = TempDirGuard::new("dingo-lead-gone-data");
+        let lead_id = RefCell::new(String::new());
+        let provider = Played::new(|call, _, emit| {
+            match call {
+                1 => emit(AgentEvent::Usage {
+                    input_tokens: 170_000,
+                    output_tokens: 500,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                    cumulative: false,
+                }),
+                2 => store.delete_run(&lead_id.borrow()).expect("delete lead"),
+                _ => {}
+            }
+            emit(says("done"));
+            emit(done());
+            Ok(())
+        });
+
+        let mut options = alpha_options(&data_dir, &work_dir, ProviderId::CLAUDE);
+        let lead = execute_run(&store, &provider, None, &options, &mut |_| {}).expect("lead");
+        lead_id.replace(lead.id.clone());
+        options.parent_run_id = Some(lead.id.clone());
+        let child = execute_run(&store, &provider, None, &options, &mut |_| {}).expect("child");
+        assert_eq!(child.parent_run_id.as_ref(), Some(&lead.id));
+
+        let mut started = Vec::new();
+        let go_on = follow_up_options(&data_dir);
+        continue_run(
+            &store,
+            &child.id,
+            &provider,
+            None,
+            &go_on,
+            &mut |progress| {
+                if let RunProgress::RunStarted { parent_run_id, .. } = progress {
+                    started.push(parent_run_id);
+                }
+            },
+        )
+        .expect("follow-up");
+        assert!(store.get_run(&lead.id).expect("read").is_none());
+        assert_eq!(started, vec![None]);
+    }
+
+    fn follow_up_options(data_dir: &TempDirGuard) -> ContinueOptions {
+        ContinueOptions {
             data_dir: data_dir.0.clone(),
             follow_up_prompt: "Again".into(),
             watchdog: None,
@@ -10524,17 +10564,7 @@ EOF
             cancel_flag: None,
             permission_policy: PermissionPolicy::default(),
             approval_handler: None,
-        };
-        continue_run(&store, &run.id, &provider, None, &go_on, &mut |_| {}).expect("follow-up");
-        waiters
-            .borrow_mut()
-            .pop()
-            .expect("second waiter")
-            .join()
-            .expect("second waiter finished");
-        drop(crate::workspace::lock_writer(&wt).expect("lock free after second turn"));
-
-        assert_eq!(*blocked.borrow(), vec![true, true]);
+        }
     }
 
     #[test]
