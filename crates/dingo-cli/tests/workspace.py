@@ -79,8 +79,8 @@ def keep_errors(page, errors, console=()):
 def test_public_role_names():
     root = Path(__file__).resolve().parents[3]
     files = [
-        HTML, root / "preview.html", root / "desktop/README.md",
-        *root.glob("*.md"), *root.glob("reviews/**/*.md"),
+        HTML, root / "desktop/README.md",
+        *root.glob("*.md"),
         *root.glob("website/*.*"), *HTML.parents[1].rglob("*.rs"),
     ]
     leaks = []

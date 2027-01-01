@@ -18,6 +18,13 @@ Dingo is open source. The person who asks for a feature is one of its users, not
 - The same holds for providers: a feature is Dingo's own and works with every CLI and API model, not with the one you tried.
 - Texts say "this computer", not "this Mac", unless only a Mac can do it.
 
+## What Goes to GitHub
+
+The repository is public. It holds the product, and what somebody needs to build, test and change it.
+
+- Reviews, reports, plans, drafts and measurements go to `docs/`. Git ignores that folder.
+- Everything in the repository is in English, commit messages too, whatever language the chat is in. The exceptions are words that the program has to recognize, and test data.
+
 ## Design Before Patch
 
 Before you write code, compare the smallest patch with the design that makes the problem impossible. Keeping existing code is no reason by itself. When you choose the design, delete the old way in the same change. What is kept in two places becomes one first.

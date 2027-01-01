@@ -9,6 +9,9 @@ node_modules/
 /desktop/target
 /desktop/gen
 
-# Local docs (not published)
+# Work on Dingo itself stays on this computer: notes, reviews, drafts, and settings of other tools
 /docs/
+/reviews/
+/preview*.html
+/.mcp.json*
 daemon.start.log
