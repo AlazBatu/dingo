@@ -45,6 +45,12 @@ jobs:
       - name: Test the Windows installer
         if: runner.os == 'Windows'
         run: python scripts/ci/test_install_ps1.py
+      - name: Test the local app installer (Windows)
+        if: runner.os == 'Windows'
+        run: python scripts/ci/test_install_local_ps1.py
+      - name: Test the local app installer (macOS and Linux)
+        if: runner.os != 'Windows'
+        run: python scripts/ci/test_install_local_sh.py
 
   desktop:
     name: Desktop (${{ matrix.os }})
