@@ -660,6 +660,8 @@ def respond(route):
                 "content": "# Weekly Sync\n\n- **[00:04] Mic:** Ship the voice catalog.\n",
             }
         )
+    if path.endswith("/ui.js"):
+        return route.fulfill(path=HTML.with_name("ui.js"), content_type="text/javascript; charset=utf-8")
     if path.endswith("/"):
         return route.fulfill(path=HTML, content_type="text/html")
     if "/api/attachments/zephyr/" in path and path.endswith((".png", ".jpg", ".jpeg")):
@@ -10177,6 +10179,80 @@ def test_private_answer_cancel_and_bot_deletes_copy():
     runs[:] = saved
     forget_requests()
     assert not problems, problems
+
+def test_sidebar_row_update_keeps_nodes_and_focus():
+    """Changing one session updates only that row: sibling rows, its avatar and focus stay the same objects."""
+    saved = list(runs)
+    problems = []
+    runs[:] = [
+        session("Zephyr", "Main task with agents", status="completed"),
+        dict(session("Sub-1", "Child task", status="completed"), parent_run_id="zephyr", role="hunter"),
+        session("Aurora", "Second session", status="completed"),
+        session("Cobalt", "Third session", status="failed"),
+    ]
+    def handler(route):
+        path = route.request.url.split("?")[0]
+        if path.endswith("/api/runs"):
+            return route.fulfill(json=dict(runs=runs, active_runs=0, total=len(runs)))
+        return respond(route)
+
+    with sync_playwright() as p:
+        browser = launch(p)
+        page = browser.new_page(viewport={"width": 1360, "height": 860}, reduced_motion="reduce")
+        page.set_default_timeout(6000)
+        keep_errors(page, problems)
+        page.route("**/*", handler)
+        page.goto(PRIVATE_LINK)
+        expect(page.locator("#run-list .run-row")).to_have_count(4)
+
+        # Case 1: focus stays on the changed row, sibling rows and avatar stay the same DOM objects.
+        page.locator('#run-list .run-row[data-run-id="zephyr"]').focus()
+        page.evaluate("""() => {
+            window.__rows = {};
+            document.querySelectorAll('#run-list .run-row').forEach(el => {
+                window.__rows[el.getAttribute('data-run-id')] = el;
+            });
+            window.__changedAvatar = document.querySelector('#run-list .run-row[data-run-id="zephyr"] .dg-av');
+            window.__focused = document.activeElement;
+        }""")
+        runs[0] = dict(runs[0], name="Zephyr Updated", updated_at_ms=runs[0]["updated_at_ms"] + 5000, tokens={"in": 1234, "out": 56})
+        expect(page.locator('#run-list .run-row[data-run-id="zephyr"] .run-name')).to_have_text("Zephyr Updated")
+        check = page.evaluate("""() => {
+            const out = { sameRows: {}, sameAvatar: false, sameFocus: false, activeId: document.activeElement && document.activeElement.getAttribute('data-run-id') };
+            document.querySelectorAll('#run-list .run-row').forEach(el => {
+                const id = el.getAttribute('data-run-id');
+                out.sameRows[id] = window.__rows[id] === el;
+            });
+            out.sameAvatar = window.__changedAvatar === document.querySelector('#run-list .run-row[data-run-id="zephyr"] .dg-av');
+            out.sameFocus = window.__focused === document.activeElement;
+            return out;
+        }""")
+        assert check["sameRows"] == {"zephyr": True, "sub-1": True, "aurora": True, "cobalt": True}, check
+        assert check["sameAvatar"], check
+        assert check["sameFocus"], check
+
+        # Case 2: focus stays on the twist button of the changed row too.
+        page.locator('#run-list .run-row[data-run-id="zephyr"] .twist-btn').focus()
+        page.evaluate("""() => {
+            window.__focusedTwist = document.activeElement;
+            window.__auroraRow = document.querySelector('#run-list .run-row[data-run-id="aurora"]');
+            window.__changedAvatar2 = document.querySelector('#run-list .run-row[data-run-id="zephyr"] .dg-av');
+        }""")
+        runs[0] = dict(runs[0], name="Zephyr Again", updated_at_ms=runs[0]["updated_at_ms"] + 5000, tokens={"in": 2345, "out": 78})
+        expect(page.locator('#run-list .run-row[data-run-id="zephyr"] .run-name')).to_have_text("Zephyr Again")
+        check2 = page.evaluate("""() => ({
+            sameTwist: window.__focusedTwist === document.activeElement,
+            sameAurora: window.__auroraRow === document.querySelector('#run-list .run-row[data-run-id="aurora"]'),
+            sameAvatar: window.__changedAvatar2 === document.querySelector('#run-list .run-row[data-run-id="zephyr"] .dg-av'),
+        })""")
+        assert check2["sameTwist"], check2
+        assert check2["sameAurora"], check2
+        assert check2["sameAvatar"], check2
+        browser.close()
+    runs[:] = saved
+    forget_requests()
+    assert not problems, problems
+
 
 def main(words):
     """Runs the tests in the named engines, or in both, each engine in its own process."""

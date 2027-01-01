@@ -2,8 +2,81 @@
 //! Each failure names the rule, so the fix is to reuse a token, not to widen the test.
 
 use std::collections::{BTreeSet, HashMap};
+use std::fs;
+use std::path::{Path, PathBuf};
 
 const UI: &str = include_str!("../src/web/index.html");
+
+fn collect_ui_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+    paths.sort();
+    for path in paths {
+        if path.is_dir() {
+            collect_ui_files(&path, out);
+        } else {
+            out.push(path);
+        }
+    }
+}
+
+fn ui_source_files() -> Vec<(String, String)> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("ui/src");
+    let mut paths = Vec::new();
+    collect_ui_files(&root, &mut paths);
+    paths
+        .into_iter()
+        .filter(|p| {
+            matches!(
+                p.extension().and_then(|e| e.to_str()),
+                Some("svelte" | "ts" | "js")
+            )
+        })
+        .map(|p| {
+            let label = p
+                .strip_prefix(&root)
+                .unwrap_or(&p)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let text = fs::read_to_string(&p).expect("read ui source");
+            (label, text)
+        })
+        .collect()
+}
+
+fn svelte_style_blocks(src: &str) -> Vec<&str> {
+    let mut blocks = Vec::new();
+    let mut rest = src;
+    while let Some(open) = rest.find("<style") {
+        let Some(gt) = rest[open..].find('>') else {
+            break;
+        };
+        let body_start = open + gt + 1;
+        let Some(close) = rest[body_start..].find("</style>") else {
+            break;
+        };
+        blocks.push(&rest[body_start..body_start + close]);
+        rest = &rest[body_start + close + "</style>".len()..];
+    }
+    blocks
+}
+
+fn svelte_style_declarations() -> Vec<(String, String, String)> {
+    let mut found = Vec::new();
+    for (name, src) in ui_source_files() {
+        if !name.ends_with(".svelte") {
+            continue;
+        }
+        for block in svelte_style_blocks(&src) {
+            for (sel, prop, val) in declarations(block) {
+                found.push((format!("{name}: {sel}"), prop, val));
+            }
+        }
+    }
+    found
+}
 
 fn css() -> &'static str {
     let start = UI.find("<style>").expect("style block");
@@ -64,7 +137,10 @@ fn assert_clean(rule: &str, offenders: Vec<String>) {
 #[test]
 fn colors_come_from_tokens() {
     let mut bad = Vec::new();
-    for (selector, name, value) in declarations(components()) {
+    for (selector, name, value) in declarations(components())
+        .into_iter()
+        .chain(svelte_style_declarations())
+    {
         // Masks are shapes, not colors. Black and white exist only as light and shadow.
         if name.contains("mask") || value.contains("url(") {
             continue;
@@ -80,10 +156,8 @@ fn colors_come_from_tokens() {
     assert_clean("Use a color token, never a literal color.", bad);
 }
 
-#[test]
-fn corners_and_type_come_from_the_scale() {
-    let mut bad = Vec::new();
-    for (selector, name, value) in declarations(components()) {
+fn check_corners_and_type(decls: Vec<(String, String, String)>, bad: &mut Vec<String>) {
+    for (selector, name, value) in decls {
         let fine = match name.as_str() {
             "border-radius" => value.split_whitespace().all(|part| {
                 part == "0"
@@ -99,6 +173,13 @@ fn corners_and_type_come_from_the_scale() {
             bad.push(format!("{selector} {{ {name}: {value} }}"));
         }
     }
+}
+
+#[test]
+fn corners_and_type_come_from_the_scale() {
+    let mut bad = Vec::new();
+    check_corners_and_type(declarations(components()), &mut bad);
+    check_corners_and_type(svelte_style_declarations(), &mut bad);
     assert_clean("Use --r0…--r4 for corners and --t1…--t7 for text.", bad);
 }
 
@@ -116,6 +197,7 @@ fn controls_have_three_heights() {
     };
     let bad = declarations(components())
         .into_iter()
+        .chain(svelte_style_declarations())
         .filter(|(selector, name, value)| {
             name == "height"
                 && is_control(selector)
@@ -134,6 +216,7 @@ fn controls_have_three_heights() {
 fn motion_names_what_moves() {
     let bad = declarations(components())
         .into_iter()
+        .chain(svelte_style_declarations())
         .filter(|(_, name, value)| {
             name == "transition" && (value.starts_with("all") || value.starts_with('.'))
         })
@@ -178,18 +261,41 @@ fn every_token_in_use_is_defined() {
 
 #[test]
 fn icons_are_drawn_not_typed() {
-    let bad = script()
+    let glyphs = ['×', '✕', '✓', '▾', '▸', '▶', '⋯', '☑'];
+    let mut bad: Vec<String> = script()
         .lines()
         .filter(|line| line.contains("el('button'"))
-        .filter(|line| {
-            ['×', '✕', '✓', '▾', '▸', '▶', '⋯', '☑']
-                .iter()
-                .any(|glyph| line.contains(*glyph))
-        })
+        .filter(|line| glyphs.iter().any(|glyph| line.contains(*glyph)))
         .map(|line| line.trim().to_owned())
         .collect();
+    for (name, src) in ui_source_files() {
+        if !name.ends_with(".svelte") {
+            continue;
+        }
+        for (line_no, line) in src.lines().enumerate() {
+            if glyphs.iter().any(|glyph| line.contains(*glyph)) {
+                bad.push(format!("{name}:{}: {}", line_no + 1, line.trim()));
+            }
+        }
+    }
     assert_clean(
         "Use icon()/iconButton(); a text character is not an icon.",
+        bad,
+    );
+}
+
+#[test]
+fn ui_sources_never_use_inner_html_or_raw_html() {
+    let mut bad = Vec::new();
+    for (name, src) in ui_source_files() {
+        for (line_no, line) in src.lines().enumerate() {
+            if line.contains("innerHTML") || line.contains("{@html") {
+                bad.push(format!("{name}:{}: {}", line_no + 1, line.trim()));
+            }
+        }
+    }
+    assert_clean(
+        "Never use innerHTML or {@html} in crates/dingo-cli/ui/src.",
         bad,
     );
 }
