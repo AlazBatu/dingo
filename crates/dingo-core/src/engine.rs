@@ -10491,11 +10491,12 @@ EOF
         options.isolated_worktree = true;
         let run = execute_run(&store, &provider, None, &options, &mut |_| {}).expect("first run");
         let wt = run.worktree_path.clone().expect("worktree created");
-        assert!(is_free(&wt), "free after the first turn");
+        // Waits, because Windows can take a moment to release the lock of a closed file.
+        drop(crate::workspace::lock_writer(&wt).expect("free after the first turn"));
 
         let go_on = follow_up_options(&data_dir);
         continue_run(&store, &run.id, &provider, None, &go_on, &mut |_| {}).expect("follow-up");
-        assert!(is_free(&wt), "free after the second turn");
+        drop(crate::workspace::lock_writer(&wt).expect("free after the second turn"));
 
         assert_eq!(*free_during_turn.borrow(), vec![false, false]);
     }
