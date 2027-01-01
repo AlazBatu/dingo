@@ -10232,4 +10232,269 @@ EOF
         assert_eq!(review(false), (true, found, nothing()));
         assert_eq!(review(true), (false, nothing(), nothing()));
     }
+
+    #[test]
+    fn continue_run_sets_and_clears_pid_heartbeat() {
+        struct PidCheckingAdapter {
+            store: SqliteStore,
+            observed_pids: RefCell<Vec<Option<u32>>>,
+        }
+
+        impl CliAdapter for PidCheckingAdapter {
+            fn kind(&self) -> ProviderId {
+                ProviderId::OPENCODE
+            }
+
+            fn run(
+                &self,
+                _request: &AdapterRequest,
+                on_event: &mut dyn FnMut(AgentEvent),
+            ) -> Result<(), AdapterError> {
+                let ctx = crate::tools::current_run_context().expect("run context active");
+                self.observed_pids
+                    .borrow_mut()
+                    .push(self.store.get_run_pid(&ctx.run_id).expect("get pid"));
+                on_event(says("ok"));
+                Ok(())
+            }
+        }
+
+        let store = SqliteStore::open_in_memory().expect("open store");
+        let work_dir = TempDirGuard::new("dingo-cont-pid-work");
+        let data_dir = TempDirGuard::new("dingo-cont-pid-data");
+        let adapter = PidCheckingAdapter {
+            store: store.clone(),
+            observed_pids: RefCell::new(Vec::new()),
+        };
+        let options = alpha_options(&data_dir, &work_dir, ProviderId::OPENCODE);
+        let run = execute_run(&store, &adapter, None, &options, &mut |_| {}).expect("first run");
+        assert_eq!(store.get_run_pid(&run.id).expect("pid after first"), None);
+
+        let go_on = ContinueOptions {
+            data_dir: data_dir.0.clone(),
+            follow_up_prompt: "Check again".into(),
+            watchdog: None,
+            max_retries: 0,
+            max_tool_calls: 20,
+            context_window_tokens: 200_000,
+            auto_compact_threshold_pct: 80,
+            verify: Default::default(),
+            role_instructions: None,
+            watchdog_instructions: None,
+            cancel_flag: None,
+            permission_policy: PermissionPolicy::default(),
+            approval_handler: None,
+        };
+        continue_run(&store, &run.id, &adapter, None, &go_on, &mut |_| {}).expect("follow-up");
+
+        assert_eq!(
+            *adapter.observed_pids.borrow(),
+            vec![Some(std::process::id()), Some(std::process::id())]
+        );
+        assert_eq!(store.get_run_pid(&run.id).expect("pid after second"), None);
+    }
+
+    #[test]
+    fn missing_worktree_warning_is_emitted_once_across_new_and_follow_up_turns() {
+        let store = SqliteStore::open_in_memory().expect("open store");
+        let work_dir = TempDirGuard::new("dingo-no-wt-work");
+        let data_dir = TempDirGuard::new("dingo-no-wt-data");
+        let provider = Played::new(|_, _, emit| {
+            emit(says("done"));
+            emit(done());
+            Ok(())
+        });
+        let mut options = alpha_options(&data_dir, &work_dir, ProviderId::OPENCODE);
+        options.role_name = "hunter".to_owned();
+        let run = execute_run(&store, &provider, None, &options, &mut |_| {}).expect("first run");
+
+        let count_warnings = || {
+            store
+                .list_events(&run.id)
+                .expect("events")
+                .into_iter()
+                .filter(|e| match &e.event {
+                    AgentEvent::TextDelta { text } if e.role == "system" => {
+                        text.contains("no separate copy for this run: ")
+                    }
+                    _ => false,
+                })
+                .count()
+        };
+        assert_eq!(count_warnings(), 1);
+
+        let go_on = ContinueOptions {
+            data_dir: data_dir.0.clone(),
+            follow_up_prompt: "Continue".into(),
+            watchdog: None,
+            max_retries: 0,
+            max_tool_calls: 20,
+            context_window_tokens: 200_000,
+            auto_compact_threshold_pct: 80,
+            verify: Default::default(),
+            role_instructions: None,
+            watchdog_instructions: None,
+            cancel_flag: None,
+            permission_policy: PermissionPolicy::default(),
+            approval_handler: None,
+        };
+        continue_run(&store, &run.id, &provider, None, &go_on, &mut |_| {}).expect("follow-up");
+        assert_eq!(count_warnings(), 1);
+    }
+
+    #[test]
+    fn writer_lock_is_held_during_new_and_follow_up_turns_and_released_after() {
+        let store = SqliteStore::open_in_memory().expect("open store");
+        let work_dir = repo_dir();
+        let data_dir = TempDirGuard::new("dingo-lock-data");
+        let blocked = RefCell::new(Vec::new());
+        let waiters = RefCell::new(Vec::new());
+        let provider = Played::new(|_, dir, emit| {
+            let dir = dir.to_path_buf();
+            let (tx, rx) = mpsc::channel();
+            let waiter = thread::spawn(move || {
+                tx.send(false).expect("started");
+                let _guard = crate::workspace::lock_writer(&dir).expect("acquire writer lock");
+                let _ = tx.send(true);
+            });
+            assert!(!rx.recv().expect("started"));
+            let acquired_while_running = rx.recv_timeout(Duration::from_millis(80)).is_ok();
+            blocked.borrow_mut().push(!acquired_while_running);
+            waiters.borrow_mut().push(waiter);
+            emit(says("done"));
+            emit(done());
+            Ok(())
+        });
+
+        let mut options = alpha_options(&data_dir, &work_dir, ProviderId::OPENCODE);
+        options.role_name = "hunter".to_owned();
+        options.isolated_worktree = true;
+        let run = execute_run(&store, &provider, None, &options, &mut |_| {}).expect("first run");
+        let wt = run.worktree_path.clone().expect("worktree created");
+        // Waiter unblocks once execute_run releases the writer lock.
+        waiters
+            .borrow_mut()
+            .pop()
+            .expect("first waiter")
+            .join()
+            .expect("first waiter finished");
+        drop(crate::workspace::lock_writer(&wt).expect("lock free after first turn"));
+
+        let go_on = ContinueOptions {
+            data_dir: data_dir.0.clone(),
+            follow_up_prompt: "Again".into(),
+            watchdog: None,
+            max_retries: 0,
+            max_tool_calls: 20,
+            context_window_tokens: 200_000,
+            auto_compact_threshold_pct: 80,
+            verify: Default::default(),
+            role_instructions: None,
+            watchdog_instructions: None,
+            cancel_flag: None,
+            permission_policy: PermissionPolicy::default(),
+            approval_handler: None,
+        };
+        continue_run(&store, &run.id, &provider, None, &go_on, &mut |_| {}).expect("follow-up");
+        waiters
+            .borrow_mut()
+            .pop()
+            .expect("second waiter")
+            .join()
+            .expect("second waiter finished");
+        drop(crate::workspace::lock_writer(&wt).expect("lock free after second turn"));
+
+        assert_eq!(*blocked.borrow(), vec![true, true]);
+    }
+
+    #[test]
+    fn bot_profile_read_only_limits_policy_and_keeps_current_tool_list_behavior() {
+        let store = SqliteStore::open_in_memory().expect("open store");
+        let work_dir = TempDirGuard::new("dingo-bot-ro-work");
+        let data_dir = TempDirGuard::new("dingo-bot-ro-data");
+        let base = store
+            .bot_snapshot("alpha", None)
+            .expect("alpha snapshot");
+        let mut profile = base.profile;
+        profile.read_only = true;
+        store
+            .change_bot(
+                &crate::actor::ActorContext::user(),
+                crate::store::profiles::BotChange::Save {
+                    id: "alpha".to_owned(),
+                    base: Some(base.id),
+                    profile: Box::new(profile),
+                },
+            )
+            .expect("save read-only alpha");
+
+        let observed = RefCell::new(Vec::<(crate::permissions::PermissionMode, String)>::new());
+        struct InspectAdapter<'a> {
+            observed: &'a RefCell<Vec<(crate::permissions::PermissionMode, String)>>,
+        }
+        impl CliAdapter for InspectAdapter<'_> {
+            fn kind(&self) -> ProviderId {
+                ProviderId::CLAUDE
+            }
+            fn run(
+                &self,
+                request: &AdapterRequest,
+                on_event: &mut dyn FnMut(AgentEvent),
+            ) -> Result<(), AdapterError> {
+                let ctx = crate::tools::current_run_context().expect("run context");
+                self.observed.borrow_mut().push((
+                    ctx.permission_policy.mode,
+                    request.role_instructions.clone().unwrap_or_default(),
+                ));
+                on_event(says("ok"));
+                Ok(())
+            }
+        }
+        let adapter = InspectAdapter {
+            observed: &observed,
+        };
+        let mut options = alpha_options(&data_dir, &work_dir, ProviderId::CLAUDE);
+        options.approval_handler = Some(Arc::new(|_| true));
+        options.permission_policy = PermissionPolicy {
+            mode: crate::permissions::PermissionMode::Auto,
+            ..PermissionPolicy::default()
+        };
+        let run = execute_run(&store, &adapter, None, &options, &mut |_| {}).expect("first run");
+
+        let go_on = ContinueOptions {
+            data_dir: data_dir.0.clone(),
+            follow_up_prompt: "Again".into(),
+            watchdog: None,
+            max_retries: 0,
+            max_tool_calls: 20,
+            context_window_tokens: 200_000,
+            auto_compact_threshold_pct: 80,
+            verify: Default::default(),
+            role_instructions: None,
+            watchdog_instructions: None,
+            cancel_flag: None,
+            permission_policy: PermissionPolicy {
+                mode: crate::permissions::PermissionMode::Auto,
+                ..PermissionPolicy::default()
+            },
+            approval_handler: Some(Arc::new(|_| true)),
+        };
+        continue_run(&store, &run.id, &adapter, None, &go_on, &mut |_| {}).expect("follow-up");
+
+        let seen = observed.borrow();
+        assert_eq!(seen.len(), 2);
+        // Both turns have their runtime policy limited to ReadOnly.
+        assert_eq!(seen[0].0, crate::permissions::PermissionMode::ReadOnly);
+        assert_eq!(seen[1].0, crate::permissions::PermissionMode::ReadOnly);
+        // Current (unclear) difference preserved: new turn checks options.permission_policy.mode
+        // before begin_bot_turn limits `policy`, while follow-up checks the limited `policy.mode`.
+        assert!(
+            seen[0].1.contains("`spawn_subagent`"),
+            "new turn currently passes pre-limit mode to names_in_session"
+        );
+        assert!(
+            !seen[1].1.contains("`spawn_subagent`"),
+            "follow-up currently passes post-limit mode to names_in_session"
+        );
+    }
 }
