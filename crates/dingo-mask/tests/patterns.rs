@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{without_numbers, Desk};
+use common::Desk;
 
 const RULES: &str = "[[file]]\nmatch = \"*\"\n";
 
@@ -552,6 +552,13 @@ Poliçe No: POL/2026-991 dönem yenileme
     assert!(masked.contains(",8080\n"), "{masked}");
     assert!(masked.contains("yıllık bakım"), "{masked}");
     assert_round_trip(&desk);
+}
+
+/// `text` without the numbers of its pseudonyms. They are drawn by lot, so one of them can be the
+/// same as a value that must not be in the text.
+fn without_numbers(text: &str) -> String {
+    let number = regex::Regex::new(r"(\p{L})_[0-9]{3,5}(v[0-9]+)?\b").unwrap();
+    number.replace_all(text, "${1}_").into_owned()
 }
 
 #[test]

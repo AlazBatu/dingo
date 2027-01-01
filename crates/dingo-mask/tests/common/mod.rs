@@ -153,23 +153,23 @@ pub fn printed(out: &Output, code: i32) -> String {
     text.into_owned()
 }
 
-/// `text` without the numbers of its pseudonyms. They are drawn by lot, so one of them can be the
-/// same as a value that must not be in the text.
-pub fn without_numbers(text: &str) -> String {
-    let number = regex::Regex::new(r"(\p{L})_[0-9]{3,}(v[0-9]+)?").unwrap();
-    number.replace_all(text, "${1}_").into_owned()
-}
-
 /// The first of `values` that is in `bytes`, whatever its capitals. A number counts only as a
-/// whole, because the digits of the others are random.
+/// whole, because the digits of the others are random. For the same reason it does not count as the
+/// number of a pseudonym, such as `Kişi_250`.
 pub fn holds(bytes: &[u8], values: &[&str]) -> Option<String> {
-    let text = without_numbers(&String::from_utf8_lossy(bytes)).to_lowercase();
+    let text = String::from_utf8_lossy(bytes).to_lowercase();
     let digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit() || c == '.');
     let mut values = values.iter().map(|value| value.to_lowercase());
     values.find(|value| {
         text.match_indices(value.as_str()).any(|(at, _)| {
             let (before, after) = (&text[..at], &text[at + value.len()..]);
-            !(digit(value.chars().next()) && digit(before.chars().next_back())
+            let drawn = (3..=5).contains(&value.len())
+                && value.bytes().all(|byte| byte.is_ascii_digit())
+                && before
+                    .strip_suffix('_')
+                    .is_some_and(|label| label.ends_with(char::is_alphabetic));
+            !(drawn
+                || digit(value.chars().next()) && digit(before.chars().next_back())
                 || digit(value.chars().next_back()) && digit(after.chars().next()))
         })
     })
