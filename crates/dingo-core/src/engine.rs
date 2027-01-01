@@ -48,7 +48,7 @@ use crate::turn_context::{Heard, Listener, TurnContext};
 use crate::workflows::{discover_workflows, format_workflows_catalog};
 use crate::workspace::{
     create_worktree, detect_git_repo, diff_worktree_branch, find_git_repo, merge_worktree_branch,
-    recent_commit_titles, reconstruct_worktree_handle, run_git_with_identity,
+    recent_commit_titles, reconstruct_worktree_handle, run_git, run_git_with_identity,
     run_verification_commands_with_options_in_project, stage_changes, start_from_worktree,
     uncommitted_file_count, GitRepoInfo, MergePolicy, NoRepo, VerificationResult, WorkspaceError,
     WorktreeHandle,
@@ -1160,6 +1160,8 @@ impl<'a> RunContext<'a> {
         if staged.is_empty() {
             return Ok(self.is_cancelled());
         }
+        let tree = |dir: &Path| run_git(dir, &["write-tree"]);
+        let checked_tree = tree(&handle.worktree_path)?;
         let title = self.session_id.clone().and_then(|session| {
             let recent = recent_commit_titles(&handle.repo_root, &handle.base_branch, 5);
             let (said, open, failed, res) = self
@@ -1174,14 +1176,20 @@ impl<'a> RunContext<'a> {
                 .then(|| parse_commit_title(&said))
                 .flatten()
         });
-        let verified: Vec<_> = verifications
-            .iter()
-            .filter(|r| r.passed)
-            .map(|r| r.command.clone())
-            .collect();
         // The agent, or a hook of its CLI, may have touched files while it answered. What stays
         // behind would hold up the merge.
         let staged = stage_changes(&handle.worktree_path)?;
+        if staged.is_empty() {
+            // It has made the commit itself.
+            return Ok(self.is_cancelled());
+        }
+        // The checks ran before the question, so they say nothing about other files.
+        let is_checked = tree(&handle.worktree_path)? == checked_tree;
+        let verified: Vec<_> = verifications
+            .iter()
+            .filter(|r| r.passed && is_checked)
+            .map(|r| r.command.clone())
+            .collect();
         let msg = build_commit_message(title.as_deref(), &staged, &verified);
         run_git_with_identity(&handle.worktree_path, &["commit", "-m", &msg])?;
         Ok(self.is_cancelled())
@@ -10781,6 +10789,9 @@ EOF
             if let Some(flag) = &self.cancel {
                 flag.store(true, std::sync::atomic::Ordering::SeqCst);
             }
+            if self.aside == Ok("COMMIT: I did it") {
+                git(&r.working_dir, &["commit", "-m", "own commit"]);
+            }
             if self.aside == Ok("COMMIT: feat: add new") {
                 fs::write(r.working_dir.join("written_while_answering.txt"), "x").unwrap();
             }
@@ -10859,6 +10870,31 @@ EOF
                 && git(wt, &["status", "--porcelain"]).is_empty()
                 && !evs(&st, &r.id).contains("COMMIT:")
         );
+    }
+    #[test]
+    fn commit_that_the_agent_makes_itself_is_enough() {
+        let (st, pr, da) = env();
+        let a = ta(&[("x.rs", "x")], Some("s"), Ok("COMMIT: I did it"));
+        let r = rh(&st, &pr, &da, &a);
+        let wt = r.worktree_path.as_deref().unwrap();
+        assert_ne!(r.status, RunStatus::Failed, "{:?}", r.error);
+        assert_eq!(git(wt, &["log", "-1", "--format=%s"]), "own commit");
+        assert!(git(wt, &["status", "--porcelain"]).is_empty());
+    }
+    #[test]
+    fn commit_names_checks_only_when_nothing_changed_since() {
+        for (answer, is_named) in [("COMMIT: Plain", true), ("COMMIT: feat: add new", false)] {
+            let (st, pr, da) = env();
+            let mut o = alpha_options(&da, &pr, ProviderId::CLAUDE);
+            (o.role_name, o.verify) = ("hunter".into(), vec!["git --version".to_owned()].into());
+            let a = ta(&[("x.rs", "x")], Some("s"), Ok(answer));
+            let r = execute_run(&st, &a, None, &o, &mut |_| {}).unwrap();
+            let body = git(
+                r.worktree_path.as_deref().unwrap(),
+                &["log", "-1", "--format=%b"],
+            );
+            assert_eq!(body.contains("git --version"), is_named, "{body}");
+        }
     }
     #[test]
     fn commit_falls_back_on_bad_error_cancel_and_no_session() {
