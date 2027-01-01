@@ -485,9 +485,7 @@ pub fn stage_changes(
 }
 
 /// The files that a commit made now would contain.
-pub(crate) fn staged_files(
-    dir: &Path,
-) -> Result<Vec<crate::commit_message::ChangedFile>, WorkspaceError> {
+fn staged_files(dir: &Path) -> Result<Vec<crate::commit_message::ChangedFile>, WorkspaceError> {
     use crate::commit_message::{ChangedFile, FileChangeKind};
     let args = [
         "diff",

@@ -49,9 +49,9 @@ use crate::workflows::{discover_workflows, format_workflows_catalog};
 use crate::workspace::{
     create_worktree, detect_git_repo, diff_worktree_branch, find_git_repo, merge_worktree_branch,
     recent_commit_titles, reconstruct_worktree_handle, run_git_with_identity,
-    run_verification_commands_with_options_in_project, stage_changes, staged_files,
-    start_from_worktree, uncommitted_file_count, GitRepoInfo, MergePolicy, NoRepo,
-    VerificationResult, WorkspaceError, WorktreeHandle,
+    run_verification_commands_with_options_in_project, stage_changes, start_from_worktree,
+    uncommitted_file_count, GitRepoInfo, MergePolicy, NoRepo, VerificationResult, WorkspaceError,
+    WorktreeHandle,
 };
 use crate::worktree_setup::{
     copy_included_files, run_setup_command, setup_not_approved, NotInCopy,
@@ -1179,8 +1179,9 @@ impl<'a> RunContext<'a> {
             .filter(|r| r.passed)
             .map(|r| r.command.clone())
             .collect();
-        // Somebody may have staged more while the agent answered.
-        let staged = staged_files(&handle.worktree_path)?;
+        // The agent, or a hook of its CLI, may have touched files while it answered. What stays
+        // behind would hold up the merge.
+        let staged = stage_changes(&handle.worktree_path)?;
         let msg = build_commit_message(title.as_deref(), &staged, &verified);
         run_git_with_identity(&handle.worktree_path, &["commit", "-m", &msg])?;
         Ok(self.is_cancelled())
@@ -10781,7 +10782,7 @@ EOF
                 flag.store(true, std::sync::atomic::Ordering::SeqCst);
             }
             if self.aside == Ok("COMMIT: feat: add new") {
-                fs::write(r.working_dir.join("sneaky.txt"), "x").unwrap();
+                fs::write(r.working_dir.join("written_while_answering.txt"), "x").unwrap();
             }
             self.aside
                 .map(|t| on(AgentEvent::TextDelta { text: t.into() }))
@@ -10854,8 +10855,8 @@ EOF
                 && msg.contains("- new.rs")
                 && !msg.contains("Karar: RED")
                 && !msg.contains("quota")
-                && !msg.contains("sneaky.txt")
-                && !git(wt, &["show", "--stat", "--format="]).contains("sneaky.txt")
+                && msg.contains("- written_while_answering.txt")
+                && git(wt, &["status", "--porcelain"]).is_empty()
                 && !evs(&st, &r.id).contains("COMMIT:")
         );
     }

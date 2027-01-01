@@ -119,10 +119,11 @@ fn the_parts_of_a_meeting_move_to_the_session_and_go_with_it() {
     }
     let delete = json!({ "cmd": "delete_run", "run_id": run_id, "force": true });
     let stream = connect(&data);
-    writeln!(&stream, "{delete}").unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     while own.exists() {
         assert!(Instant::now() < deadline, "the parts outlive their session");
-        std::thread::sleep(Duration::from_millis(20));
+        // The daemon refuses for a moment, until it has let go of the run that just ended.
+        writeln!(&stream, "{delete}").unwrap();
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
