@@ -3890,6 +3890,345 @@ pub fn execute_queued_run_with_routing(
     }
 }
 
+struct PreparedPrompt {
+    raw_task_prompt: String,
+    turn_body: String,
+    started_prompt: String,
+    pictures_text: String,
+    said_only_user_text: bool,
+    setup_trouble: Vec<String>,
+    seq: i64,
+}
+
+fn configure_global_sandbox(data_dir: &Path, config: &ProjectConfig) {
+    let home = crate::config::user_home_dir().unwrap_or_default();
+    let extra_writable = crate::sandbox::extra_writable_paths(
+        &home,
+        data_dir,
+        &config.defaults.sandbox_extra_writable,
+        config.defaults.sandbox,
+    );
+    crate::sandbox::set_global_sandbox(
+        config.defaults.sandbox,
+        extra_writable,
+        config.defaults.sandbox_network,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_turn_recorder<'a>(
+    store: &'a SqliteStore,
+    exec_dir: &Path,
+    run_id: &str,
+    read_only: bool,
+    is_private: bool,
+    alpha_delegate_only: bool,
+    worktree_handle: Option<&WorktreeHandle>,
+    turn_seq: Option<u32>,
+) -> Option<TurnRecorder<'a>> {
+    // Without Git nobody can undo a turn.
+    if read_only || is_private {
+        return None;
+    }
+    let writes = turn_writes(alpha_delegate_only, worktree_handle);
+    TurnRecorder::start(store, exec_dir, run_id, turn_seq, writes)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_run_started(
+    on_progress: &mut dyn FnMut(RunProgress),
+    run_id: &str,
+    parent_run_id: Option<&str>,
+    role_name: &str,
+    provider: ProviderId,
+    watchdog: Option<ProviderId>,
+    is_direct_mode: bool,
+    prompt: String,
+    name: Option<String>,
+    exec_dir: &Path,
+    worktree_path: Option<PathBuf>,
+) {
+    on_progress(RunProgress::RunStarted {
+        run_id: run_id.to_owned(),
+        parent_run_id: parent_run_id.map(str::to_owned),
+        role_name: role_name.to_owned(),
+        provider,
+        watchdog: if is_direct_mode { None } else { watchdog },
+        prompt,
+        name,
+        exec_dir: Some(exec_dir.to_path_buf()),
+        worktree_path,
+    });
+}
+
+fn prepare_new_turn_prompt(
+    store: &SqliteStore,
+    config: &ProjectConfig,
+    options: &RunOptions,
+    prompt: &str,
+    worktree_handle: Option<&WorktreeHandle>,
+    created_worktree: Option<(PathBuf, String)>,
+    on_progress: &mut dyn FnMut(RunProgress),
+) -> PreparedPrompt {
+    // What the agent reads in front of its task, and which of it the user has to know as well.
+    let mut notes = Vec::new();
+    let mut setup_trouble = Vec::new();
+    if let Some((path, branch)) = created_worktree {
+        on_progress(RunProgress::WorktreeCreated { path, branch });
+        if let Some(handle) = worktree_handle {
+            let copy = &handle.worktree_path;
+            setup_trouble.extend(copy_included_files(&handle.repo_root, copy));
+            setup_trouble.extend(run_setup_command(
+                config,
+                &options.project_root,
+                copy,
+                options.cancel_flag.as_ref(),
+            ));
+            notes.clone_from(&setup_trouble);
+            notes.extend(setup_not_approved(config));
+        }
+    }
+    if let (Some(parent), Some(handle)) = (&options.parent_run_id, worktree_handle) {
+        let folder = folder_of(store, parent, &options.project_root);
+        let missing = changes_not_in(&handle.worktree_path, &folder);
+        notes.extend(missing.map(|missing| missing.for_the_subagent()));
+    }
+    notes.push(prompt.to_owned());
+    let said_only_user_text = notes.len() == 1;
+    let first_message = notes.join("\n\n");
+    PreparedPrompt {
+        raw_task_prompt: prompt.to_owned(),
+        turn_body: first_message,
+        started_prompt: prompt.to_owned(),
+        pictures_text: prompt.to_owned(),
+        said_only_user_text,
+        setup_trouble,
+        seq: 0,
+    }
+}
+
+fn reconstruct_session_worktree(
+    place: &Place,
+    store: &SqliteStore,
+    run: &RunRecord,
+    is_direct_mode: bool,
+) -> Result<Option<WorktreeHandle>, EngineError> {
+    if is_direct_mode || place.is_private() {
+        return Ok(None);
+    }
+    let own_handle = match (
+        run.worktree_path.as_deref(),
+        run.branch_name.as_deref(),
+        run.base_branch.as_deref(),
+    ) {
+        (Some(wt), Some(branch), Some(base)) => {
+            reconstruct_worktree_handle(&run.project_root, wt, branch, base)
+        }
+        _ => None,
+    };
+    if own_handle.is_some() {
+        return Ok(own_handle);
+    }
+    let Some(pid) = run.parent_run_id.as_deref() else {
+        return Ok(None);
+    };
+    // Child runs sharing the root session's worktree store `worktree_path = None`
+    // on the child row; resolve the root handle so continuation never falls back
+    // to `project_root` and triggers `WorktreeExecDirMismatch`.
+    Ok(resolve_root_session(store, pid)?.and_then(|root_run| {
+        match (
+            root_run.worktree_path.as_deref(),
+            root_run.branch_name.as_deref(),
+            root_run.base_branch.as_deref(),
+        ) {
+            (Some(wt), Some(branch), Some(base)) => {
+                reconstruct_worktree_handle(&run.project_root, wt, branch, base)
+            }
+            _ => None,
+        }
+    }))
+}
+
+fn guard_waiting_folder_and_session(
+    store: &SqliteStore,
+    run: &mut RunRecord,
+    project_root: &Path,
+    exec_dir: &Path,
+    is_follow_up: bool,
+) -> Result<(), EngineError> {
+    let previous_exec_dir = store.last_exec_dir(&run.id)?;
+    // The user has not asked for this turn, so it must not move to the user's own files. A lead can
+    // still move from there to the worktree of its session.
+    if run.status == RunStatus::Waiting && !is_follow_up {
+        if let Some(previous) = previous_exec_dir.as_deref().filter(|previous| {
+            !previous.is_dir()
+                || (same_exec_dir(exec_dir, project_root)
+                    && !same_exec_dir(previous, project_root))
+        }) {
+            return Err(EngineError::FolderGone(previous.to_path_buf()));
+        }
+    }
+    // The first subagent creates the session's worktree, so a lead moves there with its next
+    // turn. Codex takes a thread along to another directory.
+    let moves_with_its_session = run.provider == ProviderId::CODEX
+        && crate::role_id_for_name(&run.role_name) == "alpha"
+        && previous_exec_dir.as_deref().is_some_and(Path::is_dir);
+    if !moves_with_its_session {
+        reset_session_when_exec_dir_changes(store, run, previous_exec_dir.as_deref(), exec_dir)?;
+    }
+    Ok(())
+}
+
+fn maybe_auto_compact(
+    store: &SqliteStore,
+    run: &mut RunRecord,
+    provider_adapter: &dyn CliAdapter,
+    config: &ProjectConfig,
+    existing_events: &[StoredEvent],
+    context_window_tokens: u64,
+    auto_compact_threshold_pct: u8,
+    on_progress: &mut dyn FnMut(RunProgress),
+) -> Result<(), EngineError> {
+    let (used_tokens, effective_window, effective_threshold) = resolve_auto_compact_params(
+        existing_events,
+        run,
+        config,
+        context_window_tokens,
+        auto_compact_threshold_pct,
+    );
+    if !should_auto_compact(used_tokens, effective_window, effective_threshold) {
+        return Ok(());
+    }
+    let mut compact_seq = store.next_event_seq(&run.id)?;
+    let compact_start = AgentEvent::Completed {
+        summary: Some(format!(
+            "[compacting context at {used_tokens}/{effective_window} tokens]"
+        )),
+    };
+    let _ = store.append_event(&run.id, compact_seq, "system", &compact_start);
+    compact_seq += 1;
+    on_progress(RunProgress::Agent {
+        role: "system".to_owned(),
+        event: compact_start,
+    });
+    if compact_run_with_adapter(store, &run.id, Some(provider_adapter)).is_ok() {
+        if let Some(updated) = store.get_run(&run.id)? {
+            *run = updated;
+        }
+        let compact_done = AgentEvent::Completed {
+            summary: Some(format!(
+                "[auto-compacted context at {used_tokens}/{effective_window} tokens]"
+            )),
+        };
+        let _ = store.append_event(&run.id, compact_seq, "system", &compact_done);
+        on_progress(RunProgress::Agent {
+            role: "system".to_owned(),
+            event: compact_done,
+        });
+    }
+    Ok(())
+}
+
+fn prepare_follow_up_prompt(
+    place: &Place,
+    store: &SqliteStore,
+    run: &RunRecord,
+    data_dir: &Path,
+    follow_up: &crate::private_chat::Accepted,
+    is_follow_up: bool,
+    alpha_delegate_only: bool,
+) -> Result<PreparedPrompt, EngineError> {
+    let run_id = run.id.as_str();
+    let mut seq = store.next_event_seq(run_id)?;
+    if is_follow_up {
+        store.append_user_message(&run.id, seq, follow_up)?;
+        seq += 1;
+    }
+
+    // Durable notices queued while this run was idle (for example a finished child
+    // subagent) are delivered on this turn. A daemon wake starts continue_run with an
+    // empty follow-up prompt, so the drained notices become the turn body.
+    let pending_notices = match crate::inbox::drain_steer_messages(data_dir, run_id) {
+        Ok(messages) => messages,
+        Err(err) => {
+            eprintln!("dingo: failed to drain inbox for run {run_id}: {err}");
+            Vec::new()
+        }
+    };
+    // What the user wrote just before the last turn ended is a message like any other.
+    let (late, pending_notices): (Vec<_>, Vec<_>) = pending_notices
+        .into_iter()
+        .partition(|message| message.id.contains(crate::inbox::FROM_USER));
+    if let Some(lead) = run.parent_run_id.as_deref().filter(|_| {
+        late.iter()
+            .any(|message| message.id.contains(crate::inbox::FROM_LEAD))
+    }) {
+        let _ = crate::inbox::expect_child_again(data_dir, lead, &run.id);
+    }
+    let mut user_follow_up = follow_up.text().to_owned();
+    for message in &late {
+        store.append_written(&run.id, seq, &message.body, Some(message.created_at_ms))?;
+        seq += 1;
+        user_follow_up = format!("{user_follow_up}\n\n{}", message.body)
+            .trim()
+            .to_owned();
+    }
+    if !user_follow_up.is_empty() {
+        store.forget_resumes(&run.id)?;
+    }
+    let notice_text = pending_notices
+        .iter()
+        .map(|message| message.body.trim())
+        .filter(|body| !body.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let now_line = crate::clock::iso8601_at(crate::clock::now_ms());
+    let prompt_body = if notice_text.is_empty() {
+        format!("User follow-up (at {now_line}):\n{user_follow_up}")
+    } else if user_follow_up.trim().is_empty() {
+        format!("{NOTICE_HEAD}{now_line}):\n{notice_text}")
+    } else {
+        format!(
+            "{NOTICE_HEAD}{now_line}):\n{notice_text}\n\nUser follow-up (at {now_line}):\n{user_follow_up}"
+        )
+    };
+    let has_digest = run.session_id.is_none() && run.compacted_context.is_some();
+    let said_only_user_text = late.is_empty() && notice_text.is_empty() && !has_digest;
+    let effective_prompt = match (run.session_id.is_none(), run.compacted_context.as_deref()) {
+        (true, Some(digest)) if !digest.trim().is_empty() => {
+            // The mark would send the picture again, as if it came with this message. A private
+            // run keeps it, because there the whole mark is taken out before anything is sent.
+            let digest = match place.is_private() {
+                true => digest.trim().to_owned(),
+                false => digest.trim().replace("[image: ", "[earlier image: "),
+            };
+            format!("Compacted context from earlier turns:\n{digest}\n\n{prompt_body}")
+        }
+        _ => prompt_body,
+    };
+    let effective_prompt = if alpha_delegate_only {
+        alpha_lock_prompt(&effective_prompt)
+    } else {
+        effective_prompt
+    };
+    let started_prompt = if notice_text.is_empty() {
+        follow_up.text().to_owned()
+    } else if user_follow_up.trim().is_empty() {
+        notice_text
+    } else {
+        format!("{notice_text}\n\n{user_follow_up}")
+    };
+    Ok(PreparedPrompt {
+        raw_task_prompt: effective_prompt.clone(),
+        turn_body: effective_prompt,
+        started_prompt,
+        pictures_text: user_follow_up,
+        said_only_user_text,
+        setup_trouble: Vec::new(),
+        seq,
+    })
+}
+
 fn execute_queued_run_in(
     place: &Place,
     store: &SqliteStore,
@@ -3933,18 +4272,7 @@ fn execute_queued_run_in(
         }
     };
 
-    let home = crate::config::user_home_dir().unwrap_or_default();
-    let extra_writable = crate::sandbox::extra_writable_paths(
-        &home,
-        &options.data_dir,
-        &config.defaults.sandbox_extra_writable,
-        config.defaults.sandbox,
-    );
-    crate::sandbox::set_global_sandbox(
-        config.defaults.sandbox,
-        extra_writable,
-        config.defaults.sandbox_network,
-    );
+    configure_global_sandbox(&options.data_dir, &config);
     // Before a worktree is made of it.
     if let Err(reason) = check_private_folders(&[&options.project_root]) {
         return Err(fail_run_before_loop(
@@ -4032,46 +4360,28 @@ fn execute_queued_run_in(
         &options.data_dir,
     );
 
-    on_progress(RunProgress::RunStarted {
-        run_id: run_id.clone(),
-        parent_run_id: options.parent_run_id.clone(),
-        role_name: options.role_name.clone(),
-        provider: options.provider,
-        watchdog: if is_direct_mode {
-            None
-        } else {
-            options.watchdog
-        },
-        prompt: initial.prompt.clone(),
-        name: Some(run_name),
-        exec_dir: Some(exec_dir.clone()),
-        worktree_path: worktree_handle.as_ref().map(|h| h.worktree_path.clone()),
-    });
-    // What the agent reads in front of its task, and which of it the user has to know as well.
-    let mut notes = Vec::new();
-    let mut setup_trouble = Vec::new();
-    if let Some((path, branch)) = created_worktree {
-        on_progress(RunProgress::WorktreeCreated { path, branch });
-        if let Some(handle) = &worktree_handle {
-            let copy = &handle.worktree_path;
-            setup_trouble.extend(copy_included_files(&handle.repo_root, copy));
-            setup_trouble.extend(run_setup_command(
-                &config,
-                &options.project_root,
-                copy,
-                options.cancel_flag.as_ref(),
-            ));
-            notes.clone_from(&setup_trouble);
-            notes.extend(setup_not_approved(&config));
-        }
-    }
-    if let (Some(parent), Some(handle)) = (&options.parent_run_id, &worktree_handle) {
-        let folder = folder_of(store, parent, &options.project_root);
-        let missing = changes_not_in(&handle.worktree_path, &folder);
-        notes.extend(missing.map(|missing| missing.for_the_subagent()));
-    }
-    notes.push(initial.prompt.clone());
-    let first_message = notes.join("\n\n");
+    emit_run_started(
+        on_progress,
+        &initial.id,
+        options.parent_run_id.as_deref(),
+        &options.role_name,
+        options.provider,
+        options.watchdog,
+        is_direct_mode,
+        initial.prompt.clone(),
+        Some(run_name),
+        &exec_dir,
+        worktree_handle.as_ref().map(|h| h.worktree_path.clone()),
+    );
+    let prepared = prepare_new_turn_prompt(
+        store,
+        &config,
+        options,
+        &initial.prompt,
+        worktree_handle.as_ref(),
+        created_worktree,
+        on_progress,
+    );
 
     let no_repo = missing_worktree(
         place,
@@ -4092,13 +4402,16 @@ fn execute_queued_run_in(
     let alpha_delegate_only =
         !place.is_private() && alpha_delegate_only_for(&options.role_name, &config);
     let merge_policy = merge_policy_after(options.merge_policy, &options.verify);
-    // Without Git nobody can undo a turn.
-    let recorder = if read_only || place.is_private() {
-        None
-    } else {
-        let writes = turn_writes(alpha_delegate_only, worktree_handle.as_ref());
-        TurnRecorder::start(store, &exec_dir, &run_id, Some(1), writes)
-    };
+    let recorder = start_turn_recorder(
+        store,
+        &exec_dir,
+        &run_id,
+        read_only,
+        place.is_private(),
+        alpha_delegate_only,
+        worktree_handle.as_ref(),
+        Some(1),
+    );
 
     let frozen_system_instructions = if place.is_private() {
         Some(crate::private_run::instructions(
@@ -4129,7 +4442,7 @@ fn execute_queued_run_in(
         role_name: &options.role_name,
         data_dir: &options.data_dir,
         project_root: &options.project_root,
-        seq: 0,
+        seq: prepared.seq,
         max_attempts,
         max_tool_calls: options.max_tool_calls,
         cancel_flag: options.cancel_flag.clone(),
@@ -4162,11 +4475,11 @@ fn execute_queued_run_in(
         ctx.warn_about_missing_worktree(reason, watchdog_adapter.is_some());
     }
     ctx.warn_about_skipped_files(&options.role_name);
-    ctx.warn_about_pictures(&initial.prompt);
+    ctx.warn_about_pictures(&prepared.pictures_text);
     if let Some(notice) = ctx.place.added_notice() {
         ctx.emit_system_notice(warning(notice));
     }
-    for trouble in &setup_trouble {
+    for trouble in &prepared.setup_trouble {
         ctx.emit_system_notice(warning(trouble));
     }
     let no_verify = VerifyConfig::default();
@@ -4181,9 +4494,11 @@ fn execute_queued_run_in(
         &LoopParams {
             initial_status: RunStatus::Queued,
             primary_role: &options.role_name,
-            raw_task_prompt: &initial.prompt,
-            turn_body: &first_message,
-            said: (notes.len() == 1).then_some(&initial.prompt),
+            raw_task_prompt: &prepared.raw_task_prompt,
+            turn_body: &prepared.turn_body,
+            said: prepared
+                .said_only_user_text
+                .then_some(&prepared.pictures_text),
             run_started_ms: created_at_ms,
             exec_dir: &exec_dir,
             worktree_handle: worktree_handle.as_ref(),
@@ -4580,57 +4895,12 @@ pub fn continue_run(
 
     let config = ProjectConfig::load_for_new_run(&run.project_root, &options.data_dir)?;
 
-    let home = crate::config::user_home_dir().unwrap_or_default();
-    let extra_writable = crate::sandbox::extra_writable_paths(
-        &home,
-        &options.data_dir,
-        &config.defaults.sandbox_extra_writable,
-        config.defaults.sandbox,
-    );
-    crate::sandbox::set_global_sandbox(
-        config.defaults.sandbox,
-        extra_writable,
-        config.defaults.sandbox_network,
-    );
+    configure_global_sandbox(&options.data_dir, &config);
 
     let read_only = is_read_only_role(&run.role_name)
         || policy.mode == crate::permissions::PermissionMode::ReadOnly;
     let is_direct_mode = read_only || is_direct_role(&run.role_name);
-    let worktree_handle = if is_direct_mode || place.is_private() {
-        None
-    } else {
-        let own_handle = match (
-            run.worktree_path.as_deref(),
-            run.branch_name.as_deref(),
-            run.base_branch.as_deref(),
-        ) {
-            (Some(wt), Some(branch), Some(base)) => {
-                reconstruct_worktree_handle(&run.project_root, wt, branch, base)
-            }
-            _ => None,
-        };
-        if own_handle.is_some() {
-            own_handle
-        } else if let Some(pid) = run.parent_run_id.as_deref() {
-            // Child runs sharing the root session's worktree store `worktree_path = None`
-            // on the child row; resolve the root handle so continuation never falls back
-            // to `project_root` and triggers `WorktreeExecDirMismatch`.
-            resolve_root_session(store, pid)?.and_then(|root_run| {
-                match (
-                    root_run.worktree_path.as_deref(),
-                    root_run.branch_name.as_deref(),
-                    root_run.base_branch.as_deref(),
-                ) {
-                    (Some(wt), Some(branch), Some(base)) => {
-                        reconstruct_worktree_handle(&run.project_root, wt, branch, base)
-                    }
-                    _ => None,
-                }
-            })
-        } else {
-            None
-        }
-    };
+    let worktree_handle = reconstruct_session_worktree(&place, store, &run, is_direct_mode)?;
 
     let exec_dir = worktree_handle
         .as_ref()
@@ -4651,31 +4921,8 @@ pub fn continue_run(
         .as_ref()
         .map(|h| crate::workspace::lock_writer(&h.worktree_path))
         .transpose()?;
-    let previous_exec_dir = store.last_exec_dir(&run.id)?;
-    // The user has not asked for this turn, so it must not move to the user's own files. A lead can
-    // still move from there to the worktree of its session.
-    if run.status == RunStatus::Waiting && !is_follow_up {
-        if let Some(previous) = previous_exec_dir.as_deref().filter(|previous| {
-            !previous.is_dir()
-                || (same_exec_dir(&exec_dir, &run.project_root)
-                    && !same_exec_dir(previous, &run.project_root))
-        }) {
-            return Err(EngineError::FolderGone(previous.to_path_buf()));
-        }
-    }
-    // The first subagent creates the session's worktree, so a lead moves there with its next
-    // turn. Codex takes a thread along to another directory.
-    let moves_with_its_session = run.provider == ProviderId::CODEX
-        && crate::role_id_for_name(&run.role_name) == "alpha"
-        && previous_exec_dir.as_deref().is_some_and(Path::is_dir);
-    if !moves_with_its_session {
-        reset_session_when_exec_dir_changes(
-            store,
-            &mut run,
-            previous_exec_dir.as_deref(),
-            &exec_dir,
-        )?;
-    }
+    let project_root = run.project_root.clone();
+    guard_waiting_folder_and_session(store, &mut run, &project_root, &exec_dir, is_follow_up)?;
     if let Err(err) = store.set_last_exec_dir(&run.id, &exec_dir) {
         eprintln!("dingo: failed to record exec dir for {}: {err}", run.id);
     }
@@ -4693,142 +4940,48 @@ pub fn continue_run(
     let alpha_delegate_only =
         !place.is_private() && alpha_delegate_only_for(&run.role_name, &config);
     let merge_policy = merge_policy_after(run.merge_policy, &options.verify);
-    // Without Git nobody can undo a turn.
-    let recorder = if read_only || place.is_private() {
-        None
-    } else {
-        // Notifications are not user turns. Missing checkpoints must not shift later turns.
-        let turn_seq = is_follow_up.then(|| {
-            existing_events.iter().filter(|e| user_message(e)).count() as u32
-                + u32::from(include_prompt && !run.prompt.is_empty())
-                + 1
-        });
-        let writes = turn_writes(alpha_delegate_only, worktree_handle.as_ref());
-        TurnRecorder::start(store, &exec_dir, &run.id, turn_seq, writes)
-    };
+    // Notifications are not user turns. Missing checkpoints must not shift later turns.
+    let turn_seq = is_follow_up.then(|| {
+        existing_events.iter().filter(|e| user_message(e)).count() as u32
+            + u32::from(include_prompt && !run.prompt.is_empty())
+            + 1
+    });
+    let recorder = start_turn_recorder(
+        store,
+        &exec_dir,
+        &run.id,
+        read_only,
+        place.is_private(),
+        alpha_delegate_only,
+        worktree_handle.as_ref(),
+        turn_seq,
+    );
 
-    let (used_tokens, effective_window, effective_threshold) = resolve_auto_compact_params(
-        &existing_events,
-        &run,
+    maybe_auto_compact(
+        store,
+        &mut run,
+        provider_adapter,
         &config,
+        &existing_events,
         options.context_window_tokens,
         options.auto_compact_threshold_pct,
-    );
-    if should_auto_compact(used_tokens, effective_window, effective_threshold) {
-        let mut compact_seq = store.next_event_seq(&run.id)?;
-        let compact_start = AgentEvent::Completed {
-            summary: Some(format!(
-                "[compacting context at {used_tokens}/{effective_window} tokens]"
-            )),
-        };
-        let _ = store.append_event(&run.id, compact_seq, "system", &compact_start);
-        compact_seq += 1;
-        on_progress(RunProgress::Agent {
-            role: "system".to_owned(),
-            event: compact_start,
-        });
-        if compact_run_with_adapter(store, &run.id, Some(provider_adapter)).is_ok() {
-            if let Some(updated) = store.get_run(&run.id)? {
-                run = updated;
-            }
-            let compact_done = AgentEvent::Completed {
-                summary: Some(format!(
-                    "[auto-compacted context at {used_tokens}/{effective_window} tokens]"
-                )),
-            };
-            let _ = store.append_event(&run.id, compact_seq, "system", &compact_done);
-            on_progress(RunProgress::Agent {
-                role: "system".to_owned(),
-                event: compact_done,
-            });
-        }
-    }
+        on_progress,
+    )?;
 
     let max_attempts = if is_direct_mode {
         1
     } else {
         options.max_retries.saturating_add(1)
     };
-    let mut seq = store.next_event_seq(run_id)?;
-    if is_follow_up {
-        store.append_user_message(&run.id, seq, &follow_up)?;
-        seq += 1;
-    }
-
-    // Durable notices queued while this run was idle (for example a finished child
-    // subagent) are delivered on this turn. A daemon wake starts continue_run with an
-    // empty follow-up prompt, so the drained notices become the turn body.
-    let pending_notices = match crate::inbox::drain_steer_messages(&options.data_dir, run_id) {
-        Ok(messages) => messages,
-        Err(err) => {
-            eprintln!("dingo: failed to drain inbox for run {run_id}: {err}");
-            Vec::new()
-        }
-    };
-    // What the user wrote just before the last turn ended is a message like any other.
-    let (late, pending_notices): (Vec<_>, Vec<_>) = pending_notices
-        .into_iter()
-        .partition(|message| message.id.contains(crate::inbox::FROM_USER));
-    if let Some(lead) = run.parent_run_id.as_deref().filter(|_| {
-        late.iter()
-            .any(|message| message.id.contains(crate::inbox::FROM_LEAD))
-    }) {
-        let _ = crate::inbox::expect_child_again(&options.data_dir, lead, &run.id);
-    }
-    let mut user_follow_up = follow_up.text().to_owned();
-    for message in &late {
-        store.append_written(&run.id, seq, &message.body, Some(message.created_at_ms))?;
-        seq += 1;
-        user_follow_up = format!("{user_follow_up}\n\n{}", message.body)
-            .trim()
-            .to_owned();
-    }
-    let user_follow_up = user_follow_up.as_str();
-    if !user_follow_up.is_empty() {
-        store.forget_resumes(&run.id)?;
-    }
-    let notice_text = pending_notices
-        .iter()
-        .map(|message| message.body.trim())
-        .filter(|body| !body.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    let now_line = crate::clock::iso8601_at(crate::clock::now_ms());
-    let prompt_body = if notice_text.is_empty() {
-        format!("User follow-up (at {now_line}):\n{user_follow_up}")
-    } else if user_follow_up.trim().is_empty() {
-        format!("{NOTICE_HEAD}{now_line}):\n{notice_text}")
-    } else {
-        format!(
-            "{NOTICE_HEAD}{now_line}):\n{notice_text}\n\nUser follow-up (at {now_line}):\n{user_follow_up}"
-        )
-    };
-    let has_digest = run.session_id.is_none() && run.compacted_context.is_some();
-    let only_the_message = late.is_empty() && notice_text.is_empty() && !has_digest;
-    let effective_prompt = match (run.session_id.is_none(), run.compacted_context.as_deref()) {
-        (true, Some(digest)) if !digest.trim().is_empty() => {
-            // The mark would send the picture again, as if it came with this message. A private
-            // run keeps it, because there the whole mark is taken out before anything is sent.
-            let digest = match place.is_private() {
-                true => digest.trim().to_owned(),
-                false => digest.trim().replace("[image: ", "[earlier image: "),
-            };
-            format!("Compacted context from earlier turns:\n{digest}\n\n{prompt_body}")
-        }
-        _ => prompt_body,
-    };
-    let effective_prompt = if alpha_delegate_only {
-        alpha_lock_prompt(&effective_prompt)
-    } else {
-        effective_prompt
-    };
-    let started_prompt = if notice_text.is_empty() {
-        follow_up.text().to_owned()
-    } else if user_follow_up.trim().is_empty() {
-        notice_text.clone()
-    } else {
-        format!("{notice_text}\n\n{user_follow_up}")
-    };
+    let prepared = prepare_follow_up_prompt(
+        &place,
+        store,
+        &run,
+        &options.data_dir,
+        &follow_up,
+        is_follow_up,
+        alpha_delegate_only,
+    )?;
 
     let no_repo = missing_worktree(
         &place,
@@ -4844,24 +4997,22 @@ pub fn continue_run(
             None
         };
 
-    on_progress(RunProgress::RunStarted {
-        run_id: run.id.clone(),
-        parent_run_id: run.parent_run_id.clone(),
-        role_name: run.role_name.clone(),
-        provider: run.provider,
-        watchdog: if is_direct_mode {
-            None
-        } else {
-            options.watchdog
-        },
-        prompt: started_prompt,
-        name: run.name.clone(),
-        exec_dir: Some(exec_dir.clone()),
-        worktree_path: worktree_handle
+    emit_run_started(
+        on_progress,
+        &run.id,
+        run.parent_run_id.as_deref(),
+        &run.role_name,
+        run.provider,
+        options.watchdog,
+        is_direct_mode,
+        prepared.started_prompt,
+        run.name.clone(),
+        &exec_dir,
+        worktree_handle
             .as_ref()
             .map(|h| h.worktree_path.clone())
             .or_else(|| run.worktree_path.clone().filter(|p| p.exists())),
-    });
+    );
 
     let frozen_system_instructions = if place.is_private() {
         Some(crate::private_run::instructions(&exec_dir, &run.role_name))
@@ -4889,7 +5040,7 @@ pub fn continue_run(
         role_name: &run.role_name,
         data_dir: &options.data_dir,
         project_root: &run.project_root,
-        seq,
+        seq: prepared.seq,
         max_attempts,
         max_tool_calls: options.max_tool_calls,
         cancel_flag: options.cancel_flag.clone(),
@@ -4918,7 +5069,7 @@ pub fn continue_run(
         ctx.warn_about_missing_worktree(reason, watchdog_adapter.is_some());
     }
     ctx.warn_about_skipped_files(&run.role_name);
-    ctx.warn_about_pictures(user_follow_up);
+    ctx.warn_about_pictures(&prepared.pictures_text);
     if let Some(notice) = ctx.place.added_notice() {
         ctx.emit_system_notice(warning(notice));
     }
@@ -4934,9 +5085,11 @@ pub fn continue_run(
         &LoopParams {
             initial_status: run.status,
             primary_role: &run.role_name,
-            raw_task_prompt: &effective_prompt,
-            turn_body: &effective_prompt,
-            said: only_the_message.then_some(user_follow_up),
+            raw_task_prompt: &prepared.raw_task_prompt,
+            turn_body: &prepared.turn_body,
+            said: prepared
+                .said_only_user_text
+                .then_some(&prepared.pictures_text),
             run_started_ms: run.created_at_ms,
             exec_dir: &exec_dir,
             worktree_handle: worktree_handle.as_ref(),
