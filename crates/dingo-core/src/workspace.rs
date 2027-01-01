@@ -854,14 +854,11 @@ fn merge_locked(
     }
 
     if squash {
-        if let Err(err) = run_git(repo_root, &["merge", "--squash", branch_name]) {
+        if let Err(err) = run_git_with_identity(repo_root, &["merge", "--squash", branch_name]) {
             let _ = run_git(repo_root, &["reset", "--merge"]);
             return Err(err);
         }
-        let has_staged = !crate::git::command(repo_root, &["diff", "--cached", "--quiet"])?
-            .status()?
-            .success();
-        if has_staged {
+        if !staged_files(repo_root)?.is_empty() {
             let msg = format!("Squash merge {branch_name} via Dingo");
             if let Err(err) = run_git_with_identity(repo_root, &["commit", "-m", &msg]) {
                 let _ = run_git(repo_root, &["reset", "--merge"]);
@@ -2442,5 +2439,34 @@ mod tests {
         let format = "--format=%an <%ae>%n%cn <%ce>";
         let found = run_git(&repo.0, &["log", "-1", format]).unwrap();
         assert_eq!(found.lines().collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
+    fn a_squash_keeps_what_settings_hide_and_needs_no_name() {
+        let (repo, other) = (
+            TempDirGuard::new("dingo-sq"),
+            TempDirGuard::new("dingo-sq-sub"),
+        );
+        for dir in [&repo.0, &other.0] {
+            run_git(dir, &["init", "-b", "main"]).unwrap();
+            run_git_with_identity(dir, &["commit", "--allow-empty", "-m", "one"]).unwrap();
+        }
+        let commit = run_git(&other.0, &["rev-parse", "HEAD"]).unwrap();
+        for (key, value) in [
+            ("diff.ignoreSubmodules", "all"),
+            ("user.useConfigOnly", "true"),
+            ("user.name", ""),
+            ("user.email", "a@e"),
+        ] {
+            run_git(&repo.0, &["config", key, value]).unwrap();
+        }
+        run_git(&repo.0, &["checkout", "-b", "work"]).unwrap();
+        let entry = format!("160000,{commit},sub");
+        run_git(&repo.0, &["update-index", "--add", "--cacheinfo", &entry]).unwrap();
+        run_git_with_identity(&repo.0, &["commit", "-m", "sub"]).unwrap();
+        run_git(&repo.0, &["checkout", "main"]).unwrap();
+        merge_worktree_branch_with_options(&repo.0, None, "work", "main", true).unwrap();
+        let tree = run_git(&repo.0, &["ls-tree", "main", "sub"]).unwrap();
+        assert!(tree.contains(&commit), "{tree:?}");
     }
 }
